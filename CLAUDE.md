@@ -150,7 +150,7 @@ helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor -f values.yaml
 it turns `cfg.Backends` into Backends, picks the balancer by `cfg.Type`,
 builds the Pool with `cfg.HealthCheckerFunc`, returns nil only if the type is
 unknown, starts the loop and returns a `core.LoadBalancer`
-(`types.IBalancer`'s `Serve`/`Stats`/`Shutdown` plus `ApplyReload`) — the
+(`types.IBalancer`'s `Serve`/`Stats`/`Shutdown` plus `ApplyReload` and `Metrics`) — the
 Pool plus the balancer as the rest of the process sees them. Zero Alive Backends at boot is a served state (a warning
 is logged, requests get 503, Backends Rejoin via Probes), so divisor can
 start before its Backends. `Serve` answers 503 (`proxy.NoAliveBackends`)
@@ -164,7 +164,11 @@ when `Pick` returns nil.
 - Sets `X-Forwarded-For` header with client IP
 - Forwards headers as the client sent them: no default `Content-Type` or `User-Agent`; URI userinfo becomes `Authorization: Basic` in `preReq` (a client Authorization header wins)
 - Supports custom headers with special variables: `$remote_addr`, `$time`, `$uuid`, `$incremental`
-- Tracks metrics: total requests, average response time, last use time, Pending requests (an open stream counts until it ends)
+- Tracks metrics: total requests, average response time, last use time, Pending requests (an open stream counts until it ends) for `/stats`;
+  for `/metrics` (ADR 0014), fixed arrays of atomics read by `ProxyClient.Metrics()`: status-code counts
+  (`answered_requests.go`) and the duration histogram (`request_durations.go`), both fed once per client request
+  where the Access log entry completes, and failed-Attempt counts by `types.BackendFailureReason` (its `String()`
+  is the `reason` label; `backend_failures.go`, `classifyBackendFailure`, the dialer marking its own errors)
 - Response batching (`server.disable_response_batching`, on by default; ADR 0010 holds the measurements): `NewFasthttpHandler` calls
   `runtime.Gosched()` before fasthttp writes a response that isn't streamed, so one netpoll batch's responses
   go out back-to-back (measured +41-48% req/s on one core, +19-28% at GOMAXPROCS 2 with a 2-core cpuset or a
@@ -229,8 +233,15 @@ when `Pick` returns nil.
 
 `internal/monitoring`:
 - Separate HTTP server for metrics (default: localhost:8001); the dashboard (`index.go`) loads only what it serves itself: Chart.js is vendored at `assets/chart.umd.js` (`go:embed`, served at `/assets/chart.umd.js`), system fonts; `monitoring.disabled: true` (restart-only) never starts it: `main.go` keeps a nil `*monitoring.Server` and graceful shutdown skips its steps
-- Provides real-time stats: CPU, RAM, goroutines, open connections
-- Prometheus metrics endpoint at `/metrics`
+- `/stats` and the dashboard: CPU, RAM, goroutines, open connections (`statsCollector`, gopsutil) and `Stats()` rows
+- `/metrics` (`prometheus.go`): one `metricsCollector` builds every `divisor_*` series as constant metrics at
+  scrape time from `LoadBalancer.Metrics()` (read through `monitoring.StatsAndMetricsSource`; the read beside `Stats()`: per Backend its address, Index,
+  liveness, connections, status-code counts, histogram and failure counts, plus the no-Alive-Backend 503
+  count) and the listener's `ClientConnectionsCount()` (`measured` false on the HTTP/2 stack, so
+  `divisor_client_connections` is absent there). No poller: a removed Backend's series just stop. Each
+  server has its own registry, gathered beside the default one (`go_*`, `process_*`, `promhttp_*`), so
+  more than one Monitoring server runs in a test process. Names and rules: ADR 0014; the old-to-new
+  table: `docs/observability.md`
 - Probe endpoints for orchestrators: `/healthz` (liveness) answers 200
   whenever the process runs; `/ready` answers 200 once the listeners are
   bound and 503 from the moment graceful shutdown begins
@@ -238,7 +249,7 @@ when `Pick` returns nil.
   Backend health never gates either — zero Alive Backends is divisor
   working, answering 503s
 - Per-backend stats: average response time, request count, last use time
-- A failed gopsutil read keeps the last good CPU/memory values (logged); Backend rows never depend on it
+- A failed gopsutil read keeps the last good CPU/memory values (logged); Backend rows never depend on it, and a scrape never calls gopsutil
 
 ### Main Server Flow
 
@@ -248,7 +259,7 @@ when `Pick` returns nil.
 4. Create the Pool + balancer → `core.NewBalancer()` (first Probe round runs synchronously here)
 5. The Probe loop starts inside `NewBalancer` (`Pool.StartHealthChecker()`)
 6. Bind the client-facing address via `internal/server.Listen()` (the Monitoring server binds through it too: a port in use is fatal, never shared; an IPv4 `host` binds `tcp4`, so `0.0.0.0` stays IPv4-only; `config.GetAddr()` brackets an IPv6 `host`) and start the server via `internal/server.Start()` (fasthttp serving `proxy.NewFasthttpHandler` for HTTP/1.1, net/http serving `proxy.NetHttpAdapter` for HTTP/2); it returns a stack-agnostic `Server` plus a channel that reports a Serve failure
-7. Unless `monitoring.disabled`, start the monitoring server via `monitoring.Start()` (binds synchronously; a bind failure is fatal; the Prometheus poller starts only after the bind)
+7. Unless `monitoring.disabled`, start the monitoring server via `monitoring.Start()` (binds synchronously; a bind failure is fatal; `/metrics` is built at scrape time from `LoadBalancer.Metrics()`, no poller)
 8. Create the `reload.Reloader` (`internal/reload`), route SIGHUP to it (`reloadOnEverySignal`) and hand it to the config file watch (`ConfigFileWatch.StartReloading`)
 9. Select on SIGINT/SIGTERM (graceful shutdown, `server.graceful_shutdown_timeout`, default 30s) vs a Serve failure (fatal, non-zero exit)
 
@@ -283,7 +294,7 @@ Implemented in `performGracefulShutdown()`:
 - Stops accepting new connections; every response written during the drain carries `Connection: close`
   (fasthttp's `CloseOnShutdown` in `internal/server`; net/http does it by itself)
 - Waits for in-flight requests to complete
-- Stops the monitoring server (poller first, then its listener) so nothing reads Pool stats after the next step
+- Stops the monitoring server (a scrape in flight finishes first) so nothing reads Pool stats after the next step
 - Stops the Probe loop and waits for a round in flight (capped by `types.HealthCheckerStopTimeout`)
 - Closes idle connections via `balancer.Shutdown()` → `Pool.Shutdown()`
 - Timeout from `server.graceful_shutdown_timeout` enforced (default 30s);
@@ -385,6 +396,7 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
 - Config validation tested in `pkg/config/config_test.go`; the Reload classifier in `pkg/config/reload_test.go` (YAML tables through `PlanReload`)
 - `internal/reload/reload_test.go` drives the Reloader against a temp config file with a recording Target and an observed zap logger; `watch_test.go` drives the config file watch through real file edits (in place, bursts, a ConfigMap `..data` swap — skipped where symlinks need privileges, e.g. Windows) with a short quiet period and a channel Target
 - Proxy behavior tested in `internal/proxy/proxy_test.go`; Streamed responses in `streaming_test.go` and `access_log_test.go`, each test run on every listener stack (`onEveryListenerStack`: fasthttp, net/http HTTP/2, net/http HTTP/1.1) against `httptest` Backends that emit delayed frames (or flood a client that stops reading), asserting what reaches the client and what the Backend sees
+- `/metrics` is tested as requests in, scraped text out: `internal/monitoring/scraped_divisor_test.go`'s `startScrapedDivisor` runs `core.NewBalancer` + the real proxy client on a listener stack (`onEveryListenerStack`) with the Monitoring server, and tests assert parsed series (`requests_total_test.go`, `request_duration_test.go`, `backend_failures_total_test.go`, `prometheus_test.go`)
 - `internal/server/graceful_shutdown_test.go` guards the Graceful shutdown guarantee through the real proxy path (`core.NewBalancer` + `proxy.NewProxyClient` in front of an `httptest` Backend that records the requests it served): keep-alive POST clients and a few shutdowns on every listener stack (fasthttp plain and over TLS; net/http with HTTP/1.1 and HTTP/2 clients), and no served request may go unanswered; the same for pipelining clients on the fasthttp stacks. Statistical, not deterministic: red on fasthttp v1.77.0 (before its idle-claim fix) on nearly every run
 - The benchmark module (`benchmark/`, its own Go module) runs its unit tests with `-race` and its own golangci-lint step in the Test and Linter workflows. The "Benchmark smoke" PR check (`.github/workflows/benchmark-smoke.yml`, wired into `pr.yml` like the Release dry-run: a detect job runs it only when `benchmark/`, `.github/workflows/benchmark*.yml`, or the release image inputs it rebuilds — `Dockerfile`, `main.go`, `.goreleaser.yaml` — changed) builds the PR's divisor and runs `release-benchmark --smoke`: every Contender must be ready, answer only 2xx, spread evenly over the 4 Benchmark backends, forward `X-Forwarded-For` and keep its Backend connections alive (`benchmark/equivalentsetup`), else the job fails naming the Contender and the check
 - `integration-test/` is a black-box Docker suite (dockertest): divisor and

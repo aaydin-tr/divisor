@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-// prometheusPollWindow outlasts a few ticks of the monitoring server's 5s
-// Prometheus poller, so /metrics assertions wait on it instead of sleeping.
-const prometheusPollWindow = 20 * time.Second
+// livenessWindow outlasts a few of the Scenario's 1s Probe rounds; /metrics
+// itself is read at scrape time, so it needs no wait of its own.
+const livenessWindow = 15 * time.Second
 
 // backendStatsRow mirrors one /stats `backends` row.
 type backendStatsRow struct {
@@ -62,7 +62,7 @@ func fetchBackendStats(s *Scenario) ([]backendStatsRow, error) {
 }
 
 // scrapeMetrics reads /metrics as a Prometheus scraper would and returns
-// every sample keyed by its series, e.g. `backend_alive{address="x:8080",index="0"}`.
+// every sample keyed by its series, e.g. `divisor_backend_alive{address="x:8080",index="0"}`.
 func scrapeMetrics(s *Scenario) (map[string]float64, error) {
 	resp, body, err := getMonitoringOK(s, "/metrics")
 	if err != nil {
@@ -116,8 +116,28 @@ func bootIndex(s *Scenario, backend *Echo) int {
 // which the harness renders as host:port.
 func backendAddress(backend *Echo) string { return backend.Name + ":" + containerPort }
 
+// requestsSeries names a Backend's divisor_requests_total series for one status code.
+func requestsSeries(s *Scenario, backend *Echo, code int) string {
+	return fmt.Sprintf("divisor_requests_total{address=%q,code=\"%d\",index=\"%d\"}", backendAddress(backend), code, bootIndex(s, backend))
+}
+
+// backendFailuresSeries names a Backend's divisor_backend_failures_total series for one reason.
+func backendFailuresSeries(s *Scenario, backend *Echo, reason string) string {
+	return fmt.Sprintf("divisor_backend_failures_total{address=%q,index=\"%d\",reason=%q}", backendAddress(backend), bootIndex(s, backend), reason)
+}
+
 func requireBackendGauge(s *Scenario, samples map[string]float64, metricName string, backend *Echo, want float64) error {
-	series := backendSeries(s, metricName, backend)
+	return requireSample(samples, backendSeries(s, metricName, backend), want)
+}
+
+func aliveGaugeValue(isAlive bool) float64 {
+	if isAlive {
+		return 1
+	}
+	return 0
+}
+
+func requireSample(samples map[string]float64, series string, want float64) error {
 	got, ok := samples[series]
 	if !ok {
 		return fmt.Errorf("/metrics has no %s", series)
@@ -159,7 +179,7 @@ func readStatsRowsInConfigOrder(t *testing.T, s *Scenario, during string) []back
 
 func TestMonitoringReportsBackendLivenessAcrossRejoin(t *testing.T) {
 	t.Parallel()
-	// /metrics backend_alive and /stats is_host_alive read 0/false for a
+	// /metrics divisor_backend_alive and /stats is_host_alive read 0/false for a
 	// Backend that is Down from boot and flip to 1/true once it Rejoins; the
 	// still-Down Backend keeps reading Down.
 	s := startScenario(t, ScenarioSpec{
@@ -174,15 +194,15 @@ func TestMonitoringReportsBackendLivenessAcrossRejoin(t *testing.T) {
 	})
 	backendA, backendB := s.Backend("a"), s.Backend("b")
 
-	eventually(t, prometheusPollWindow, "/metrics reports both Backends Down after a zero-Alive boot", func() error {
+	eventually(t, livenessWindow, "/metrics reports both Backends Down after a zero-Alive boot", func() error {
 		samples, err := scrapeMetrics(s)
 		if err != nil {
 			return err
 		}
-		if err := requireBackendGauge(s, samples, "backend_alive", backendA, 0); err != nil {
+		if err := requireBackendGauge(s, samples, "divisor_backend_alive", backendA, 0); err != nil {
 			return err
 		}
-		return requireBackendGauge(s, samples, "backend_alive", backendB, 0)
+		return requireBackendGauge(s, samples, "divisor_backend_alive", backendB, 0)
 	})
 
 	rows := readStatsRowsInConfigOrder(t, s, "after a zero-Alive boot")
@@ -194,15 +214,15 @@ func TestMonitoringReportsBackendLivenessAcrossRejoin(t *testing.T) {
 
 	backendA.SetHealth(t, true)
 
-	eventually(t, prometheusPollWindow, "/metrics reports the Rejoined Backend Alive and the other still Down", func() error {
+	eventually(t, livenessWindow, "/metrics reports the Rejoined Backend Alive and the other still Down", func() error {
 		samples, err := scrapeMetrics(s)
 		if err != nil {
 			return err
 		}
-		if err := requireBackendGauge(s, samples, "backend_alive", backendA, 1); err != nil {
+		if err := requireBackendGauge(s, samples, "divisor_backend_alive", backendA, 1); err != nil {
 			return err
 		}
-		return requireBackendGauge(s, samples, "backend_alive", backendB, 0)
+		return requireBackendGauge(s, samples, "divisor_backend_alive", backendB, 0)
 	})
 
 	rows = readStatsRowsInConfigOrder(t, s, "after a Rejoin")
@@ -214,11 +234,12 @@ func TestMonitoringReportsBackendLivenessAcrossRejoin(t *testing.T) {
 	}
 }
 
-func TestMonitoringReportsPerBackendRequestCounts(t *testing.T) {
+func TestMonitoringReportsPerBackendRequestsAndFailures(t *testing.T) {
 	t.Parallel()
-	// /stats total_req_count and /metrics backend_total_request_count count
-	// the requests proxied to each Backend; a Down Backend in the middle of
-	// the config keeps its row, its place and a zero count.
+	// /stats total_req_count and /metrics divisor_requests_total count the
+	// requests proxied to each Backend; a Down Backend in the middle of the
+	// config keeps its row, its place and a zero count. Killing a Backend
+	// turns its next requests into 502s, each counted as a failed Attempt.
 	s := startScenario(t, ScenarioSpec{
 		Name:             "monreq",
 		Type:             "round-robin",
@@ -229,10 +250,15 @@ func TestMonitoringReportsPerBackendRequestCounts(t *testing.T) {
 			{ID: "c"},
 		},
 	})
+	backendA, backendB, backendC := s.Backend("a"), s.Backend("b"), s.Backend("c")
 
 	// The harness's readiness request was proxied too, so the Alive
 	// Backends' counts are measured from this baseline.
 	baseline := readStatsRowsInConfigOrder(t, s, "before traffic")
+	samplesBefore, err := scrapeMetrics(s)
+	if err != nil {
+		t.Fatalf("scraping /metrics before traffic: %v", err)
+	}
 
 	const requestCount = 10
 	served := countBackends(t, s, requestCount, "/counted")
@@ -256,16 +282,63 @@ func TestMonitoringReportsPerBackendRequestCounts(t *testing.T) {
 		}
 	}
 
-	eventually(t, prometheusPollWindow, "/metrics backend_total_request_count caught up with the proxied traffic", func() error {
-		samples, err := scrapeMetrics(s)
+	samples, err := scrapeMetrics(s)
+	if err != nil {
+		t.Fatalf("scraping /metrics after traffic: %v", err)
+	}
+	for _, backend := range []*Echo{backendA, backendC} {
+		series := requestsSeries(s, backend, http.StatusOK)
+		if err := requireSample(samples, series, samplesBefore[series]+requestCount/2); err != nil {
+			t.Errorf("right after the traffic: %v", err)
+		}
+	}
+	if _, counted := samples[requestsSeries(s, backendB, http.StatusOK)]; counted {
+		t.Errorf("/metrics counts a request for b, which was Down the whole time")
+	}
+	for _, backend := range s.Backends {
+		if err := requireBackendGauge(s, samples, "divisor_backend_alive", backend, aliveGaugeValue(wantAlive[backend.ID])); err != nil {
+			t.Error(err)
+		}
+	}
+	for series := range samples {
+		if strings.HasPrefix(series, "backend_total_request_count") {
+			t.Errorf("/metrics still serves the removed %s", series)
+		}
+	}
+
+	// health_checker_time is the harness's 10m, so no Probe takes c out of
+	// the rotation before these requests reach it.
+	s.KillBackend(t, "c")
+	badGatewayCount := 0
+	for i := range 4 {
+		res, err := s.Request(http.MethodGet, fmt.Sprintf("/after-kill?n=%d", i), nil, nil)
 		if err != nil {
-			return err
+			t.Fatalf("request %d after the kill failed at transport level: %v", i, err)
 		}
-		for _, backend := range s.Backends {
-			if err := requireBackendGauge(s, samples, "backend_total_request_count", backend, float64(wantTotal[backend.ID])); err != nil {
-				return err
-			}
+		switch res.StatusCode {
+		case http.StatusOK:
+		case http.StatusBadGateway:
+			badGatewayCount++
+		default:
+			t.Fatalf("request %d after the kill answered %d, want 200 from a or 502 for the killed c", i, res.StatusCode)
 		}
-		return nil
-	})
+	}
+	if badGatewayCount == 0 {
+		t.Fatalf("no request after the kill reached the killed c")
+	}
+
+	samples, err = scrapeMetrics(s)
+	if err != nil {
+		t.Fatalf("scraping /metrics after the kill: %v", err)
+	}
+	if err := requireSample(samples, requestsSeries(s, backendC, http.StatusBadGateway), float64(badGatewayCount)); err != nil {
+		t.Errorf("after the kill: %v", err)
+	}
+	if err := requireSample(samples, backendFailuresSeries(s, backendC, "connect"), float64(badGatewayCount)); err != nil {
+		t.Errorf("after the kill: %v (timeout %v, other %v)", err,
+			samples[backendFailuresSeries(s, backendC, "timeout")], samples[backendFailuresSeries(s, backendC, "other")])
+	}
+	if err := requireSample(samples, backendFailuresSeries(s, backendA, "connect"), 0); err != nil {
+		t.Errorf("the Alive a: %v", err)
+	}
 }

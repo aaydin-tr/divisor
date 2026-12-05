@@ -2,131 +2,102 @@ package monitoring
 
 import (
 	"strconv"
-	"sync"
 
+	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
-	backendAddressLabel = "address"
-	backendIndexLabel   = "index"
+	addressLabel = "address"
+	indexLabel   = "index"
 )
 
-var backendLabels = []string{backendAddressLabel, backendIndexLabel}
+var backendLabels = []string{addressLabel, indexLabel}
 
 var (
-	processMemoryPercent = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "process_memory_percent",
-		Help: "Process memory usage percent",
-	})
-	totalMemoryPercent = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "total_memory_percent",
-		Help: "Total memory usage percent",
-	})
-	processMemoryMB = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "process_memory_mb",
-		Help: "Process memory usage in MB",
-	})
-	processCPUPercent = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "process_cpu_percent",
-		Help: "Process CPU usage percent",
-	})
-	totalCPUPercent = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "total_cpu_percent",
-		Help: "Total CPU usage percent",
-	})
-	totalGoroutine = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "total_goroutine",
-		Help: "Total number of goroutines",
-	})
-	openConnCount = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "open_conn_count",
-		Help: "Open connection count",
-	})
+	clientConnectionsDescription = prometheus.NewDesc("divisor_client_connections",
+		"Client connections open on the HTTP/1.1 listener", nil, nil)
+	backendConnectionsDescription = prometheus.NewDesc("divisor_backend_connections",
+		"Connections divisor holds open to the Backend", backendLabels, nil)
+	backendAliveDescription = prometheus.NewDesc("divisor_backend_alive",
+		"1 while the Backend is Alive, 0 while it is Down", backendLabels, nil)
 
-	backendTotalReqCount = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "backend_total_request_count",
-		Help: "Total request count for each backend",
-	}, backendLabels)
-	backendAvgResTime = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "backend_average_response_time",
-		Help: "Average response time for each backend",
-	}, backendLabels)
-	backendConnsCount = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "backend_connection_count",
-		Help: "Number of connections for each backend",
-	}, backendLabels)
-	backendAlive = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "backend_alive",
-		Help: "Whether the backend is alive or not",
-	}, backendLabels)
+	requestsDescription = prometheus.NewDesc("divisor_requests_total",
+		"Requests answered, by the Backend picked and the status the client got; empty address and index: no Backend was Alive",
+		[]string{addressLabel, indexLabel, "code"}, nil)
+	requestDurationDescription = prometheus.NewDesc("divisor_request_duration_seconds",
+		"Time from divisor starting on a request until it had the response it sends (a Streamed response's headers), by the Backend picked",
+		backendLabels, nil)
+	backendFailuresDescription = prometheus.NewDesc("divisor_backend_failures_total",
+		"Attempts that got no response from the Backend, by reason: connect, timeout, no_free_connection or other",
+		[]string{addressLabel, indexLabel, "reason"}, nil)
 )
 
-// backendGauges are the series labeled by Backend address and Index; each is
-// registered and, once no Backend has that address and Index, deleted.
-var backendGauges = []*prometheus.GaugeVec{backendTotalReqCount, backendAvgResTime, backendConnsCount, backendAlive}
-
-var registerPrometheusMetricsOnce sync.Once
-
-// registerPrometheusMetrics registers once per process: MustRegister panics
-// on a second registration, and Start may run more than once in tests.
-func registerPrometheusMetrics() {
-	registerPrometheusMetricsOnce.Do(registerAllPrometheusMetrics)
+var everyDivisorSeriesDescriptions = []*prometheus.Desc{
+	clientConnectionsDescription, backendConnectionsDescription, backendAliveDescription,
+	requestsDescription, requestDurationDescription, backendFailuresDescription,
 }
 
-func registerAllPrometheusMetrics() {
-	prometheus.MustRegister(processMemoryPercent)
-	prometheus.MustRegister(totalMemoryPercent)
-	prometheus.MustRegister(processMemoryMB)
-	prometheus.MustRegister(processCPUPercent)
-	prometheus.MustRegister(totalCPUPercent)
-	prometheus.MustRegister(totalGoroutine)
-	prometheus.MustRegister(openConnCount)
-	for _, gauge := range backendGauges {
-		prometheus.MustRegister(gauge)
+// metricsCollector builds every divisor series from the Metrics read each time /metrics is scraped;
+// a Backend a Reload removed is simply no longer in that read.
+type metricsCollector struct {
+	clientConnections ClientConnectionsCounter
+	statsAndMetrics   StatsAndMetricsSource
+}
+
+func (c *metricsCollector) Describe(descriptions chan<- *prometheus.Desc) {
+	for _, description := range everyDivisorSeriesDescriptions {
+		descriptions <- description
 	}
 }
 
-// backendSeriesLabels identifies one Backend's series: the Index keeps two
-// Backends sharing an address apart.
-type backendSeriesLabels struct {
-	address string
-	index   string
-}
-
-// Handing back the series reported last time drops those of a Backend a
-// Reload removed.
-func updatePrometheusMetrics(m *Monitoring, previouslyReportedBackends map[backendSeriesLabels]bool) map[backendSeriesLabels]bool {
-	processMemoryPercent.Set(float64(m.Memory.ProcessPercent))
-	totalMemoryPercent.Set(float64(m.Memory.TotalPercent))
-	processMemoryMB.Set(m.Memory.ProcessMB)
-	processCPUPercent.Set(m.Cpu.ProcessPercent)
-	totalCPUPercent.Set(m.Cpu.TotalPercent)
-	totalGoroutine.Set(float64(m.TotalGoroutine))
-	openConnCount.Set(float64(m.OpenConnectionCount))
-
-	reportedBackends := make(map[backendSeriesLabels]bool, len(m.Backends))
-	for _, backend := range m.Backends {
-		labels := backendSeriesLabels{address: backend.Addr, index: strconv.FormatUint(uint64(backend.BackendHash), 10)}
-		reportedBackends[labels] = true
-		backendTotalReqCount.WithLabelValues(labels.address, labels.index).Set(float64(backend.TotalReqCount))
-		backendAvgResTime.WithLabelValues(labels.address, labels.index).Set(backend.AvgResTime)
-		backendConnsCount.WithLabelValues(labels.address, labels.index).Set(float64(backend.ConnsCount))
-		backendAlive.WithLabelValues(labels.address, labels.index).Set(func() float64 {
-			if backend.IsHostAlive {
-				return 1
-			}
-			return 0
-		}())
+func (c *metricsCollector) Collect(metrics chan<- prometheus.Metric) {
+	gauge := func(description *prometheus.Desc, value float64, labelValues ...string) {
+		metrics <- prometheus.MustNewConstMetric(description, prometheus.GaugeValue, value, labelValues...)
+	}
+	if clientConnectionCount, measured := c.clientConnections.ClientConnectionsCount(); measured {
+		gauge(clientConnectionsDescription, float64(clientConnectionCount))
 	}
 
-	for labels := range previouslyReportedBackends {
-		if reportedBackends[labels] {
-			continue
+	counter := func(description *prometheus.Desc, value uint64, labelValues ...string) {
+		metrics <- prometheus.MustNewConstMetric(description, prometheus.CounterValue, float64(value), labelValues...)
+	}
+
+	scraped := c.statsAndMetrics.Metrics()
+	counter(requestsDescription, scraped.NoAliveBackendRequests.Count, "", "", statusCodeLabel(scraped.NoAliveBackendRequests.StatusCode))
+	for backendPosition := range scraped.Backends {
+		backend := &scraped.Backends[backendPosition]
+		address, index := backend.Address, strconv.Itoa(backend.Index)
+		gauge(backendConnectionsDescription, float64(backend.ConnectionCount), address, index)
+		gauge(backendAliveDescription, aliveAsGaugeValue(backend.IsAlive), address, index)
+		for _, requestCount := range backend.RequestCounts {
+			counter(requestsDescription, requestCount.Count, address, index, statusCodeLabel(requestCount.StatusCode))
 		}
-		for _, gauge := range backendGauges {
-			gauge.DeleteLabelValues(labels.address, labels.index)
+		metrics <- requestDurationHistogram(backend.RequestDurations, address, index)
+		for reason, failureCount := range backend.Failures {
+			counter(backendFailuresDescription, failureCount, address, index, types.BackendFailureReason(reason).String())
 		}
 	}
-	return reportedBackends
+}
+
+func statusCodeLabel(statusCode int) string {
+	if statusCode == types.StatusOutsideValidRange {
+		return "other"
+	}
+	return strconv.Itoa(statusCode)
+}
+
+func requestDurationHistogram(histogram types.RequestDurationHistogram, address, index string) prometheus.Metric {
+	cumulativeCountByUpperBound := make(map[float64]uint64, len(histogram.Buckets))
+	for _, bucket := range histogram.Buckets {
+		cumulativeCountByUpperBound[bucket.UpperBoundSeconds] = bucket.CumulativeCount
+	}
+	return prometheus.MustNewConstHistogram(requestDurationDescription, histogram.Count, histogram.SumSeconds, cumulativeCountByUpperBound, address, index)
+}
+
+func aliveAsGaugeValue(isAlive bool) float64 {
+	if isAlive {
+		return 1
+	}
+	return 0
 }

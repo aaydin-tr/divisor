@@ -43,6 +43,10 @@ func (m *MockProxy) Stat() types.ProxyStat {
 	}
 }
 
+func (m *MockProxy) Metrics() types.BackendMetrics {
+	return types.BackendMetrics{Address: m.Addr}
+}
+
 func (m *MockProxy) TotalRequestCount() uint64 {
 	return m.requestCount.Load()
 }
@@ -92,6 +96,7 @@ type MockBalancer struct{}
 
 func (m *MockBalancer) Serve() func(ctx *fasthttp.RequestCtx) { return func(*fasthttp.RequestCtx) {} }
 func (m *MockBalancer) Stats() []types.ProxyStat              { return nil }
+func (m *MockBalancer) Metrics() types.Metrics                { return types.Metrics{} }
 func (m *MockBalancer) Shutdown() error                       { return nil }
 
 const firstBackendPort = 8080

@@ -15,11 +15,11 @@ func noSystemStats() (systemStats, error) { return systemStats{}, nil }
 
 func TestStartRefusesAnAddressAnotherListenerHolds(t *testing.T) {
 	addr := freeAddr(t)
-	first, err := start(fixedConnections(0), &countingBalancer{}, addr, noSystemStats)
+	first, err := start(fixedConnections(0), fixedStatsAndMetrics{}, addr, noSystemStats)
 	require.NoError(t, err)
 	defer first.Shutdown(context.Background()) //nolint:errcheck
 
-	second, err := start(fixedConnections(0), &countingBalancer{}, addr, noSystemStats)
+	second, err := start(fixedConnections(0), fixedStatsAndMetrics{}, addr, noSystemStats)
 	if err == nil {
 		second.Shutdown(context.Background()) //nolint:errcheck
 	}
@@ -34,7 +34,7 @@ func TestStartBindsAnIPv6Address(t *testing.T) {
 	addr := free.Addr().String()
 	require.NoError(t, free.Close())
 
-	monitoringServer, err := start(fixedConnections(0), &countingBalancer{}, addr, noSystemStats)
+	monitoringServer, err := start(fixedConnections(0), fixedStatsAndMetrics{}, addr, noSystemStats)
 	require.NoError(t, err)
 	defer monitoringServer.Shutdown(context.Background()) //nolint:errcheck
 

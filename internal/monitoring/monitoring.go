@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"runtime"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/internal/server"
 	"github.com/fasthttp/router"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
@@ -22,8 +24,6 @@ import (
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 	"go.uber.org/zap"
 )
-
-const prometheusUpdateInterval = 5 * time.Second
 
 type Monitoring struct {
 	Backends            []types.ProxyStat `json:"backends"`
@@ -44,10 +44,17 @@ type MemStats struct {
 	ProcessMB      float64 `json:"process_mb"`
 }
 
-// OpenConnectionsCounter is the one thing monitoring needs from the running
-// server, whichever stack serves it.
-type OpenConnectionsCounter interface {
-	OpenConnectionsCount() int32
+// ClientConnectionsCounter is the one thing monitoring needs from the running
+// server, whichever stack serves it; measured is false where the stack cannot count.
+type ClientConnectionsCounter interface {
+	ClientConnectionsCount() (count int32, measured bool)
+}
+
+// StatsAndMetricsSource is what the Monitoring server reads from the Pool and its
+// Balancer: /stats and the dashboard read Stats, /metrics reads Metrics.
+type StatsAndMetricsSource interface {
+	Stats() []types.ProxyStat
+	Metrics() types.Metrics
 }
 
 // systemStats is the part of a snapshot read from the OS through gopsutil,
@@ -64,25 +71,31 @@ type systemStatsReader func() (systemStats, error)
 // system stats keep their last good values when a read fails, so one gopsutil
 // hiccup never publishes a zeroed snapshot.
 type statsCollector struct {
-	connections OpenConnectionsCounter
-	balancer    types.IBalancer
-	readSystem  systemStatsReader
+	connections     ClientConnectionsCounter
+	statsAndMetrics StatsAndMetricsSource
+	readSystem      systemStatsReader
 
 	mu             sync.Mutex
 	lastGoodSystem systemStats
 }
 
-func newStatsCollector(connections OpenConnectionsCounter, balancer types.IBalancer, readSystem systemStatsReader) *statsCollector {
-	return &statsCollector{connections: connections, balancer: balancer, readSystem: readSystem}
+func newStatsCollector(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetricsSource, readSystem systemStatsReader) *statsCollector {
+	return &statsCollector{connections: connections, statsAndMetrics: statsAndMetrics, readSystem: readSystem}
 }
 
 func (c *statsCollector) Snapshot() Monitoring {
-	snapshot := Monitoring{
-		Backends:            c.balancer.Stats(),
+	system := c.systemStatsKeepingLastGood()
+	openConnectionCount, _ := c.connections.ClientConnectionsCount()
+	return Monitoring{
+		Backends:            c.statsAndMetrics.Stats(),
 		TotalGoroutine:      runtime.NumGoroutine(),
-		OpenConnectionCount: c.connections.OpenConnectionsCount(),
+		OpenConnectionCount: openConnectionCount,
+		Cpu:                 system.Cpu,
+		Memory:              system.Memory,
 	}
+}
 
+func (c *statsCollector) systemStatsKeepingLastGood() systemStats {
 	system, err := c.readSystem()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -91,9 +104,7 @@ func (c *statsCollector) Snapshot() Monitoring {
 	} else {
 		c.lastGoodSystem = system
 	}
-	snapshot.Cpu = c.lastGoodSystem.Cpu
-	snapshot.Memory = c.lastGoodSystem.Memory
-	return snapshot
+	return c.lastGoodSystem
 }
 
 var processID = os.Getpid()
@@ -182,42 +193,33 @@ func (r *osSystemStatsReader) startMeasuringProcessCPU() error {
 }
 
 // Server is the monitoring HTTP server (dashboard, /stats, /metrics, probe
-// endpoints) plus the poller that feeds Prometheus. Start binds and serves
-// it; Shutdown stops the poller and the server, so neither touches the Pool
-// afterwards.
+// endpoints). Start binds and serves it; once Shutdown returns, nothing it
+// serves touches the Pool.
 type Server struct {
-	httpServer  *fasthttp.Server
-	stopPolling chan struct{}
-	pollingDone chan struct{}
-	stopOnce    sync.Once
+	httpServer *fasthttp.Server
 	// ready gates /ready only. Backend health never does: zero Alive
 	// Backends is divisor working, and gating on it risks a bootstrap deadlock.
 	ready atomic.Bool
 }
 
 // Start binds addr synchronously, so a bind failure is reported to the
-// caller instead of being logged from a goroutine; nothing polls before the
-// bind succeeds.
-func Start(connections OpenConnectionsCounter, balancer types.IBalancer, addr string) (*Server, error) {
-	return start(connections, balancer, addr, (&osSystemStatsReader{}).ReadSystemStats)
+// caller instead of being logged from a goroutine.
+func Start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetricsSource, addr string) (*Server, error) {
+	return start(connections, statsAndMetrics, addr, (&osSystemStatsReader{}).ReadSystemStats)
 }
 
-func start(connections OpenConnectionsCounter, balancer types.IBalancer, addr string, readSystem systemStatsReader) (*Server, error) {
+func start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetricsSource, addr string, readSystem systemStatsReader) (*Server, error) {
 	listener, err := server.Listen(addr)
 	if err != nil {
 		return nil, fmt.Errorf("monitoring server listen on %s: %w", addr, err)
 	}
 
-	registerPrometheusMetrics()
-	collector := newStatsCollector(connections, balancer, readSystem)
-
-	s := &Server{
-		stopPolling: make(chan struct{}),
-		pollingDone: make(chan struct{}),
-	}
-	s.httpServer = newMonitoringHTTPServer(collector, &s.ready)
+	s := &Server{}
+	s.httpServer = newMonitoringHTTPServer(
+		newStatsCollector(connections, statsAndMetrics, readSystem),
+		&metricsCollector{clientConnections: connections, statsAndMetrics: statsAndMetrics},
+		&s.ready)
 	s.ready.Store(true)
-	go s.pollPrometheus(collector)
 	go s.serve(listener, addr)
 	return s, nil
 }
@@ -226,7 +228,7 @@ func start(connections OpenConnectionsCounter, balancer types.IBalancer, addr st
 // graceful shutdown begins, so orchestrators stop routing new traffic.
 func (s *Server) MarkNotReady() { s.ready.Store(false) }
 
-func newMonitoringHTTPServer(collector *statsCollector, ready *atomic.Bool) *fasthttp.Server {
+func newMonitoringHTTPServer(statsCollector *statsCollector, metricsCollector *metricsCollector, ready *atomic.Bool) *fasthttp.Server {
 	r := router.New()
 	r.GET("/", func(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set("Content-Type", "text/html")
@@ -252,7 +254,7 @@ func newMonitoringHTTPServer(collector *statsCollector, ready *atomic.Bool) *fas
 
 	r.GET("/stats", func(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set("Content-Type", "application/json")
-		body, err := json.Marshal(collector.Snapshot())
+		body, err := json.Marshal(statsCollector.Snapshot())
 		if err != nil {
 			zap.S().Errorf("Error while parsing json, err: %v", err)
 			return
@@ -260,7 +262,7 @@ func newMonitoringHTTPServer(collector *statsCollector, ready *atomic.Bool) *fas
 		ctx.Response.SetBodyRaw(body)
 	})
 
-	r.GET("/metrics", fasthttpadaptor.NewFastHTTPHandler(promhttp.Handler()))
+	r.GET("/metrics", fasthttpadaptor.NewFastHTTPHandler(newMetricsHandler(metricsCollector)))
 
 	return &fasthttp.Server{
 		Handler:               r.Handler,
@@ -271,20 +273,13 @@ func newMonitoringHTTPServer(collector *statsCollector, ready *atomic.Bool) *fas
 	}
 }
 
-func (s *Server) pollPrometheus(collector *statsCollector) {
-	defer close(s.pollingDone)
-	ticker := time.NewTicker(prometheusUpdateInterval)
-	defer ticker.Stop()
-	var reportedBackends map[backendSeriesLabels]bool
-	for {
-		snapshot := collector.Snapshot()
-		reportedBackends = updatePrometheusMetrics(&snapshot, reportedBackends)
-		select {
-		case <-s.stopPolling:
-			return
-		case <-ticker.C:
-		}
-	}
+// newMetricsHandler serves the default registry (go_*, process_*, promhttp_*) beside this server's own
+// registry, so more than one Monitoring server can run in one process.
+func newMetricsHandler(collector *metricsCollector) http.Handler {
+	divisorSeries := prometheus.NewRegistry()
+	divisorSeries.MustRegister(collector)
+	gatherers := prometheus.Gatherers{prometheus.DefaultGatherer, divisorSeries}
+	return promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer, promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{}))
 }
 
 func (s *Server) serve(listener net.Listener, addr string) {
@@ -295,17 +290,11 @@ func (s *Server) serve(listener net.Listener, addr string) {
 	}
 }
 
-// Shutdown stops the poller, waits for a poll in flight, then shuts the
-// HTTP server down within ctx. Safe to call more than once.
+// Shutdown waits within ctx for the requests in flight, a scrape included,
+// and closes the listener. Safe to call more than once.
 func (s *Server) Shutdown(ctx context.Context) error {
 	// Defensive: Shutdown alone must never leave /ready answering 200.
 	s.MarkNotReady()
-	s.stopOnce.Do(func() { close(s.stopPolling) })
-	select {
-	case <-s.pollingDone:
-	case <-ctx.Done():
-		return fmt.Errorf("monitoring poller did not stop: %w", ctx.Err())
-	}
 	return s.httpServer.ShutdownWithContext(ctx)
 }
 

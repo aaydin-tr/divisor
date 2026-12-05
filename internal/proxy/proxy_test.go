@@ -340,12 +340,12 @@ func TestServerErrorStatusMapping(t *testing.T) {
 
 	dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	res := fasthttp.AcquireResponse()
-	p.serverError(res, dialTimeout)
+	p.serverError(res, dialTimeout, classifyBackendFailure(dialTimeout))
 	assert.Equal(t, fasthttp.StatusBadGateway, res.StatusCode())
 	assert.JSONEq(t, `{"message":"bad gateway"}`, string(res.Body()))
 
 	res = fasthttp.AcquireResponse()
-	p.serverError(res, fasthttp.ErrTimeout)
+	p.serverError(res, fasthttp.ErrTimeout, classifyBackendFailure(fasthttp.ErrTimeout))
 	assert.Equal(t, fasthttp.StatusGatewayTimeout, res.StatusCode())
 	assert.JSONEq(t, `{"message":"gateway timeout"}`, string(res.Body()))
 }

@@ -44,3 +44,75 @@ type ProxyStat struct {
 	IsHostAlive   bool      `json:"is_host_alive"`
 	BackendHash   uint32    `json:"backend_hash"`
 }
+
+// Metrics is what /metrics reads when it is scraped.
+type Metrics struct {
+	Backends []BackendMetrics
+	// NoAliveBackendRequests counts the requests answered because no Backend was Alive.
+	NoAliveBackendRequests RequestCount
+}
+
+// BackendMetrics is one Backend's numbers on /metrics: its Pool row (Index, liveness) and its proxy client's counters.
+type BackendMetrics struct {
+	Address         string
+	Index           int
+	IsAlive         bool
+	ConnectionCount int
+	// RequestCounts has one entry per status code the Backend's clients got at least once (ADR 0014).
+	RequestCounts []RequestCount
+	// RequestDurations observes the same requests as RequestCounts.
+	RequestDurations RequestDurationHistogram
+	// Failures counts the Attempts that got no response from the Backend, per Attempt unlike RequestCounts.
+	Failures BackendFailureCounts
+}
+
+// BackendFailureReason is why an Attempt got no response from its Backend (ADR 0014).
+type BackendFailureReason int
+
+const (
+	ConnectionFailure BackendFailureReason = iota
+	// ProxyTimeoutExpired is an Attempt that outlasted proxy_timeout: exactly the 504s divisor answers.
+	ProxyTimeoutExpired
+	// NoFreeConnection is an Attempt that found the Backend's max_conn full for max_conn_timeout.
+	NoFreeConnection
+	OtherBackendFailure
+	BackendFailureReasonCount
+)
+
+var backendFailureReasonNames = [BackendFailureReasonCount]string{
+	ConnectionFailure:   "connect",
+	ProxyTimeoutExpired: "timeout",
+	NoFreeConnection:    "no_free_connection",
+	OtherBackendFailure: "other",
+}
+
+// String is the reason label of divisor_backend_failures_total.
+func (r BackendFailureReason) String() string {
+	return backendFailureReasonNames[r]
+}
+
+// BackendFailureCounts counts failed Attempts by BackendFailureReason.
+type BackendFailureCounts [BackendFailureReasonCount]uint64
+
+// RequestDurationHistogram is how long answered requests took, from divisor starting on the request until it had
+// the response it sends (a Streamed response's headers).
+type RequestDurationHistogram struct {
+	Buckets    []RequestDurationBucket
+	Count      uint64
+	SumSeconds float64
+}
+
+// RequestDurationBucket counts the requests that took at most UpperBoundSeconds (cumulative, as Prometheus reads it).
+type RequestDurationBucket struct {
+	UpperBoundSeconds float64
+	CumulativeCount   uint64
+}
+
+// StatusOutsideValidRange stands for every status outside 100-599, which only a Middleware can set.
+const StatusOutsideValidRange = 0
+
+// RequestCount is how many answered requests got one status code, or StatusOutsideValidRange.
+type RequestCount struct {
+	StatusCode int
+	Count      uint64
+}

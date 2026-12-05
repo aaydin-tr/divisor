@@ -152,7 +152,7 @@ func stopReloading(configFileWatch *reload.ConfigFileWatch, reloader *reload.Rel
 }
 
 // Order matters: Reloads stop before the Pool does, and the monitoring server
-// polls balancer.Stats(), so it stops before the balancer does. monitoringServer
+// reads the balancer on every /stats and /metrics request, so it stops before the balancer does. monitoringServer
 // is nil when monitoring.disabled is set.
 func performGracefulShutdown(srv server.Server, monitoringServer *monitoring.Server, stopReloads func(), balancer types.IBalancer, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
