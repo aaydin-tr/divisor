@@ -57,14 +57,12 @@ docker run -d --name whoami-2 --hostname whoami-2 -p 9002:80 traefik/whoami
 ```
 
 The config, [`examples/quickstart-local.config.yaml`](../examples/quickstart-local.config.yaml),
-is all divisor needs. It sets three keys:
+is all divisor needs. It sets two keys:
 
 - `port: 8080` is where divisor listens for clients (on every interface, `0.0.0.0`,
   unless you set `host`).
 - `backends` lists the Backends, `localhost:9001` and `localhost:9002`, each as
   `host:port`; divisor always speaks plain HTTP to them.
-- `health_checker_time: 5s` is how often divisor Probes each Backend. The default
-  is `30s`; `5s` makes the demo below quicker.
 - No `type`, so the Balancer is `round-robin`.
 
 Download it and start divisor, giving `--config` an absolute path (without the
@@ -144,12 +142,13 @@ docker stop whoami-2
 Until the next Probe notices, divisor keeps sending `whoami-2` its share of
 requests, every other one here, and each of them gets a `502`: divisor does
 not retry a failed request on another Backend. That lasts until the next
-Probe round reaches `whoami-2`: at most `health_checker_time` plus
-`health_checker_timeout`, the bound on one Probe, so 10 seconds with this
-config. A round Probes one Backend after another, so with more Backends each
-one that is slow to answer before it adds its own wait. Then divisor logs
-`Backend is Down, leaving rotation` and every request goes to `whoami-1`.
-Start it again:
+Probe round reaches `whoami-2`: at most `health_checker_time`, how often
+divisor Probes each Backend, plus `health_checker_timeout`, the bound on one
+Probe, so at most 10 seconds with the defaults (`5s` each). A round Probes
+every Backend at the same time and acts on the results once the slowest Probe
+has answered, so the 10 seconds hold however many Backends are down. Then
+divisor logs `Backend is Down, leaving rotation` and every request goes to
+`whoami-1`. Start it again:
 
 ```bash
 docker start whoami-2

@@ -141,6 +141,19 @@ backends:
 			probeSettingsUp: true,
 		},
 		{
+			name: "a health_checker_timeout above health_checker_time is accepted",
+			next: `
+port: 8000
+health_checker_time: 1s
+health_checker_timeout: 10s
+backends:
+  - url: a:8080
+  - url: b:8080
+`,
+			kept:            []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			probeSettingsUp: true,
+		},
+		{
 			name: "writing out a default the running config left unset is no change",
 			next: `
 host: 0.0.0.0

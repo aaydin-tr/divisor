@@ -242,6 +242,15 @@ func TestHealthCheckerTimeout(t *testing.T) {
 		assert.Equal(t, 12*time.Second, config.HealthCheckerTimeout)
 	})
 
+	t.Run("a value above health_checker_time is accepted", func(t *testing.T) {
+		path := writeConfig(t, "port: \"8000\"\nhealth_checker_time: 2s\nhealth_checker_timeout: 10s\nbackends:\n  - url: localhost:8080\n")
+		config, err := ParseConfigFile(path)
+		assert.NoError(t, err)
+		assert.NoError(t, config.PrepareConfig())
+		assert.Equal(t, 2*time.Second, config.HealthCheckerTime)
+		assert.Equal(t, 10*time.Second, config.HealthCheckerTimeout)
+	})
+
 	t.Run("a negative value fails naming the key", func(t *testing.T) {
 		config := oneBackendConfig()
 		config.HealthCheckerTimeout = -time.Second
