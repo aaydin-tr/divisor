@@ -94,11 +94,22 @@ func TestPrepareConfig(t *testing.T) {
 		assert.Equal(t, uint(4), config.Backends[0].Weight)
 	})
 
-	t.Run("default HealthCheckerTime", func(t *testing.T) {
-		config := Config{Backends: []Backend{{Url: "localhost:8080"}}, Type: "round-robin", Port: "8000", HealthCheckerTime: -1}
+	for _, unsetHealthCheckerTime := range []time.Duration{0, -1} {
+		t.Run(fmt.Sprintf("health_checker_time %v means the 5s default", unsetHealthCheckerTime), func(t *testing.T) {
+			config := oneBackendConfig()
+			config.HealthCheckerTime = unsetHealthCheckerTime
+			err := config.PrepareConfig()
+			assert.Nil(t, err)
+			assert.Equal(t, 5*time.Second, config.HealthCheckerTime)
+		})
+	}
+
+	t.Run("an explicit health_checker_time is kept as written", func(t *testing.T) {
+		config := oneBackendConfig()
+		config.HealthCheckerTime = 30 * time.Second
 		err := config.PrepareConfig()
 		assert.Nil(t, err)
-		assert.Equal(t, DefaultHealthCheckerTime, config.HealthCheckerTime)
+		assert.Equal(t, 30*time.Second, config.HealthCheckerTime)
 	})
 
 	t.Run("default monitoring host and port", func(t *testing.T) {

@@ -64,7 +64,7 @@ type Pool struct {
 	nextBackendIndex int
 }
 
-// NewPool Probes every Backend once, synchronously, and Joins the Alive ones;
+// NewPool Probes every Backend once, concurrently, and Joins the Alive ones;
 // the periodic Probe loop does not run until StartHealthChecker.
 func NewPool(backends []*Backend, probe types.IsHostAlive, healthCheckInterval time.Duration, b Balancer) *Pool {
 	pool := &Pool{
@@ -81,8 +81,8 @@ func NewPool(backends []*Backend, probe types.IsHostAlive, healthCheckInterval t
 		backends[position].AddressOccurrence = addressOccurrence
 	}
 
-	for _, backend := range backends {
-		pool.registerNewBackend(backend, probe(backend.ProbeURL, backend.ExpectedProbeStatus))
+	for position, isAlive := range pool.probeConcurrently(backends) {
+		pool.registerNewBackend(backends[position], isAlive)
 	}
 
 	return pool
@@ -128,19 +128,25 @@ func (p *Pool) currentHealthCheckInterval() time.Duration {
 	return time.Duration(p.healthCheckInterval.Load())
 }
 
-// ProbeAllBackends Probes every Backend and applies the liveness transitions.
-// The Probe loop and tests share it.
+// ProbeAllBackends Probes every Backend concurrently, then applies the
+// liveness transitions in config order. The Probe loop and tests share it. A
+// no-op after Shutdown.
 func (p *Pool) ProbeAllBackends() {
 	p.transitionsMu.Lock()
 	defer p.transitionsMu.Unlock()
+	if helper.IsClosed(p.stopHealthChecker) {
+		return
+	}
 	if probeRoundBalancer, keepsTimeByProbeRounds := p.balancer.(ProbeRoundBalancer); keepsTimeByProbeRounds {
 		probeRoundBalancer.ProbeRoundStarted()
 	}
-	for _, backend := range p.Backends() {
-		if helper.IsClosed(p.stopHealthChecker) {
-			return
-		}
-		p.updateLiveness(backend, p.probe(backend.ProbeURL, backend.ExpectedProbeStatus))
+	backends := p.Backends()
+	probeResults := p.probeConcurrently(backends)
+	if helper.IsClosed(p.stopHealthChecker) {
+		return
+	}
+	for position, isAlive := range probeResults {
+		p.updateLiveness(backends[position], isAlive)
 	}
 }
 
@@ -212,8 +218,8 @@ func addressOccurrencesOf(backendsInConfigOrder []*Backend) []int {
 	return occurrences
 }
 
-// probeConcurrently bounds a Reload adding many unreachable Backends to one
-// Probe timeout, not one per Backend; it holds up Probe rounds and shutdown.
+// probeConcurrently bounds a Probe round, startup, or a Reload adding Backends
+// to one Probe timeout, however many Backends are unreachable.
 func (p *Pool) probeConcurrently(backends []*Backend) []bool {
 	isAlive := make([]bool, len(backends))
 	var probes sync.WaitGroup

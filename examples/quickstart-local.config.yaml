@@ -4,4 +4,3 @@ port: 8080
 backends:
   - url: localhost:9001
   - url: localhost:9002
-health_checker_time: 5s

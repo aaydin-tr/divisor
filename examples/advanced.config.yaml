@@ -1,7 +1,7 @@
 type: round-robin # The Balancer: round-robin, w-round-robin, ip-hash, random, least-connection or least-response-time. Default: round-robin
 port: 8000 # Port divisor listens on for clients. Required
 host: 0.0.0.0 # Address divisor listens on for clients. Default: 0.0.0.0 (accepts outside traffic; the Monitoring server stays on localhost by default)
-health_checker_time: 30s # Interval between Probe rounds; each round Probes every Backend, Alive and Down. 0 or negative means the default. Default: 30 seconds
+health_checker_time: 5s # Interval between Probe rounds; each round Probes every Backend, Alive and Down. 0 or negative means the default. Default: 5 seconds
 health_checker_timeout: 5s # Bound on each Probe as a whole (connect, send, answer). 0 means the default; negative is a startup error. Default: 5 seconds
 backends:
   - url: localhost:8080 # Backend address, host:port; an optional http:// is stripped, https://, a path or a query is a startup error

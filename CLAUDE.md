@@ -114,10 +114,13 @@ helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor -f values.yaml
   each round's Probes on a `pool.ProbeRoundBalancer`, builds `Stats()` rows
   in config order (`BackendHash` is the Backend's Index: its config position
   at boot, a never-used-before number for a Backend a Reload added), and closes every proxy on
-  `Shutdown()`. `NewPool` Probes once synchronously and does not start the
-  loop; `StartHealthChecker()` does. `ProbeAllBackends()` is the one Probe
-  round, shared by the loop and by tests, so unit tests never race a
-  goroutine. A Reload goes through `SetProbeSettings()` (only when it changes them: it restarts the loop timer) and
+  `Shutdown()`. A round Probes every Backend concurrently
+  (`probeConcurrently`, the helper a Reload's added Backends use too), then
+  applies the transitions one at a time in config order, none once shutdown
+  began; it lasts as long as its slowest Probe. `NewPool` runs one such round
+  synchronously and does not start the loop; `StartHealthChecker()` does.
+  `ProbeAllBackends()` is the one Probe round, shared by the loop and by
+  tests, so unit tests never race the loop. A Reload goes through `SetProbeSettings()` (only when it changes them: it restarts the loop timer) and
   `ReplaceBackends()` (added Backends Probed concurrently and Joined, removed ones Leave
   and close, survivors untouched except that a `pool.RingBalancer` re-places one whose
   `AddressOccurrence` shifted); `transitionsMu` makes Probe rounds and
@@ -196,7 +199,7 @@ when `Pick` returns nil.
 
 `pkg/config`:
 - YAML-based configuration with validation in `PrepareConfig()`; decoding is strict (`KnownFields`), so an unknown or removed key is a startup error
-- Auto-sets defaults if not specified (e.g., `health_checker_time: 30s`, `type: round-robin`)
+- Auto-sets defaults if not specified (e.g., `health_checker_time: 5s`, `type: round-robin`)
 - Backend `url` is normalized to a dialable Backend address (`host:port`): optional `http://` and bare trailing slash stripped, missing port defaults to 80; path/query/userinfo and `https://` are rejected at startup (ADR 0004: backends are plaintext-only)
 - HTTP/2 requires TLS (cert_file + key_file must be provided); on any `http_version`, one of the two set without the other is a startup error naming the missing key
 - Backend `health_check_path` must start with `/` (startup error naming the Backend's index)
