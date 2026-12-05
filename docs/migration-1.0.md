@@ -49,6 +49,7 @@ Balancing and monitoring
 
 - [ ] [Expect each ip-hash client to move once](#ip-hash-clients-move-to-a-new-backend-once)
 - [ ] [Re-key dashboards built on `backend_hash`](#stats-backend_hash-and-avg_res_time-changed-meaning)
+- [ ] [Move dashboards and alerts to the `divisor_` metric names](#prometheus-metrics-are-renamed)
 
 Building
 
@@ -384,7 +385,7 @@ running.
 Backends or a mistyped url, and supervisors that restarted divisor to bring
 Backends back.
 
-**What to do:** alert on Backend liveness instead: `backend_alive` on
+**What to do:** alert on Backend liveness instead: `divisor_backend_alive` on
 `/metrics`, `is_host_alive` on `/stats`, and the rate of `503` answers. The
 new `/ready` endpoint on the Monitoring server does not reflect Backend
 health, by design. See [Observability](observability.md).
@@ -517,13 +518,14 @@ client.
 - `backend_hash` was a CRC32 hash of the address and config position. It is
   now the Backend's Index: its config position at startup (`0`, `1`, …), and
   a never-used number for a Backend a Reload adds.
-- `avg_res_time` and the `backend_average_response_time` metric were whole
-  milliseconds averaged over all requests, failed ones included. They are now
-  fractional milliseconds averaged over successful requests only.
+- `avg_res_time` was whole milliseconds averaged over all requests, failed
+  ones included. It is now fractional milliseconds averaged over successful
+  requests only.
 
-Prometheus metric names and the `address` label are unchanged. Every
-`backend_*` series gains an `index` label carrying the same Index, so two
-Backends with the same address no longer share one series.
+1.0 kept the Prometheus metric names and added an `index` label carrying the
+same Index to every per-Backend series, so two Backends with the same address
+no longer share one series. 1.2.0 then renamed the metrics: see
+[Prometheus metrics are renamed](#prometheus-metrics-are-renamed).
 
 **Who is affected:** dashboards and scripts that store `backend_hash` values or
 compare response times across the upgrade, and recording rules or alerts that
@@ -531,6 +533,28 @@ match a `backend_*` series's full label set.
 
 **What to do:** key Backends by `addr` (or the new `backend_hash`), and start
 response-time baselines over.
+
+### Prometheus metrics are renamed
+
+**What changed:** since 1.2.0, every divisor series on `/metrics` has the
+`divisor_` prefix, and divisor no longer exports its own copies of process
+metrics. `backend_alive` is `divisor_backend_alive`,
+`backend_connection_count` is `divisor_backend_connections` and
+`open_conn_count` is `divisor_client_connections` (absent with
+`server.http_version: http2`). `backend_total_request_count` and
+`backend_average_response_time` gave way to the `divisor_requests_total`
+counter and the `divisor_request_duration_seconds` histogram. The process
+CPU, memory and goroutine gauges are gone in favor of the standard
+`process_*` and `go_*` series, and the host-wide `total_cpu_percent` and
+`total_memory_percent` are gone without a replacement. No series is exported
+under both names. `/stats` and the dashboard did not change.
+
+**Who is affected:** every Prometheus dashboard, recording rule and alert on
+divisor's metrics.
+
+**What to do:** rewrite each query with the table in
+[Metric names before 1.2.0](observability.md#metric-names-before-120), and
+move host-wide CPU and memory panels to node_exporter before upgrading.
 
 ## Building
 
@@ -567,10 +591,10 @@ upgrade:
 - `server.tcp_keepalive_period` now takes effect on both stacks. In 0.x it
   did nothing.
 - `/stats` lists every Backend in config order, Down ones included.
-- `/stats` `cpu.process_percent` and the `process_cpu_percent` metric report
-  the CPU the process used over the last few seconds. Earlier releases,
-  1.0.0 included, averaged it over the whole time since startup, so a spike
-  barely moved them.
+- `/stats` `cpu.process_percent` (and, until 1.2.0, the `process_cpu_percent`
+  metric) reports the CPU the process used over the last few seconds. Earlier
+  releases, 1.0.0 included, averaged it over the whole time since startup, so
+  a spike barely moved it.
 
 ## New in 1.0, nothing to migrate
 

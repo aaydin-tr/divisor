@@ -14,7 +14,7 @@ func burnOneCPU(duration time.Duration) {
 }
 
 func TestProcessCPUPercentReportsTheLatestWindowNotTheLifetimeAverage(t *testing.T) {
-	collector := newStatsCollector(fixedConnections(0), &countingBalancer{}, (&osSystemStatsReader{}).ReadSystemStats)
+	collector := newStatsCollector(fixedConnections(0), fixedStatsAndMetrics{}, (&osSystemStatsReader{}).ReadSystemStats)
 	collector.Snapshot()
 
 	burnOneCPU(minimumProcessCPUWindow + 200*time.Millisecond)
@@ -29,13 +29,13 @@ func TestProcessCPUPercentReportsTheLatestWindowNotTheLifetimeAverage(t *testing
 
 func TestProcessCPUPercentFirstReadingReportsTheCPUUsedSinceTheProcessStarted(t *testing.T) {
 	burnOneCPU(300 * time.Millisecond)
-	collector := newStatsCollector(fixedConnections(0), &countingBalancer{}, (&osSystemStatsReader{}).ReadSystemStats)
+	collector := newStatsCollector(fixedConnections(0), fixedStatsAndMetrics{}, (&osSystemStatsReader{}).ReadSystemStats)
 
 	assert.Greater(t, collector.Snapshot().Cpu.ProcessPercent, 0.0, "the process has burned CPU since it started")
 }
 
 func TestProcessCPUPercentReadSoonAfterAnotherRepeatsIt(t *testing.T) {
-	collector := newStatsCollector(fixedConnections(0), &countingBalancer{}, (&osSystemStatsReader{}).ReadSystemStats)
+	collector := newStatsCollector(fixedConnections(0), fixedStatsAndMetrics{}, (&osSystemStatsReader{}).ReadSystemStats)
 	collector.Snapshot()
 	time.Sleep(minimumProcessCPUWindow + 200*time.Millisecond)
 	idleReading := collector.Snapshot().Cpu.ProcessPercent

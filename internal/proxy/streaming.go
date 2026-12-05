@@ -85,22 +85,12 @@ func moveWholeResponse(backendRes, res *fasthttp.Response) error {
 	var body bytes.Buffer
 	if backendRes.IsBodyStream() {
 		if _, err := body.ReadFrom(backendRes.BodyStream()); err != nil {
-			return asGatewayTimeout(err)
+			return err
 		}
 	}
 	backendRes.CopyTo(res)
 	res.SetBodyRaw(body.Bytes())
 	return nil
-}
-
-// asGatewayTimeout maps a Backend read deadline expiring mid-body to ErrTimeout (504), as fasthttp
-// does for one expiring on the headers. A connect or DNS lookup timing out stays a 502.
-func asGatewayTimeout(err error) error {
-	var backendReadError *net.OpError
-	if errors.As(err, &backendReadError) && backendReadError.Op == "read" && backendReadError.Timeout() {
-		return fasthttp.ErrTimeout
-	}
-	return err
 }
 
 // streamEndCause is why a Streamed response ended, as debug logs name it.

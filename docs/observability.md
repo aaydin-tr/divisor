@@ -99,7 +99,7 @@ off, probe endpoints included.
 | --- | --- |
 | `/` | A dashboard: CPU and RAM usage, goroutines, open connections, and a row per Backend. It needs no internet access: divisor serves everything it loads |
 | `/stats` | The same data as JSON, read at request time |
-| `/metrics` | Prometheus metrics, refreshed every 5 seconds |
+| `/metrics` | Prometheus metrics, read at scrape time |
 | `/healthz` | Liveness: `200` whenever the process runs |
 | `/ready` | Readiness: `200` once the listeners are bound, `503` from the moment graceful shutdown begins |
 
@@ -122,60 +122,199 @@ probes.
 }
 ```
 
-`backends` has one row per Backend, in config order, Down Backends included;
-the fields mean the same as the `backend_*` metrics below. `backend_hash` is
-the Backend's Index: its config position at boot, a number never used before
-for a Backend a Reload added. `last_use_time` is the last time divisor used a
-connection to the Backend. `cpu.process_percent` is the CPU the divisor process
-used since the previous reading (at least one second ago; for the first reading,
-since divisor started), in percent of one CPU.
+`backends` has one row per Backend, in config order, Down Backends included:
+
+| Field | Meaning |
+| --- | --- |
+| `addr` | The Backend address |
+| `total_req_count` | Requests routed to the Backend since start, failed and short-circuited ones included (its latest `request_seq`). It counts every try at the Backend, where `divisor_requests_total` counts each client request once, so the two can differ |
+| `avg_res_time` | Lifetime average response time of the Backend's successful requests, in milliseconds; a Streamed response counts its time to the first response byte |
+| `last_use_time` | The last time divisor used a connection to the Backend |
+| `conns_count` | Open connections from divisor to the Backend, busy and idle |
+| `is_host_alive` | `true` while the Backend is Alive, `false` while it is Down |
+| `backend_hash` | The Backend's Index: its config position at boot, a number never used before for a Backend a Reload added |
+
+`cpu` and `memory` are read from the operating system: `cpu.process_percent`
+is the CPU the divisor process used since the previous reading (at least one
+second ago; for the first reading, since divisor started), in percent of one
+CPU; `cpu.total_percent` and `memory.total_percent` are the whole host's.
+`open_conn_count` is the open client connections on the HTTP/1.1 listener,
+always `0` with `server.http_version: http2`. `/metrics` carries none of the
+CPU and memory numbers: use the standard `process_*` series, or node_exporter
+for the host.
 
 ### Prometheus metrics
 
-`/metrics` serves these gauges, refreshed from the same data every 5 seconds,
-so scraping more often only repeats samples:
+`/metrics` serves these series, read from the same data when it is scraped, so
+a request is in the very next scrape:
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `backend_alive` | `address`, `index` | `1` while the Backend is Alive, `0` while it is Down |
-| `backend_total_request_count` | `address`, `index` | Requests routed to the Backend since start, failed and short-circuited ones included (its latest `request_seq`) |
-| `backend_average_response_time` | `address`, `index` | Lifetime average response time of the Backend's successful requests, in milliseconds; a Streamed response counts its time to the first response byte |
-| `backend_connection_count` | `address`, `index` | Open connections from divisor to the Backend, busy and idle |
-| `open_conn_count` | | Open client connections on the HTTP/1.1 listener; always `0` with `server.http_version: http2` |
-| `total_goroutine` | | Goroutines in the divisor process |
-| `process_cpu_percent` | | CPU usage of the divisor process over the last 1 to 5 seconds, in percent of one CPU, so above `100` when it uses more than one |
-| `total_cpu_percent` | | CPU usage of the whole host, in percent |
-| `process_memory_mb` | | Memory used by the divisor process, in MB |
-| `process_memory_percent` | | Memory used by the divisor process, in percent of the host's |
-| `total_memory_percent` | | Memory used on the whole host, in percent |
+| `divisor_requests_total` | `address`, `index`, `code` | Counter of the requests divisor answered, by the Backend picked and the status the client got (see [Request counts](#request-counts)) |
+| `divisor_request_duration_seconds` | `address`, `index` | Histogram of how long divisor took to answer those requests, in seconds, by the Backend picked (see [Request latency](#request-latency)) |
+| `divisor_backend_failures_total` | `address`, `index`, `reason` | Counter of the times a Backend gave no response, by why: `connect`, `timeout`, `no_free_connection` or `other` (see [Backend failures](#backend-failures)) |
+| `divisor_backend_alive` | `address`, `index` | Gauge: `1` while the Backend is Alive, `0` while it is Down |
+| `divisor_backend_connections` | `address`, `index` | Gauge of the open connections from divisor to the Backend, busy and idle |
+| `divisor_client_connections` | | Gauge of the open client connections on the HTTP/1.1 listener. Absent with `server.http_version: http2`, where divisor does not count them, rather than a misleading `0` |
 
 The `address` label is the Backend address and `index` its Index, the
 number `/stats` shows as `backend_hash`, so each Backend has its own series,
 even two listing the same address. When a Reload removes a Backend, its
 series disappear. The endpoint also serves the Prometheus Go client's standard
-`go_*` runtime metrics, `process_*` metrics (on Linux) and `promhttp_*`
-metrics about `/metrics` itself.
+`go_*` runtime metrics (`go_goroutines`, memory and garbage collection),
+`process_*` metrics (on Linux: CPU seconds, resident memory, open file
+descriptors) and `promhttp_*` metrics about `/metrics` itself.
 
-`backend_total_request_count` is a gauge that only grows for the life of the
-process, so `rate()` works on it (Prometheus 3 annotates the query because
-the name does not end in `_total`). Some starting points:
+Some starting points; the sections below have more:
 
 ```promql
 # A Backend is Down
-backend_alive == 0
+divisor_backend_alive == 0
 
 # Every Backend is Down: divisor is answering 503
-sum(backend_alive) == 0
-
-# Requests per second per Backend
-rate(backend_total_request_count[5m])
+sum(divisor_backend_alive) == 0
 
 # Requests per second per Backend address, summing Backends that share one
-sum by (address) (rate(backend_total_request_count[5m]))
+sum by (address) (rate(divisor_requests_total{address!=""}[5m]))
+
+# Share of requests answered with a 5xx
+sum(rate(divisor_requests_total{code=~"5.."}[5m])) / sum(rate(divisor_requests_total[5m]))
 ```
 
 A minimal scrape config is
 [`examples/observability/prometheus.yml`](../examples/observability/prometheus.yml).
+
+### Request counts
+
+`divisor_requests_total` counts one request for every Access log line, with
+that line's `status` as `code` and its `backend` as `address` and `index`
+(whether the Access log is on or not):
+
+- `code` is the exact status the client got, after every Middleware: a
+  Backend's own status, divisor's `502` (the Backend failed or was
+  unreachable) or `504` (`server.proxy_timeout` expired), a Middleware's
+  status when it answered the request itself (a Short-circuit), or `500` when
+  a Middleware returned an error. A status outside 100–599, which only a
+  Middleware can set, counts as `code="other"`.
+- A request a Middleware answered or failed on counts under the Backend that
+  was picked for it, as its Access log line names it.
+- The `503` divisor answers when no Backend is Alive counts with `address=""`
+  and `index=""`. A Backend's own `503` carries that Backend's labels, so
+  `{code="503", address=""}` means exactly "no Alive Backend". This series is
+  there at `0` from startup; any other `code` series appears with its first
+  request.
+- A [Streamed response](configuration.md#streamed-responses) counts when its
+  headers arrive, not when its stream ends, so a long event stream is in the
+  request rate from its start (its Access log line comes at the end).
+- Requests the server rejects before divisor routes them are not counted,
+  just as they get no Access log line: a body over
+  `server.max_request_body_size`, a malformed request, an oversized header or
+  a read timeout.
+
+```promql
+# Share of requests answered with a 5xx, per Backend address
+sum by (address) (rate(divisor_requests_total{code=~"5.."}[5m]))
+  / sum by (address) (rate(divisor_requests_total[5m]))
+
+# Share of all requests answered with a 5xx, the no-Alive-Backend 503s included
+sum(rate(divisor_requests_total{code=~"5.."}[5m])) / sum(rate(divisor_requests_total[5m]))
+
+# Divisor answered 503 because no Backend was Alive
+increase(divisor_requests_total{code="503", address=""}[5m]) > 0
+```
+
+### Request latency
+
+`divisor_request_duration_seconds` is a histogram with one observation for
+every request `divisor_requests_total` counts under a Backend, so a Backend's
+`_count` equals its `divisor_requests_total` summed over every `code`. The
+`503` answered because no Backend was Alive is not observed.
+
+- The duration runs from divisor starting on the request until it has the
+  response it will send: what the client waited for divisor and the Backend
+  together, Middlewares included. It is the Access log's `duration`, except
+  for a Streamed response, whose duration ends when its headers arrive, so an
+  hour-long stream does not drown the histogram.
+- Failed requests are observed too: a `504` lands at about
+  `server.proxy_timeout`, so hanging Backends show in the high percentiles.
+- The bucket bounds are fixed, in seconds: 0.00025, 0.0005, 0.001, 0.0025,
+  0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60.
+- Every Backend's histogram is there with all buckets at `0` from startup.
+
+Read latency next to the error rate above: while a Backend is down, divisor
+answers its requests with fast `502`s, which pull the low percentiles down and
+make the latency look better just as the errors rise.
+
+```promql
+# p99 latency per Backend address over the last 5 minutes, in seconds
+histogram_quantile(0.99,
+  sum by (address, le) (rate(divisor_request_duration_seconds_bucket[5m])))
+
+# Average latency per Backend address, in seconds
+sum by (address) (rate(divisor_request_duration_seconds_sum[5m]))
+  / sum by (address) (rate(divisor_request_duration_seconds_count[5m]))
+```
+
+### Backend failures
+
+`divisor_backend_failures_total` counts the times divisor sent a request to a
+Backend and got no response from it, by `reason`:
+
+| `reason` | Meaning | The client got |
+| --- | --- | --- |
+| `connect` | Divisor could not open a connection: the Backend refused it, reset it while it was being opened, or did not answer within the dial timeout (3s). No part of the request reached the Backend | `502` |
+| `timeout` | `server.proxy_timeout` expired before the Backend's response was in: exactly the `504`s divisor answered | `504` |
+| `no_free_connection` | All the Backend's `backends[].max_conn` connections stayed busy for `backends[].max_conn_timeout` (when `server.proxy_timeout` expires first, it is a `timeout`): raise `max_conn` or add capacity | `502` |
+| `other` | Every other failure, such as a connection closed or reset before the response, or a malformed response | `502` |
+
+- A Backend that answers, even with a `5xx`, is not a failure: that answer is
+  in `divisor_requests_total` under its own `code`.
+- A failure is counted even when a Middleware then answers the client itself
+  (for example an `OnResponse` fallback that sends a `200`): this counter is
+  about the Backend, not about what the client got.
+- A [Streamed response](configuration.md#streamed-responses) cut after its
+  headers is not a failure: the Backend did respond.
+- Every Backend has all four `reason` series, at `0` from startup.
+
+The two counters answer different questions. `divisor_requests_total` counts
+client requests, by the answer the client got; `divisor_backend_failures_total`
+counts tries at one Backend, by what went wrong there. Today every request is
+tried at one Backend only, so a `connect` failure also shows as a `502` in
+`divisor_requests_total`, unless a Middleware answered instead.
+
+```promql
+# Failures per second per Backend address, by reason
+sum by (address, reason) (rate(divisor_backend_failures_total[5m]))
+
+# A Backend is refusing connections or unreachable
+sum by (address) (increase(divisor_backend_failures_total{reason="connect"}[5m])) > 0
+
+# A Backend's connection limit is too small
+sum by (address) (rate(divisor_backend_failures_total{reason="no_free_connection"}[5m])) > 0
+```
+
+### Metric names before 1.2.0
+
+1.2.0 renamed every divisor series once, gave each the `divisor_` prefix,
+and removed divisor's own copies of process metrics. No series is exported
+under both names. Every per-Backend series keeps its `address` and `index`
+labels.
+
+| Before 1.2.0 | Since 1.2.0 |
+| --- | --- |
+| `backend_alive` | `divisor_backend_alive` |
+| `backend_connection_count` | `divisor_backend_connections` |
+| `open_conn_count` | `divisor_client_connections`, absent with `server.http_version: http2` instead of `0` |
+| `backend_total_request_count` | `sum without (code) (divisor_requests_total)`, a counter of client requests. The per-try count stays in `/stats` as `total_req_count` |
+| `backend_average_response_time` | `rate(divisor_request_duration_seconds_sum[5m]) / rate(divisor_request_duration_seconds_count[5m])`, in seconds rather than milliseconds, failed requests included. The lifetime average stays in `/stats` as `avg_res_time` |
+| `total_goroutine` | `go_goroutines` |
+| `process_cpu_percent` | `rate(process_cpu_seconds_total[1m]) * 100` (Linux) |
+| `process_memory_mb` | `process_resident_memory_bytes / 1024 / 1024` (Linux) |
+| `process_memory_percent` | Removed. With node_exporter: `process_resident_memory_bytes / node_memory_MemTotal_bytes * 100` |
+| `total_cpu_percent` | Removed, no replacement on `/metrics`: use node_exporter |
+| `total_memory_percent` | Removed, no replacement on `/metrics`: use node_exporter |
+
+`/stats` and the dashboard did not change.
 
 ## Shipping logs to Loki
 

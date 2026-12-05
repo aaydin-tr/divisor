@@ -296,6 +296,19 @@ func (p *Pool) Stats() []types.ProxyStat {
 	return stats
 }
 
+// BackendMetrics lists every Backend in config order, as Stats does.
+func (p *Pool) BackendMetrics() []types.BackendMetrics {
+	backends := p.Backends()
+	metrics := make([]types.BackendMetrics, len(backends))
+	for i, backend := range backends {
+		backendMetrics := backend.Proxy.Metrics()
+		backendMetrics.Index = backend.Index
+		backendMetrics.IsAlive = backend.isAlive.Load()
+		metrics[i] = backendMetrics
+	}
+	return metrics
+}
+
 // Shutdown stops the Probe loop, waits for a round in flight, then closes
 // every Backend's connections. Safe to call more than once.
 func (p *Pool) Shutdown() error {

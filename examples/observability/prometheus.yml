@@ -1,4 +1,4 @@
-# divisor refreshes its gauges every 5s, so a shorter interval only repeats samples.
+# divisor reads its metrics at scrape time.
 global:
   scrape_interval: 15s
 

@@ -20,7 +20,7 @@ High
 - [x] [F1c — A shorter default Probe interval](#f1c)
 - [ ] [F2 — TLS certificate reload without a restart](#f2)
 - [ ] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
-- [ ] [F4 — Request metrics: status codes and latency](#f4)
+- [x] [F4 — Request metrics: status codes and latency](#f4)
 - [x] [F5 — A load-aware least-response-time](#f5)
 - [ ] [F6 — One Backend per DNS record](#f6)
 - [ ] [F7 — The Client IP behind a trusted proxy](#f7)
@@ -569,8 +569,11 @@ here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
 
 Reviewed 2026-11-16, design settled 2026-12-03:
 [ADR 0014](development/adr/0014-request-metrics-count-access-log-lines.md)
-holds every decision and the options turned down. Not implemented. One change
-in 1.1.0, ahead of [F1a](#f1a).
+holds every decision and the options turned down. Implemented 2026-12-05
+(`.scratch/request-metrics/`), in 1.2.0 since 1.1.0 was already tagged, ahead
+of [F1a](#f1a). One departure from the ADR: each Monitoring server registers
+the collector on its own registry, served together with the default one, so
+two can start in one process. The hot-path A/B found no measurable cost.
 
 - **Gap:** `/metrics` has gauges only
   ([internal/monitoring/prometheus.go:17-63](internal/monitoring/prometheus.go#L17-L63)):
@@ -598,8 +601,8 @@ in 1.1.0, ahead of [F1a](#f1a).
     `HTTPCode_Target_5XX`; Envoy has response flags. A 502 the Backend
     returned and a 502 divisor made because the Backend was unreachable call
     for different reactions.
-- **Verified in the code** (2026-11-16, client_golang as pinned in go.mod;
-  the last three on 2026-12-03):
+- **Verified in the code** before the change (2026-11-16, client_golang as
+  pinned in go.mod; the last three on 2026-12-03):
   - A poller copies every metric every 5s (`prometheusUpdateInterval`,
     [internal/monitoring/monitoring.go:26](internal/monitoring/monitoring.go#L26))
     from the Pool's stats and gopsutil. Nothing touches Prometheus during a

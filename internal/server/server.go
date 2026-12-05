@@ -20,7 +20,7 @@ import (
 // Server is a running client-facing listener, stack-agnostic.
 type Server interface {
 	Shutdown(ctx context.Context) error
-	OpenConnectionsCount() int32
+	ClientConnectionsCount() (count int32, measured bool)
 }
 
 // Start serves ln in the background. The returned channel delivers the error
@@ -39,7 +39,9 @@ func Start(cfg *config.Config, balancer types.IBalancer, ln net.Listener) (Serve
 type fasthttpServer struct{ *fasthttp.Server }
 
 func (s fasthttpServer) Shutdown(ctx context.Context) error { return s.ShutdownWithContext(ctx) }
-func (s fasthttpServer) OpenConnectionsCount() int32        { return s.GetOpenConnectionsCount() }
+func (s fasthttpServer) ClientConnectionsCount() (count int32, measured bool) {
+	return s.GetOpenConnectionsCount(), true
+}
 
 func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener) (Server, <-chan error, error) {
 	srv := &fasthttp.Server{
@@ -91,8 +93,8 @@ type netHttpServer struct{ *http.Server }
 func (s netHttpServer) Shutdown(ctx context.Context) error { return s.Server.Shutdown(ctx) }
 
 // TODO: Implement net/http connection count (ConnState hook); net/http does
-// not expose one.
-func (s netHttpServer) OpenConnectionsCount() int32 { return 0 }
+// not expose one. Until then the count is reported as not measured.
+func (s netHttpServer) ClientConnectionsCount() (count int32, measured bool) { return 0, false }
 
 func startNetHttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener) (Server, <-chan error, error) {
 	var protocols http.Protocols

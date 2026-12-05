@@ -1,6 +1,8 @@
 package core
 
 import (
+	"sync/atomic"
+
 	ip_hash "github.com/aaydin-tr/divisor/core/ip-hash"
 	least_connection "github.com/aaydin-tr/divisor/core/least-connection"
 	least_response_time "github.com/aaydin-tr/divisor/core/least-response-time"
@@ -29,15 +31,18 @@ var balancers = map[string]func(*config.Config) pool.Balancer{
 // them.
 type LoadBalancer interface {
 	types.IBalancer
+	// Metrics is the read beside Stats that /metrics takes on every scrape.
+	Metrics() types.Metrics
 	// ApplyReload swaps in an accepted Reload's Backend set and Probe
 	// settings; calls must not overlap.
 	ApplyReload(plan *config.ReloadPlan)
 }
 
 type loadBalancer struct {
-	pool            *pool.Pool
-	balancer        pool.Balancer
-	newBackendProxy func(*config.Backend) proxy.IProxyClient
+	pool                       *pool.Pool
+	balancer                   pool.Balancer
+	newBackendProxy            func(*config.Backend) proxy.IProxyClient
+	noAliveBackendRequestCount atomic.Uint64
 }
 
 // NewBalancer wires the config into Backends, a Balancer and a Pool. It
@@ -105,6 +110,7 @@ func (l *loadBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
 	return func(ctx *fasthttp.RequestCtx) {
 		backend := l.balancer.Pick(ctx)
 		if backend == nil {
+			l.noAliveBackendRequestCount.Add(1)
 			proxy.NoAliveBackends(ctx)
 			return
 		}
@@ -114,6 +120,13 @@ func (l *loadBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
 
 func (l *loadBalancer) Stats() []types.ProxyStat {
 	return l.pool.Stats()
+}
+
+func (l *loadBalancer) Metrics() types.Metrics {
+	return types.Metrics{
+		Backends:               l.pool.BackendMetrics(),
+		NoAliveBackendRequests: types.RequestCount{StatusCode: proxy.NoAliveBackendsStatusCode, Count: l.noAliveBackendRequestCount.Load()},
+	}
 }
 
 func (l *loadBalancer) Shutdown() error {

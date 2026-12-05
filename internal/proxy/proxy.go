@@ -27,6 +27,7 @@ type ProxyFunc func(*config.Backend, map[string]string, *middlewarePkg.Executor)
 type IProxyClient interface {
 	ReverseProxyHandler(ctx *fasthttp.RequestCtx) error
 	Stat() types.ProxyStat
+	Metrics() types.BackendMetrics
 	TotalRequestCount() uint64
 	PendingRequests() int
 	AvgResponseTime() float64
@@ -103,11 +104,15 @@ type ProxyClient struct {
 	streaming            bool
 	streamIdleTimeout    time.Duration
 	openStreamCount      atomic.Int64
+
+	answeredRequestCounts    statusCodeCounts
+	answeredRequestDurations requestDurations
+	failedAttemptCounts      backendFailureCounts
 }
 
 func (h *ProxyClient) ReverseProxyHandler(ctx *fasthttp.RequestCtx) error {
 	requestSequenceNumber := atomic.AddUint64(h.totalRequestCount, 1)
-	s := time.Now()
+	startedAt := time.Now()
 
 	req := &ctx.Request
 	res := &ctx.Response
@@ -115,28 +120,25 @@ func (h *ProxyClient) ReverseProxyHandler(ctx *fasthttp.RequestCtx) error {
 	mwCtx := middleware.NewContext(ctx)
 
 	shortCircuited := false
+	var accessLog *logger.AccessLogEntry
 	if logger.AccessLogEnabled() {
 		// Copied out of ctx now: a Middleware may rewrite them, and a Streamed
 		// response's line may be written after fasthttp has reused ctx.
-		accessLog := logger.AccessLogEntry{
+		accessLog = &logger.AccessLogEntry{
 			ClientIP:        helper.B2S(clientIP),
 			Method:          string(ctx.Method()),
 			Path:            string(ctx.URI().PathOriginal()),
 			Backend:         h.Addr,
 			RequestSequence: requestSequenceNumber,
 		}
-		defer func() {
-			accessLog.Status = res.StatusCode()
-			accessLog.ShortCircuit = shortCircuited
-			if forwardedStream, isStreamed := streamedBodyOf(res); isStreamed {
-				forwardedStream.logAccessAtEnd(&accessLog, s)
-				return
-			}
-			accessLog.Duration = time.Since(s)
-			accessLog.BytesOut = responseBytesOut(res)
-			logger.LogAccess(&accessLog)
-		}()
 	}
+	// The client request is answered here, a Streamed response at its headers: counted, observed, and its Access log entry completed.
+	defer func() {
+		h.recordAnsweredRequest(res.StatusCode(), time.Since(startedAt))
+		if accessLog != nil {
+			completeAccessLogEntry(accessLog, res, shortCircuited, startedAt)
+		}
+	}()
 
 	h.preReq(req, clientIP, requestSequenceNumber)
 
@@ -158,12 +160,19 @@ func (h *ProxyClient) ReverseProxyHandler(ctx *fasthttp.RequestCtx) error {
 	var stream *streamedBody
 	var serverErr error
 	if h.streaming {
-		stream, serverErr = h.forwardAllowingStream(req, res, s)
+		stream, serverErr = h.forwardAllowingStream(req, res, startedAt)
 	} else {
 		serverErr = h.doWithProxyTimeout(req, res)
-		h.recordOutcome(serverErr, time.Since(s))
+		h.recordOutcome(serverErr, time.Since(startedAt))
 	}
+	var failureReason types.BackendFailureReason
 	if serverErr != nil {
+		failureReason = classifyBackendFailure(serverErr)
+		h.failedAttemptCounts.count(failureReason)
+		if failureReason == types.ProxyTimeoutExpired {
+			// OnResponse sees a mid-body read deadline as fasthttp reports one expiring on the headers.
+			serverErr = fasthttp.ErrTimeout
+		}
 		// fasthttp resets res only before an attempt: a failed one leaves the Backend's status and headers.
 		res.Reset()
 	}
@@ -185,7 +194,7 @@ func (h *ProxyClient) ReverseProxyHandler(ctx *fasthttp.RequestCtx) error {
 
 	h.postRes(res)
 	if serverErr != nil {
-		h.serverError(res, serverErr)
+		h.serverError(res, serverErr, failureReason)
 	}
 	if stream != nil {
 		stream.forwardTo(res)
@@ -196,7 +205,7 @@ func (h *ProxyClient) ReverseProxyHandler(ctx *fasthttp.RequestCtx) error {
 // fasthttp treats DoTimeout(0) as already expired, not "no deadline".
 func (h *ProxyClient) doWithProxyTimeout(req *fasthttp.Request, res *fasthttp.Response) error {
 	if h.proxyTimeout > 0 {
-		return asGatewayTimeout(h.proxy.DoTimeout(req, res, h.proxyTimeout))
+		return h.proxy.DoTimeout(req, res, h.proxyTimeout)
 	}
 	return h.proxy.Do(req, res)
 }
@@ -207,6 +216,24 @@ func (h *ProxyClient) recordOutcome(serverErr error, elapsed time.Duration) {
 	} else {
 		h.recordResponseTime(elapsed)
 	}
+}
+
+// recordAnsweredRequest counts and observes one client request under this Backend with the status the client got (ADR 0014).
+func (h *ProxyClient) recordAnsweredRequest(status int, duration time.Duration) {
+	h.answeredRequestCounts.count(status)
+	h.answeredRequestDurations.observe(duration)
+}
+
+func completeAccessLogEntry(accessLog *logger.AccessLogEntry, res *fasthttp.Response, shortCircuited bool, start time.Time) {
+	accessLog.Status = res.StatusCode()
+	accessLog.ShortCircuit = shortCircuited
+	if forwardedStream, isStreamed := streamedBodyOf(res); isStreamed {
+		forwardedStream.logAccessAtEnd(accessLog, start)
+		return
+	}
+	accessLog.Duration = time.Since(start)
+	accessLog.BytesOut = responseBytesOut(res)
+	logger.LogAccess(accessLog)
 }
 
 func responseBytesOut(res *fasthttp.Response) int {
@@ -386,10 +413,12 @@ func middlewareError(res *fasthttp.Response, err error) {
 	res.SetBodyString(internalServerErrorMessage)
 }
 
+const NoAliveBackendsStatusCode = fasthttp.StatusServiceUnavailable
+
 // NoAliveBackends answers a request that arrived while every Backend is Down:
 // 503 until a Probe lets one Rejoin.
 func NoAliveBackends(ctx *fasthttp.RequestCtx) {
-	ctx.Response.SetStatusCode(fasthttp.StatusServiceUnavailable)
+	ctx.Response.SetStatusCode(NoAliveBackendsStatusCode)
 	ctx.Response.SetConnectionClose()
 	ctx.Response.Header.Set("Content-Type", "application/json")
 	ctx.Response.SetBodyString(noAliveBackendsMessage)
@@ -401,7 +430,7 @@ func NoAliveBackends(ctx *fasthttp.RequestCtx) {
 			ClientIP: ctx.RemoteIP().String(),
 			Method:   helper.B2S(ctx.Method()),
 			Path:     string(ctx.URI().PathOriginal()),
-			Status:   fasthttp.StatusServiceUnavailable,
+			Status:   NoAliveBackendsStatusCode,
 			BytesOut: len(noAliveBackendsMessage),
 		})
 	}
@@ -429,14 +458,14 @@ func ErrorHandler(ctx *fasthttp.RequestCtx, err error) {
 	}
 }
 
-// 504 means proxy_timeout expired on a hanging Backend, which fasthttp
-// reports as ErrTimeout; 502 covers everything else. Dial timeouts stay 502:
-// an unreachable Backend is Down, not hanging. The underlying error names
-// Backend addresses and dial details, so it is logged, not sent.
-func (h *ProxyClient) serverError(res *fasthttp.Response, err error) {
+// 504 means proxy_timeout expired on a hanging Backend; 502 covers everything
+// else. Dial timeouts stay 502: an unreachable Backend is Down, not hanging.
+// The underlying error names Backend addresses and dial details, so it is
+// logged, not sent.
+func (h *ProxyClient) serverError(res *fasthttp.Response, err error, failureReason types.BackendFailureReason) {
 	zap.S().Infof("error when proxying the request: %s", err)
 	status, message := fasthttp.StatusBadGateway, badGatewayMessage
-	if errors.Is(err, fasthttp.ErrTimeout) {
+	if failureReason == types.ProxyTimeoutExpired {
 		status, message = fasthttp.StatusGatewayTimeout, gatewayTimeoutMessage
 	}
 	res.SetStatusCode(status)
@@ -467,6 +496,17 @@ func (h *ProxyClient) Stat() types.ProxyStat {
 		Addr:          h.Addr,
 		LastUseTime:   h.proxy.LastUseTime(),
 		ConnsCount:    h.proxy.ConnsCount(),
+	}
+}
+
+// Metrics leaves Index and liveness to the Pool, which owns them.
+func (h *ProxyClient) Metrics() types.BackendMetrics {
+	return types.BackendMetrics{
+		Address:          h.Addr,
+		ConnectionCount:  h.proxy.ConnsCount(),
+		RequestCounts:    h.answeredRequestCounts.answeredCodes(),
+		RequestDurations: h.answeredRequestDurations.histogram(),
+		Failures:         h.failedAttemptCounts.counts(),
 	}
 }
 
@@ -553,15 +593,19 @@ func newBackendDialer(dnsCacheDuration time.Duration) *fasthttp.TCPDialer {
 	}
 }
 
+func layerBackendDial(dial fasthttp.DialFunc, streaming bool) fasthttp.DialFunc {
+	dial = markConnectionFailures(dial)
+	if streaming {
+		dial = dialBackendConn(dial)
+	}
+	return dial
+}
+
 func NewProxyClient(backend *config.Backend, customHeaders map[string]string, middlewareExecutor *middlewarePkg.Executor) IProxyClient {
 	if backend == nil {
 		return nil
 	}
 
-	dial := newBackendDialer(backend.DNSCacheDuration).Dial
-	if backend.Streaming {
-		dial = dialBackendConn(dial)
-	}
 	proxyClient := &fasthttp.HostClient{
 		Addr:                      backend.Url,
 		MaxConns:                  backend.MaxConnection,
@@ -573,7 +617,7 @@ func NewProxyClient(backend *config.Backend, customHeaders map[string]string, mi
 		// Without a pinned dialer, fasthttp uses proxy_timeout as the
 		// per-dial bound, hanging on unreachable Backends instead of
 		// failing 502 within DefaultDialTimeout (3s).
-		Dial: dial,
+		Dial: layerBackendDial(newBackendDialer(backend.DNSCacheDuration).Dial, backend.Streaming),
 	}
 
 	return &ProxyClient{

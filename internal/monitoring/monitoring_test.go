@@ -14,25 +14,20 @@ import (
 	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/fasthttp"
 )
 
-type countingBalancer struct {
-	statsCalls atomic.Int64
-}
+type fixedStatsAndMetrics struct{}
 
-func (b *countingBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
-	return func(*fasthttp.RequestCtx) {}
-}
-func (b *countingBalancer) Shutdown() error { return nil }
-func (b *countingBalancer) Stats() []types.ProxyStat {
-	b.statsCalls.Add(1)
+func (fixedStatsAndMetrics) Stats() []types.ProxyStat {
 	return []types.ProxyStat{{Addr: "backend-a:80", TotalReqCount: 7, IsHostAlive: true}}
 }
+func (fixedStatsAndMetrics) Metrics() types.Metrics { return types.Metrics{} }
 
 type fixedConnections int32
 
-func (c fixedConnections) OpenConnectionsCount() int32 { return int32(c) }
+func (c fixedConnections) ClientConnectionsCount() (count int32, measured bool) {
+	return int32(c), true
+}
 
 func freeAddr(t *testing.T) string {
 	t.Helper()
@@ -51,7 +46,7 @@ func TestSnapshotKeepsLastGoodSystemStatsOnError(t *testing.T) {
 		}
 		return good, nil
 	}
-	balancer := &countingBalancer{}
+	balancer := fixedStatsAndMetrics{}
 	collector := newStatsCollector(fixedConnections(3), balancer, read)
 
 	first := collector.Snapshot()
@@ -69,15 +64,15 @@ func TestSnapshotKeepsLastGoodSystemStatsOnError(t *testing.T) {
 
 func TestSnapshotBeforeAnySuccessfulReadReportsZeroSystemStats(t *testing.T) {
 	read := func() (systemStats, error) { return systemStats{}, errors.New("never works") }
-	collector := newStatsCollector(fixedConnections(0), &countingBalancer{}, read)
+	collector := newStatsCollector(fixedConnections(0), fixedStatsAndMetrics{}, read)
 
 	snapshot := collector.Snapshot()
 	assert.Equal(t, CPUStats{}, snapshot.Cpu)
 	assert.Len(t, snapshot.Backends, 1)
 }
 
-func TestStartServesStatsAndShutdownStopsPolling(t *testing.T) {
-	balancer := &countingBalancer{}
+func TestStartServesStatsAndShutdownClosesTheListener(t *testing.T) {
+	balancer := fixedStatsAndMetrics{}
 	addr := freeAddr(t)
 	read := func() (systemStats, error) { return systemStats{Cpu: CPUStats{TotalPercent: 1}}, nil }
 
@@ -104,10 +99,6 @@ func TestStartServesStatsAndShutdownStopsPolling(t *testing.T) {
 	require.NoError(t, s.Shutdown(ctx))
 	require.NoError(t, s.Shutdown(ctx), "Shutdown is idempotent")
 
-	callsAfterShutdown := balancer.statsCalls.Load()
-	time.Sleep(50 * time.Millisecond)
-	assert.Equal(t, callsAfterShutdown, balancer.statsCalls.Load(), "the poller must not touch the balancer after Shutdown")
-
 	_, err = http.Get(fmt.Sprintf("http://%s/stats", addr))
 	assert.Error(t, err, "the monitoring listener is closed after Shutdown")
 }
@@ -122,7 +113,7 @@ func probeStatus(t *testing.T, addr, path string) int {
 
 func TestProbeEndpointTransitionsAcrossLifecycle(t *testing.T) {
 	addr := freeAddr(t)
-	s, err := start(fixedConnections(0), &countingBalancer{}, addr, func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, addr, func() (systemStats, error) { return systemStats{}, nil })
 	require.NoError(t, err)
 
 	assert.Equal(t, http.StatusOK, probeStatus(t, addr, "/healthz"), "liveness answers 200 while serving")
@@ -140,19 +131,16 @@ func TestProbeEndpointTransitionsAcrossLifecycle(t *testing.T) {
 	assert.Error(t, err, "the monitoring listener is closed after Shutdown")
 }
 
-// flippableBalancer reports one Backend whose liveness the test flips.
-type flippableBalancer struct{ backendAlive atomic.Bool }
+// flippableStatsAndMetrics reports one Backend whose liveness the test flips.
+type flippableStatsAndMetrics struct{ backendAlive atomic.Bool }
 
-func (b *flippableBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
-	return func(*fasthttp.RequestCtx) {}
-}
-func (b *flippableBalancer) Shutdown() error { return nil }
-func (b *flippableBalancer) Stats() []types.ProxyStat {
+func (b *flippableStatsAndMetrics) Metrics() types.Metrics { return types.Metrics{} }
+func (b *flippableStatsAndMetrics) Stats() []types.ProxyStat {
 	return []types.ProxyStat{{Addr: "backend-a:80", IsHostAlive: b.backendAlive.Load()}}
 }
 
 func TestBackendLivenessGatesNeitherProbeEndpoint(t *testing.T) {
-	balancer := &flippableBalancer{}
+	balancer := &flippableStatsAndMetrics{}
 	balancer.backendAlive.Store(true)
 	addr := freeAddr(t)
 	s, err := start(fixedConnections(0), balancer, addr, func() (systemStats, error) { return systemStats{}, nil })
@@ -171,7 +159,7 @@ func TestBackendLivenessGatesNeitherProbeEndpoint(t *testing.T) {
 }
 
 func TestStartReportsBindFailure(t *testing.T) {
-	s, err := start(fixedConnections(0), &countingBalancer{}, "256.0.0.1:1", func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, "256.0.0.1:1", func() (systemStats, error) { return systemStats{}, nil })
 	require.Error(t, err)
 	assert.Nil(t, s)
 }
