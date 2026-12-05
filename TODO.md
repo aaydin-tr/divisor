@@ -171,6 +171,10 @@ Spec: `.scratch/kubernetes/spec.md` — tickets in `.scratch/kubernetes/issues/`
   listener binds. A Reload's added Backends are already Probed concurrently
   (`Pool.probeConcurrently`); reuse it, keeping the transitions applied one
   at a time in config order.
+  Decided 2026-12-03 (features.md F1c, which follows this): no limit on the
+  concurrent Probes and no jitter. Each is one small GET on the Probe's own
+  client, and spreading them would blur the Probe round least-response-time
+  counts in.
 
 ## Streaming
 
