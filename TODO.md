@@ -21,8 +21,6 @@ missing capabilities in [features.md](features.md). The unshipped 1.0 items
 stay below, where they were:
 
 - `open_conn_count` on the HTTP/2 listener ([Observability](#observability))
-- Concurrent Probe rounds ([Kubernetes](#kubernetes)): it also shortens the
-  window of 502s that [features.md F1](features.md#f1) is about
 - Request streaming, ending open streams when the drain begins, and
   `server.write_timeout` no longer capping streams ([Streaming](#streaming))
 
@@ -162,15 +160,18 @@ Spec: `.scratch/kubernetes/spec.md` — tickets in `.scratch/kubernetes/issues/`
   `development/adr/0006-reload-scope.md`. Tickets: `04-reload-via-sighup.md`,
   `05-reload-file-watch.md` (done). Integration: `TestReloadViaSIGHUP`,
   `TestReloadOnConfigMapUpdate` (born red).
-- [ ] Concurrent Probe rounds — **deferred from the PR #49 review
-  (2026-10-29), predates Tier 3**. `Pool.ProbeAllBackends` and `NewPool`'s
-  first round Probe one Backend after another, so N unreachable Backends
-  make a round take N × `health_checker_timeout` (10 × 5s outruns the 30s
-  default `health_checker_time`), delaying liveness changes and holding
-  `transitionsMu` — a Reload waits behind it, and so does boot before the
-  listener binds. A Reload's added Backends are already Probed concurrently
-  (`Pool.probeConcurrently`); reuse it, keeping the transitions applied one
-  at a time in config order.
+- [x] Concurrent Probe rounds — shipped: a Probe round, and the first one
+  in `NewPool`, Probes every Backend at once through `Pool.probeConcurrently`
+  and applies the transitions after the last Probe returned, one at a time in
+  config order; a shutdown during the round applies none. Tests in
+  `core/pool/pool_test.go`. Spec: `.scratch/probe-interval/spec.md`.
+  Deferred from the PR #49 review (2026-10-29), predates Tier 3: rounds
+  Probed one Backend after another, so N unreachable Backends made a round
+  take N × `health_checker_timeout`, holding `transitionsMu` (a Reload and
+  boot waited behind it). Decided 2026-12-03 (features.md F1c, which follows this): no limit on the
+  concurrent Probes and no jitter. Each is one small GET on the Probe's own
+  client, and spreading them would blur the Probe round least-response-time
+  counts in.
 
 ## Streaming
 

@@ -17,7 +17,7 @@ parts that were cut included, for the grilling session before its spec.
 
 High
 - [ ] [F1a — Retry on another Backend when the connection fails](#f1a)
-- [ ] [F1c — A shorter default Probe interval](#f1c)
+- [x] [F1c — A shorter default Probe interval](#f1c)
 - [ ] [F2 — TLS certificate reload without a restart](#f2)
 - [ ] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
 - [ ] [F4 — Request metrics: status codes and latency](#f4)
@@ -94,9 +94,8 @@ cut. This section holds what the three entries share.
   failed request never touches liveness. ADR 0003 states it: divisor "never
   retries the request on another Backend". With the defaults, a crashed
   Backend's share of requests gets 502 for up to `health_checker_time` +
-  `health_checker_timeout` (35s): a quarter of all requests with four
-  Backends. Longer with several Down Backends while Probe rounds are
-  sequential ([TODO.md](TODO.md#kubernetes), Concurrent Probe rounds).
+  `health_checker_timeout` (10s since 1.2.0's [F1c](#f1c), 35s before): a
+  quarter of all requests with four Backends.
 - **Why it matters:**
   - A load balancer has two jobs: spread load, and hide a Backend failure
     from clients. divisor does the second only once a Probe has noticed.
@@ -104,7 +103,7 @@ cut. This section holds what the three entries share.
     502s, so the errors are routine, not rare.
   - It is the first test an evaluator runs: start three Backends, kill one,
     watch. nginx with its defaults keeps answering; divisor fails a third of
-    the requests for up to 35s.
+    the requests for up to 10s (35s before 1.2.0).
   - Clients do not cover it: a browser does not retry a 502.
 - **Other proxies** (from their documentation as recalled on 2026-11-12, not
   re-read: confirm before an ADR cites them):
@@ -130,6 +129,12 @@ cut. This section holds what the three entries share.
     `max_idemponent_call_attempts` (default 5), inside the one
     `proxy_timeout` deadline. With `server.streaming` on, a failure while
     reading the response body is not retried (ADR 0007, [F16](#f16)).
+  - Re-read on 2026-12-03 (same version): a non-idempotent request is not
+    retried at all, not even on `io.EOF` (`retryFunc = isIdempotent`,
+    `client.go:1736`). So after a crash each dead pooled connection costs one
+    POST a 502 (`ErrConnectionClosed`, not a dial error), and a GET's 5
+    attempts can each take another dead pooled connection and run out before
+    any dial. `HostClient.CloseIdleConnections` closes only the idle ones.
   - A dial is bounded at 3s (ADR 0003). A refused connection fails at once; a
     black-holed address (a dead node, often a deleted pod's IP) costs the
     whole 3s.
@@ -147,7 +152,7 @@ cut. This section holds what the three entries share.
     never be retried: the budget is spent. What is left is a connection reset
     mid-request, which is rare and which fasthttp already retries on the same
     Backend; a retry elsewhere risks running a PUT twice. Reopen only with
-    numbers ([F4](#f4)'s `divisor_upstream_failures_total{reason}`).
+    numbers ([F4](#f4)'s `divisor_backend_failures_total{reason}`).
   - *"No free connection" as a retryable failure.* It is saturation, not
     failure. With the defaults (`max_conn: 512`, `max_conn_timeout: 30s`) it
     arrives after a 30s wait, half the `proxy_timeout` budget, and a retry
@@ -170,20 +175,30 @@ cut. This section holds what the three entries share.
 <a id="f1a"></a>
 ### F1a. Retry on another Backend when the connection fails
 
-Split from [F1](#f1), which has the evidence and what was cut.
+Split from [F1](#f1), which has the evidence and what was cut. Design settled
+2026-12-03: [ADR 0011](development/adr/0011-retry-only-on-connection-failure.md)
+holds every decision, CONTEXT.md the terms (Attempt, Connection failure,
+Retry). Not implemented: it waits for [F4](#f4)'s failure counters.
 
-- **Gain:** a crashed, restarting or deploying Backend costs no client an
-  error while another Backend is Alive. The 502 window becomes, at worst,
-  added latency: nothing for a refused connection, the 3s dial timeout for a
-  black-holed one.
+- **Gain:** a crashed, restarting or deploying Backend costs almost no client
+  an error while another Backend is Alive. The 502 window becomes added
+  latency: nothing for a refused connection, the 3s dial timeout for a
+  black-holed one. What is left are the requests already holding a dead
+  pooled connection when the Backend stops (see F1, re-read 2026-12-03); a
+  kill-under-load test has to measure how many.
 - **Shape:**
-  - When an attempt fails before the connection to the Backend exists
-    (refused, reset during the dial, dial timeout), Pick another Alive
-    Backend and try again, whatever the method.
+  - When an Attempt ends in a Connection failure (refused, reset during the
+    dial, dial timeout), Pick another Alive Backend and try again, whatever
+    the method.
   - On by default, as in nginx: the case is safe for every method.
-  - At most 1-2 other Backends, every attempt inside the one `proxy_timeout`
-    budget. When they all fail, the answer is today's 502.
-  - A failed attempt still feeds the failed Backend's Score
+    `server.disable_retry` (restart-only) turns it off.
+  - At most 2 other Backends, every Attempt inside the one `proxy_timeout`
+    budget. The last Attempt's error decides the answer: 502, or 504 when the
+    budget expired.
+  - An Attempt that ends with a closed or reset connection, or a failed dial,
+    closes that Backend's idle connections, so later requests dial, fail as a
+    Connection failure and are Retried.
+  - A failed Attempt still feeds the failed Backend's Score
     (`recordFailure`), as today, so least-response-time steers away before
     the Probe notices.
 - **Cost:**
@@ -205,57 +220,91 @@ Split from [F1](#f1), which has the evidence and what was cut.
     because ip-hash returns the same Backend every time. ip-hash can walk the
     ring to the next position an untried Backend owns, which is the Backend
     that client maps to anyway once the failed one is Down.
-- **Decisions:**
-  - An ADR amending ADR 0003.
-  - On by default: confirm. Is there a knob (off, or the cap), and its name?
-    A new key is restart-only by default.
-  - The cap: 1 or 2 other Backends.
-  - Does `OnRequest` run once or per attempt? Once fits what Middleware is
-    for (the client's request), but today it runs after `preReq`, so it sees
-    `Host` already set to the picked Backend. What does it see when the
-    Backend can change?
-  - What is prepared once (`X-Forwarded-For`, hop-by-hop headers, trailers)
-    and what per attempt (`Host`, `custom_headers`: `$incremental` is the
-    Backend's own sequence number).
-  - Does a failed attempt count in the failed Backend's request count? What
-    happens to a claimed Trial request whose attempt fails to connect?
-  - The Access log `backend` names the Backend that answered. Does the line
-    also say it was retried (an attempt count, the Backends that failed)?
-    [F4](#f4) should count failed attempts and retries.
-  - What "another Backend" means per Balancer: the ring's next owner for
-    ip-hash; for the others, their usual Pick over the untried Backends.
+- **Decided** (2026-12-03, in full in ADR 0011):
+  - On by default, one off switch (`server.disable_retry`), no knob for the
+    cap of 2.
+  - `OnRequest` and `OnResponse` run once per client request. `OnRequest`
+    sees the first picked Backend as `Host`, as today; a Retry rewrites
+    `Host` only while it still names the failed Backend. After [F3](#f3)
+    this holds only under `server.host_header: backend` (ADR 0013).
+  - Once per client request: hop-by-hop headers, trailers, URI credentials,
+    `X-Forwarded-For`, `$remote_addr`, `$time`, `$uuid`. Per Attempt: `Host`
+    and `$incremental`.
+  - Every Attempt counts in its own Backend's request count and consumes a
+    Request sequence number there. A Trial request that fails to connect
+    replaces the Score as any failed one does, and the request is Retried.
+  - Access log: one line; `backend` and `request_sequence` are the last
+    Attempt's, `failed_backends` lists the earlier ones (omitted when none).
+  - For [F4](#f4): the failures counter counts per Attempt at the failed
+    Backend (`connect`), `divisor_requests_total` once per client request
+    under the last Attempt's Backend, no retries counter. `/stats` keeps its
+    request count per Attempt, off `/metrics` (ADR 0014).
+  - `pool.Balancer` gains a second method taking the tried Backends; `Pick`
+    is unchanged. ip-hash: the ring's next untried owner. w-round-robin: the
+    next slot of an untried Backend. least-response-time: two untried
+    Backends, no Trial request claimed. The others: their usual Pick over the
+    untried Backends.
+- **Open:** HAProxy's row in F1's table is still from memory (its manual
+  could not be read on 2026-12-03); the ADR does not cite it.
 - **Docs:** shrink the 502 window in docs/getting-started.md
   ([bugs.md D2](bugs.md#d2)) once shipped, and update the [FD1](#fd1) line.
+  Then also: docs/configuration.md (the key), docs/observability.md
+  (`failed_backends`), docs/middleware.md (hooks run once, `Host`), and the
+  Access log and Request sequence number entries in CONTEXT.md.
 
 <a id="f1c"></a>
 ### F1c. A shorter default Probe interval
 
-Split from [F1](#f1). Do it first: it is nearly free.
+Split from [F1](#f1). Design settled 2026-12-03. Implemented for 1.2.0,
+after Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)).
 
-- **Gap:** `health_checker_time` defaults to 30s
+- **Gap:** `health_checker_time` defaulted to 30s
   ([pkg/config/config.go:79](pkg/config/config.go#L79)), which with the 5s
-  `health_checker_timeout` is the 35s window. HAProxy's default `inter` is
+  `health_checker_timeout` was the 35s window. HAProxy's default `inter` is
   2s, NGINX Plus's `health_check` interval 5s, a Kubernetes readiness probe's
   `periodSeconds` 10s; Caddy and Traefik default to 30s (recalled, as in F1).
-- **Shape:** lower the default to 5-10s. A Probe is one GET per Backend per
-  round, so it costs nothing that matters. A one-line change that shrinks the
-  502 window 3-6 times before F1a exists; after F1a it shrinks the time a
-  black-holed Backend costs 3s per attempt.
-- **Depends on:** Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)).
-  Rounds are sequential, so one black-holed Backend holds a round for up to
-  `health_checker_timeout` (5s): at a 5s interval a single one fills it, and
-  every Backend behind it is Probed late.
-- **Decisions:**
-  - The value: 5s or 10s.
-  - Does the `health_checker_timeout` default shrink with it, and must it
-    stay below the interval?
-  - One failed Probe marks a Backend Down. At a shorter interval one slow
-    Probe answer takes a Backend out more often, though it Rejoins in
-    seconds, not in 30s. HAProxy (`fall 3 rise 2`) and Kubernetes
-    (`failureThreshold: 3`) ask for consecutive failures: does divisor need
-    that? (Raised while writing this entry, not in the review.)
-  - It changes behavior for every config that does not set the key: a
-    release note.
+- **Shape:** the default becomes 5s, so the window is 10s. A Probe is one GET
+  per Backend per round, so it costs nothing that matters. A one-line change
+  that shrinks the 502 window 3.5 times before F1a exists; after F1a it
+  shrinks the time a black-holed Backend costs 3s per attempt.
+- **Depends on:** Concurrent Probe rounds, its own change, first. The
+  dependency is soft: the loop is a `time.Ticker`, which drops the ticks of a
+  round that outlasts the interval, so rounds never pile up and 5s is never
+  worse than 30s. But with sequential rounds one black-holed Backend holds a
+  round for the whole `health_checker_timeout`: every Backend behind it is
+  Probed every 10s, not 5s, and `transitionsMu` is held almost all the time.
+  The 10s window would be false exactly when a Backend is down.
+- **Decided** (2026-12-03):
+  - 5s, not 10s: NGINX Plus's value, and what the quickstart already taught.
+  - `health_checker_timeout` keeps its 5s default. At 2s, a health endpoint
+    that touches a database, or a Backend in a GC pause, would flap, because
+    one failed Probe means Down. No "timeout at most the interval" rule: the
+    ticker makes it unnecessary, and it would turn a valid
+    `health_checker_time: 3s` into a startup error and a rejected Reload.
+  - No failure threshold (HAProxy's `fall 3 rise 2`, Kubernetes's
+    `failureThreshold: 3`): one failed Probe still means Down, one success
+    Rejoins. A threshold of 3 puts the window back at about 20s and adds two
+    knobs. A false Down costs one round: lost capacity, pooled connections
+    closed on Rejoin, ip-hash clients remapped, a reset Score. Reopen only if
+    [F4](#f4)'s numbers or a user report show flapping.
+  - least-response-time's Score expiry stays 3 Probe rounds, so a bypassed
+    Backend gets its Trial request after about 15s, not 90s.
+  - No ADR: a default, reversible in one line. No CONTEXT.md change.
+- **Docs and configs:**
+  - docs/configuration.md: the row says `5s`, "30s before 1.2.0". A release
+    note: a config that does not set the key Probes six times as often;
+    `health_checker_time: 30s` restores the old behavior. No migration page.
+  - The quickstart, quickstart-local and observability examples and
+    docs/getting-started.md drop the key; the failover step says "at most 10
+    seconds with the defaults" and names the two keys. The systemd example
+    keeps its 10s, the one example of tuning it.
+  - The advanced and ip-hash examples move to the new default. The production
+    (15s) and least-connection (20s) examples lose their overrides and their
+    "more frequent" comments.
+  - examples/README.md's "90 seconds" and the 35s window in
+    [bugs.md D2](bugs.md#d2) and [FD1](#fd1) follow.
+  - The benchmark Contender keeps its explicit 30s, so results stay
+    comparable across releases and with Caddy and Traefik.
 
 <a id="f2"></a>
 ### F2. TLS certificate reload without a restart
@@ -284,18 +333,22 @@ and the half-written pair are added.
   - Priority: it does not change what divisor is good for. It stays High
     because it is one or two days of work, low risk, and the failure is an
     outage.
-- **Other proxies** (recalled on 2026-11-13, not re-read: confirm before an
-  ADR cites them):
-  - nginx and HAProxy do not watch certificate files. A reload (`SIGHUP`,
-    `systemctl reload`) re-reads them, and certbot's `--deploy-hook` exists
-    to send it. HAProxy can also swap a certificate over its Runtime API.
-    This is the baseline.
-  - Caddy and Traefik run ACME themselves.
-  - Envoy takes certificates over SDS, which can watch files.
-  - Lifetimes are shrinking: the CA/Browser Forum maximum is 200 days since
-    March 2026, 100 days from March 2027 and 47 days from March 2029. Let's
-    Encrypt issues 90-day certificates and offers 6-day ones. certbot and
-    cert-manager renew a 90-day certificate about 30 days before it expires.
+- **Other proxies** (re-read against their documentation on 2026-12-03,
+  except where marked):
+  - nginx re-reads its configuration on `HUP`, and HAProxy loads
+    certificates at startup; HAProxy can also swap one over its Runtime API
+    (`set ssl cert`, `commit ssl cert`). certbot's `--deploy-hook` runs only
+    after a successful renewal. This is the baseline. (That nginx has no
+    watch on certificate files is recalled: its docs describe none.)
+  - Caddy and Traefik run ACME themselves (recalled).
+  - Envoy's SDS watches the certificate's directory for file moves, with a
+    poll interval as the fallback.
+  - Lifetimes are shrinking: the CA/Browser Forum maximum falls to 100 days
+    from 15 March 2027 and 47 days from 15 March 2029 (the 200-day step from
+    March 2026 is recalled). Let's Encrypt issues 90-day certificates and
+    offers 6-day and 45-day ones. certbot (since 4.0.0) renews when less
+    than a third of the lifetime remains, half for lifetimes of 10 days or
+    less; before 4.0.0 it was a fixed 30 days.
 - **Verified in the code** (2026-11-13, fasthttp v1.78.0):
   - fasthttp's `ServeTLS` loads the files when `certFile` or `keyFile` is
     non-empty, or when the config has neither `Certificates` nor
@@ -327,7 +380,7 @@ and the half-written pair are added.
     stays restart-only.
 - **Cut from the old shape, and why:**
   - *The fsnotify watch reusing `reload.ConfigFileWatch`'s symlink
-    resolution.* A certificate renews about 30 days before it expires, so a
+    resolution.* A certificate renews with a third of its lifetime left, so a
     minute's delay costs nothing, and a poll needs no symlink logic. A poll
     also works where the watch does not (Verified). certbot's `live/`
     directory is symlinks into `archive/`.
@@ -336,21 +389,46 @@ and the half-written pair are added.
     or Gateway. The poll covers a Secret volume anyway.
   - *Serving through `tls.NewListener`.* Not needed: empty paths are enough
     (Verified).
-- **Decisions:**
-  - Is it a Reload or its own event? Recommended: `SIGHUP` re-reads the
-    certificate too, since that is what `systemctl reload` means to an nginx
-    operator, but as its own event with its own log line, outside
-    `PlanReload`: the classifier compares config keys, and none changed.
-  - The poll interval, and whether it is a knob. Recommended: fixed at one
-    minute.
-  - How the poll sees a change: modification time and size, or re-reading
-    and comparing the bytes.
-  - The metric's name, and whether it waits for [F4](#f4)'s `divisor_`
-    prefix.
-  - Does a failed load show on `/metrics` too, or only in the log?
+- **Decided** (grilled 2026-12-03,
+  [ADR 0012](development/adr/0012-certificate-reload-is-its-own-event.md);
+  the term is **Certificate reload** in CONTEXT.md):
+  - Its own event, not a Reload: own package (`internal/certificate`), own
+    log lines, outside `PlanReload` and the `Reloader`. On `SIGHUP` both run
+    and neither gates the other.
+  - Found while grilling: `PlanReload` runs `PrepareConfig`, which loads the
+    pair ([pkg/config/config.go:534-555](pkg/config/config.go#L534-L555)), so
+    a pair caught mid-renewal rejects a Backend change today. A Reload stops
+    reading the certificate files (existence and pair load); boot keeps both
+    checks.
+  - Triggers: `SIGHUP` and a check once a minute, fixed, no knob. The config
+    file watch does not trigger it. Both stop in `stopReloading`.
+  - A change is seen by reading both files and comparing the bytes with the
+    last pair read.
+  - A pair is acceptable when `tls.LoadX509KeyPair` accepts it, as at boot.
+    An expired pair is served, with a warning.
+  - A failed load logs an error once per file content, and again on `SIGHUP`.
+    No failure metric: the expiry gauge is the alert.
+  - The gauge is `divisor_tls_certificate_expiry_timestamp_seconds` (the
+    leaf's `NotAfter`, absent without TLS), shipped with the prefix now,
+    whatever [F4](#f4)'s timing.
+  - One loader for boot and every reload; a failed first load is fatal.
+  - Log lines: `Certificate reload applied` (info: `trigger`, `not_after`),
+    `Certificate reload rejected, divisor keeps serving the running
+    certificate` (error), `Certificate reload found no change` (info, on
+    `SIGHUP` only; the check is silent). Boot logs `not_after` once. The
+    triggers are `SIGHUP` and `certificate file check`.
+- **Tests:** unit tests in `internal/certificate` on real temp files (renewed
+  pair, half-written then completed, same bytes, missing file, expired pair),
+  one loop test with a short interval; `internal/server` on both stacks (a
+  new handshake gets the new certificate, an open connection keeps working);
+  one integration scenario (replace the pair, `SIGHUP`, new certificate and
+  the gauge), which does not wait for the one-minute check.
 - **Docs:** docs/deployment/systemd.md gets the certbot deploy hook
-  (`systemctl reload divisor`); the certificate rotation lines of
-  [FD1](#fd1) and [FD2](#fd2) go once shipped.
+  (`systemctl reload divisor`); the configuration reference at `cert_file` /
+  `key_file` and docs/observability.md (the gauge, an example alert under 14
+  days) follow; the certificate rotation lines of [FD1](#fd1) and
+  [FD2](#fd2) go once shipped. Nothing for Kubernetes until [F9](#f9) can
+  mount a certificate.
 
 <a id="f3"></a>
 ### F3. Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host
@@ -382,8 +460,9 @@ here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
   - No supported way around it. `custom_headers` cannot set these. A
     Middleware can (Verified), but that is Go code written against a detail
     no doc states.
-- **Other proxies** (recalled on 2026-11-13, not re-read: confirm before an
-  ADR cites them):
+- **Other proxies** (recalled on 2026-11-13. Re-read on 2026-12-03 for ADR
+  0013: Caddy's row, and Traefik's `passHostHeader` default; the rest is
+  still recalled):
 
   | Proxy | Client's `Host` | `X-Forwarded-Proto` / `-Host` |
   |---|---|---|
@@ -420,6 +499,30 @@ here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
   - The client's `Host` is forwarded by default. Changing 1.0 behavior is
     accepted when the docs say so clearly.
   - The `trusted_proxies` list ships with this feature, not with F7.
+- **Decided** (2026-12-03, in full in ADR 0013):
+  - The knob is `server.host_header: client | backend`, global,
+    restart-only, default `client`. Not per Backend.
+  - A Trusted proxy that sends no `X-Forwarded-Proto` or `X-Forwarded-Host`
+    gets divisor's own value for the missing one, each header on its own.
+    What it did send passes through byte for byte.
+  - `X-Forwarded-Port` and `Forwarded`: never set, deleted unless the peer
+    is a Trusted proxy.
+  - Under `host_header: client`, `OnRequest` sees the client's `Host` and
+    the `Host` it sets reaches the Backend; ADR 0011's per-Attempt `Host`
+    applies only under `backend`. Exposing the picked Backend to a
+    Middleware is a separate feature.
+  - The upgrade break behind a TLS-terminating load balancer (its
+    `X-Forwarded-Proto` is replaced until `trusted_proxies` names it) is
+    accepted: the list stays empty by default, and the release notes say so
+    first.
+  - `server.trusted_proxies`: CIDRs and bare addresses, an entry that does
+    not parse is a startup error naming its index, restart-only, matched
+    against the TCP peer, an IPv4-mapped IPv6 peer matches an IPv4 entry.
+  - A request with no `Host`: the Backend address goes out as `Host`, no
+    `X-Forwarded-Host`.
+  - Probes keep the Backend address as `Host`. `custom_headers` stay last
+    and win. `X-Forwarded-Host` is set under `host_header: backend` too. No
+    switch turns the two headers off.
 - **Shape:**
   - Forward the client's `Host` to the Backend. A knob brings back the
     rewrite to the Backend address, for a Backend that routes by its own
@@ -450,27 +553,24 @@ here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
 - **Cost:** small code: one flag and two header writes per request in
   `preReq`, and a CIDR check only when the list is set. Measure the hot path
   A/B. The work is the decisions and the docs.
-- **Decisions (open):**
-  - The name of the knob for the old rewrite, and whether it is per Backend.
-  - A trusted peer that sends no `X-Forwarded-Proto` or `X-Forwarded-Host`:
-    divisor sets its own values?
-  - `X-Forwarded-Port`: not planned, the forwarded `Host` carries the port.
-    Confirm.
-  - What `OnRequest` sees: `ctx.Request.Host()` returns the Backend address
-    today. Does that stay? ([F1a](#f1a) asks the same when the Backend can
-    change.)
-  - Is `trusted_proxies` reloadable? A new key is restart-only by default.
+- **To verify while building:** how fasthttp's `Request.SetHost` and
+  `Header.SetHost` behave once `UseHostHeader` is on. Pin with a test what a
+  Middleware reads and what its change puts on the wire, before
+  docs/middleware.md promises it.
 - **Docs** (the condition for changing 1.0 behavior): docs/configuration.md
-  (what divisor forwards), docs/middleware.md:121-124 (what `OnRequest`
-  sees), the release notes, and the [FD1](#fd1) line goes.
+  (what divisor forwards, the upgrade note for a load balancer that
+  terminates TLS, a host allow-list and the Probe's `Host`),
+  docs/middleware.md:121-124 (what `OnRequest` sees), the release notes, and
+  the [FD1](#fd1) line goes. A list that is too wide is a warning for
+  [FD2](#fd2).
 
 <a id="f4"></a>
 ### F4. Request metrics: status codes and latency
 
-Reviewed 2026-11-16: kept at High, with the design the old entry left out.
-The exact status code replaces `code_class`, the failure reasons shrink to
-three, divisor's copies of the process metrics go, and the failure counters
-ship before [F1a](#f1a).
+Reviewed 2026-11-16, design settled 2026-12-03:
+[ADR 0014](development/adr/0014-request-metrics-count-access-log-lines.md)
+holds every decision and the options turned down. Not implemented. One change
+in 1.1.0, ahead of [F1a](#f1a).
 
 - **Gap:** `/metrics` has gauges only
   ([internal/monitoring/prometheus.go:17-63](internal/monitoring/prometheus.go#L17-L63)):
@@ -486,8 +586,8 @@ ship before [F1a](#f1a).
     can be built on it.
   - No error-rate alert is a blocker for production for most teams, and
     `/metrics` is one of the first things an evaluator opens.
-- **Other proxies** (recalled on 2026-11-13, not re-read: confirm before an
-  ADR cites them):
+- **Other proxies** (recalled on 2026-11-13, not re-read; the ADR does not
+  cite them):
   - Rate, errors and duration are the standard three. Traefik, Caddy and
     Envoy export requests by status code and a duration histogram. HAProxy
     exports responses by code class, and averages. Open-source nginx exports
@@ -498,7 +598,8 @@ ship before [F1a](#f1a).
     `HTTPCode_Target_5XX`; Envoy has response flags. A 502 the Backend
     returned and a 502 divisor made because the Backend was unreachable call
     for different reactions.
-- **Verified in the code** (2026-11-16, client_golang as pinned in go.mod):
+- **Verified in the code** (2026-11-16, client_golang as pinned in go.mod;
+  the last three on 2026-12-03):
   - A poller copies every metric every 5s (`prometheusUpdateInterval`,
     [internal/monitoring/monitoring.go:26](internal/monitoring/monitoring.go#L26))
     from the Pool's stats and gopsutil. Nothing touches Prometheus during a
@@ -524,63 +625,66 @@ ship before [F1a](#f1a).
     (`serverError`), 500 (`middlewareError`), a Middleware Short-circuit, and
     fasthttp's `ErrorHandler` (413, 431, 408, 400), which never reaches the
     proxy handler.
-- **Shape:**
-  - `divisor_requests_total{address, index, code}`: a counter with the exact
-    status code.
-  - `divisor_request_duration_seconds{address, index}`: one histogram per
-    Backend, no other label, buckets starting below 1ms.
-  - A counter of the errors divisor made itself: no Alive Backend (the 503
-    path), and upstream failures by reason: `connect`, `timeout`, `other`.
-  - The series that stay get the `divisor_` prefix and base units (seconds,
-    bytes). divisor's copies of the process and Go metrics are dropped, not
-    prefixed.
-  - No Prometheus call on the request path: atomic counters in `ProxyClient`
-    (it has them already) and a fixed array of histogram buckets, read by a
-    collector at scrape time.
-  - One rename, in one release, with an old-to-new table in the docs. No
-    period of exporting both names (the rule on 1.0 behavior, decided in
-    [F3](#f3)).
-- **Changed from the old shape, and why:**
-  - *`code_class` became the exact `code`.* ADR 0003 separates 502
-    (unreachable), 503 (no Alive Backend) and 504 (hanging). `5xx` merges
-    them again, and the old shape needed two extra counters to get them back.
-    Traefik and Caddy label the exact code. A Backend answers with a handful
-    of codes, so the series count stays small.
-  - *The reasons "refused, timeout, reset" became `connect`, `timeout`,
-    `other`.* The fine ones need fragile error matching. `connect` is exactly
-    F1a's retry condition, so the two features share one classifier.
-  - *Scrape-time collection, not `WithLabelValues` per request.* The obvious
-    implementation adds a hash and a lock to the path the Release benchmark
-    measures. The poller pattern already keeps Prometheus off that path.
-  - *The duplicates are dropped, not renamed.* The standard collectors
-    already export memory, CPU and goroutines in standard units.
-- **Order:** the failure counters ship before F1a, so F1a's effect can be
-  measured. [F1](#f1)'s cut parts reopen only with these numbers.
-- **Cost:** two to four days with the A/B run. Low risk in behavior. The risk
-  is in the design: metric names are an API, and a second rename is another
-  break. Design them once.
-- **Decisions:**
-  - What the histogram measures: the Backend's answer time, as the Score
-    does, or the whole request as the client saw it? A Streamed response:
-    time to the first response byte, as today's average?
-  - Do failed requests go into the histogram?
-  - The bucket boundaries.
-  - Answers with no Backend involved (the 503 path, `ErrorHandler`'s 4xx):
-    their own counter, or `divisor_requests_total` with an empty Backend?
-  - A Middleware Short-circuit or Middleware 500: counted under the picked
-    Backend?
-  - With [F1a](#f1a), a retried request: one count per attempt, or per client
-    request?
-  - A scrape then reads the Pool's stats. Graceful shutdown must keep
-    stopping the Monitoring server before the Pool, as it does today.
-  - Does the poller stay for `/stats` and the dashboard?
-  - [F2](#f2)'s certificate expiry metric takes the same prefix.
-  - Measure the hot-path cost A/B, as H5 and the Access log were.
-  - Leave room for a `pool` label ([F13](#f13)'s hedge): a label added later
-    is not a rename.
-- **Docs:** docs/observability.md (the table, the example queries, the note
-  that `backend_total_request_count` is a gauge) and an old-to-new table in
-  the release notes. integration-test/monitoring_test.go asserts the names.
+  - The request timer starts before `preReq` and `OnRequest`
+    ([internal/proxy/proxy.go:110](internal/proxy/proxy.go#L110)), so today's
+    average already includes Middleware time.
+  - `ErrorHandler`'s answers get no Access log line; the no-Alive-Backend
+    503 does
+    ([internal/proxy/proxy.go:391-428](internal/proxy/proxy.go#L391-L428)).
+  - `/stats` reads a fresh snapshot per request
+    ([internal/monitoring/monitoring.go:253-261](internal/monitoring/monitoring.go#L253-L261)):
+    the poller feeds Prometheus only.
+- **Decided** (2026-12-03, in full in ADR 0014):
+  - `divisor_requests_total{address, index, code}`: one count per Access log
+    line, with that line's `status` (the exact code the client got) and
+    `backend`. A Short-circuit or Middleware 500 counts under the picked
+    Backend; a Retried request once, under the last Attempt's Backend. A
+    status outside 100–599 is `code="other"`.
+  - The no-Alive-Backend 503 counts there with `address` and `index` empty:
+    no counter of its own. `ErrorHandler`'s 4xx are not counted.
+  - `divisor_request_duration_seconds{address, index}`: per client request,
+    from the handler's start until the response is in hand (the headers, for
+    a Streamed response), every Attempt included. It observes every request
+    the counter counts with a Backend, failures and Short-circuits too, so
+    its `_count` equals the Backend's request count.
+  - Buckets, fixed, in seconds: 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01,
+    0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60.
+  - `divisor_backend_failures_total{address, index, reason}`: per Attempt
+    that produced no response, at the failed Backend, whatever the client
+    got. Reasons: `connect` (a Connection failure, F1a's condition),
+    `timeout` (the `proxy_timeout` budget expired: exactly divisor's 504s),
+    `no_free_connection` (`fasthttp.ErrNoFreeConns`), `other`. Not
+    `upstream`: CONTEXT.md avoids the word.
+  - A Streamed response counts at its headers. A stream cut after them is
+    not counted as a failure; a `stream` reason can come with [F16](#f16) or
+    [F10](#f10).
+  - From 0 at start: each Backend's four reasons and histogram, and the
+    no-Backend 503 series.
+  - Renamed: `divisor_backend_alive`, `divisor_backend_connections`,
+    `divisor_client_connections` (absent with HTTP/2, not 0).
+  - Dropped from `/metrics`: `backend_total_request_count` and
+    `backend_average_response_time` (both stay in `/stats`, the count per
+    Attempt), divisor's process and goroutine gauges, and the host-wide
+    `total_cpu_percent` and `total_memory_percent` (no replacement:
+    node_exporter's job).
+  - The poller goes: one collector on the default registry reads at scrape
+    time. gopsutil serves `/stats` and the dashboard only. Graceful shutdown
+    keeps stopping the Monitoring server before the Pool.
+  - Nothing more now: no Pending requests gauge, no open-streams gauge, no
+    `pool` label ([F13](#f13)'s hedge: a label added later is not a rename).
+  - One rename, in one release, with an old-to-new table. No period of
+    exporting both names.
+- **Open, for [F6](#f6)'s grilling:** whether a resolved Backend's series are
+  labeled by the config entry too, since pod addresses churn.
+- **Cost:** two to four days with the A/B run. Low risk in behavior.
+- **Acceptance:** the hot-path cost measured A/B with the Release benchmark
+  locally, as H5 and the Access log were.
+- **Docs:** docs/observability.md (the table, the example queries, how
+  `divisor_requests_total` and `divisor_backend_failures_total` differ, that
+  a Retried request's wait sits under the Backend that answered, latency read
+  next to the error rate, the `/stats` count per Attempt) and an old-to-new
+  table there and in the release notes, naming the removed host-wide series.
+  integration-test/monitoring_test.go asserts the names.
 
 <a id="f5"></a>
 ### F5. A load-aware least-response-time
@@ -697,7 +801,7 @@ lookup runs, two levels of Backend). SRV records are cut.
     some time, like HAProxy's hold times?
   - Metric labels: pod addresses change on every rollout, so `address` series
     churn, and [F4](#f4)'s histogram per Backend makes that many short-lived
-    series. Label by the entry too? Decide together with F4.
+    series. Label by the entry too? F4 (ADR 0014) left it to this entry.
   - How the Access log and `/stats` name the entry and the resolved address.
   - ip-hash places resolved Backends by address (ADR 0008,
     [bugs.md B1](bugs.md#b1)). Replicas resolve at different moments, so they
@@ -886,7 +990,7 @@ list has the reasons.
   so the Probe stays the only judge of liveness and the Pool the Balancer's
   one writer. At most one triggered Probe per Backend at a time. A refused
   Backend is Down within milliseconds; a black-holed one after the dial
-  timeout plus the Probe's own timeout (about 8s with the defaults, not 35s).
+  timeout plus the Probe's own timeout (about 8s with the defaults, not 10s).
   No threshold and no time window to configure.
 - **Precedent:** HAProxy's `on-error fail-check` (its default mode) and
   `fastinter`: a traffic error feeds or speeds up the health check instead of
@@ -901,10 +1005,8 @@ list has the reasons.
   - Is it still needed once F1a and F1c have shipped? What is left is a 3s
     delay on a black-holed Backend's share of requests for one short
     interval. Measure that before building this.
-  - `transitionsMu` is held for a whole sequential round, so a triggered
-    Probe would wait behind it: Concurrent Probe rounds
-    ([TODO.md](TODO.md#kubernetes)) first, or a path that does not wait for
-    the round.
+  - A Probe round holds `transitionsMu` for at most one Probe timeout, so a
+    triggered Probe waits at most that long behind it.
   - The limit on triggered Probes: one in flight per Backend; a minimum gap
     between two?
   - Whether a Backend it took Down gets an early Probe.
