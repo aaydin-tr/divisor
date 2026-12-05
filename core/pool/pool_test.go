@@ -275,6 +275,145 @@ func TestReplaceBackendsProbesAddedBackendsConcurrently(t *testing.T) {
 	assert.Equal(t, 6, p.AliveBackendCount())
 }
 
+func TestProbeRoundProbesEveryBackendConcurrently(t *testing.T) {
+	const probeDuration = 200 * time.Millisecond
+	var probesAreSlow atomic.Bool
+	probe := func(string, types.ExpectedProbeStatus) bool {
+		if probesAreSlow.Load() {
+			time.Sleep(probeDuration)
+		}
+		return true
+	}
+	p := pool.NewPool(mocks.NewBackends(5), probe, time.Hour, &mocks.RecordingBalancer{})
+	defer p.Shutdown() //nolint:errcheck
+	probesAreSlow.Store(true)
+
+	roundStarted := time.Now()
+	p.ProbeAllBackends()
+
+	assert.Less(t, time.Since(roundStarted), 3*probeDuration, "a Probe round takes one Probe timeout, not one per Backend")
+	assert.Equal(t, 5, p.AliveBackendCount())
+}
+
+func TestNewPoolProbesEveryBackendConcurrently(t *testing.T) {
+	const probeDuration = 200 * time.Millisecond
+	slowProbe := func(string, types.ExpectedProbeStatus) bool {
+		time.Sleep(probeDuration)
+		return true
+	}
+
+	constructionStarted := time.Now()
+	p := pool.NewPool(mocks.NewBackends(5), slowProbe, time.Hour, &mocks.RecordingBalancer{})
+	defer p.Shutdown() //nolint:errcheck
+
+	assert.Less(t, time.Since(constructionStarted), 3*probeDuration, "startup waits for one Probe timeout, not one per Backend")
+	assert.Equal(t, 5, p.AliveBackendCount())
+}
+
+func TestProbeRoundAppliesTransitionsInConfigOrderWhateverOrderProbesReturn(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	var probesSucceed atomic.Bool
+	probesSucceed.Store(true)
+	earlierBackendAnswersLast := func(url string, _ types.ExpectedProbeStatus) bool {
+		if url == backends[0].ProbeURL {
+			time.Sleep(50 * time.Millisecond)
+		}
+		return probesSucceed.Load()
+	}
+	balancer := &mocks.RecordingBalancer{}
+	p := pool.NewPool(backends, earlierBackendAnswersLast, time.Hour, balancer)
+	defer p.Shutdown() //nolint:errcheck
+
+	probesSucceed.Store(false)
+	p.ProbeAllBackends()
+	probesSucceed.Store(true)
+	p.ProbeAllBackends()
+
+	joins, leaves := balancer.Transitions()
+	assert.Equal(t, []*pool.Backend{backends[0], backends[1]}, leaves, "Backends going Down in one round Leave in config order")
+	assert.Equal(t, []*pool.Backend{backends[0], backends[1], backends[0], backends[1]}, joins, "Backends Rejoining in one round Join in config order")
+}
+
+func TestSlowProbeDoesNotDelayAnotherBackendsProbe(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	var roundsHang atomic.Bool
+	releaseHangingProbe := make(chan struct{})
+	laterBackendProbed := make(chan struct{}, 1)
+	probe := func(url string, _ types.ExpectedProbeStatus) bool {
+		if !roundsHang.Load() {
+			return true
+		}
+		if url == backends[0].ProbeURL {
+			<-releaseHangingProbe
+		} else {
+			laterBackendProbed <- struct{}{}
+		}
+		return true
+	}
+	p := pool.NewPool(backends, probe, time.Hour, &mocks.RecordingBalancer{})
+	defer p.Shutdown() //nolint:errcheck
+	roundsHang.Store(true)
+
+	roundDone := make(chan struct{})
+	go func() {
+		defer close(roundDone)
+		p.ProbeAllBackends()
+	}()
+
+	select {
+	case <-laterBackendProbed:
+	case <-time.After(5 * time.Second):
+		t.Error("the later Backend's Probe waited for the earlier Backend's hanging Probe")
+	}
+	close(releaseHangingProbe)
+	<-roundDone
+}
+
+func TestShutdownDuringProbeRoundAppliesNoTransition(t *testing.T) {
+	backends := mocks.NewBackends(1)
+	var roundsHang atomic.Bool
+	probeSent := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	probe := func(string, types.ExpectedProbeStatus) bool {
+		if !roundsHang.Load() {
+			return true
+		}
+		close(probeSent)
+		<-releaseProbe
+		return false
+	}
+	balancer := &mocks.RecordingBalancer{}
+	p := pool.NewPool(backends, probe, time.Hour, balancer)
+	roundsHang.Store(true)
+
+	roundDone := make(chan struct{})
+	go func() {
+		defer close(roundDone)
+		p.ProbeAllBackends()
+	}()
+	<-probeSent
+	assert.NoError(t, p.Shutdown())
+	close(releaseProbe)
+	<-roundDone
+
+	_, leaves := balancer.Transitions()
+	assert.Empty(t, leaves, "a Probe returning after shutdown began changes no liveness")
+	assert.True(t, backends[0].IsAlive())
+}
+
+func TestProbeRoundStartedAfterShutdownSendsNoProbe(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	var probesSent atomic.Int64
+	probe := func(string, types.ExpectedProbeStatus) bool { probesSent.Add(1); return true }
+	p := pool.NewPool(backends, probe, time.Hour, &mocks.RecordingBalancer{})
+	assert.NoError(t, p.Shutdown())
+	probesSentBeforeTheRound := probesSent.Load()
+
+	p.ProbeAllBackends()
+
+	assert.Equal(t, probesSentBeforeTheRound, probesSent.Load(), "a round started after shutdown began should send no Probe")
+}
+
 func TestReplaceBackendsGivesAddedBackendsUnusedIndexes(t *testing.T) {
 	backends := mocks.NewBackends(2)
 	p := pool.NewPool(backends, (&mocks.ProbeTable{}).Probe, time.Hour, &mocks.RecordingBalancer{})

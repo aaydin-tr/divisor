@@ -6,8 +6,6 @@ type: least-connection
 port: 8000
 host: localhost
 
-health_checker_time: 20s  # More frequent checks for dynamic balancing
-
 backends:
   # Requests automatically route to backend with lowest active connection count
   - url: worker-1:8080

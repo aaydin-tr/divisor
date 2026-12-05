@@ -5,7 +5,6 @@ port: 8080
 backends:
   - url: whoami-1:80
   - url: whoami-2:80
-health_checker_time: 5s
 logging:
   format: json
   level: info

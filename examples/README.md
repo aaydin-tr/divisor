@@ -88,8 +88,8 @@ Read these limits before choosing `ip-hash` or `least-response-time`:
   or reset connection) counts as a response of at least 10 seconds, so that
   Backend gets almost no requests until divisor sends it one request to
   measure it again. That happens once requests have gone only to other
-  Backends for three full Probe rounds, one every `health_checker_time`: 90
-  to 120 seconds with the default `30s`.
+  Backends for three full Probe rounds, one every `health_checker_time`: 15
+  to 20 seconds with the default `5s`.
 
 ### Common Patterns
 

@@ -5,8 +5,6 @@ type: round-robin
 port: 443
 host: 0.0.0.0  # Listen on all interfaces for production
 
-health_checker_time: 15s  # More frequent health checks in production
-
 backends:
   - url: app-server-1.internal:8080
     health_check_path: /health

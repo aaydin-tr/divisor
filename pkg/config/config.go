@@ -76,7 +76,7 @@ const (
 	DefaultMaxIdleConnDuration       = time.Second * 10
 	DefaultMaxIdemponentCallAttempts = 5
 
-	DefaultHealthCheckerTime    = time.Second * 30
+	DefaultHealthCheckerTime    = time.Second * 5
 	DefaultHealthCheckerTimeout = time.Second * 5
 
 	// No "unlimited" setting exists; see development/adr/0003-bounded-proxy-timeout.md.

@@ -58,9 +58,29 @@ _Avoid_: weight, rank, latency
 The one request least-response-time sends, ahead of its two-Backend comparison, to an Alive Backend that traffic bypassed for three Probe rounds: rounds in which requests were routed to other Backends and none to it. A round in which no Backend got a request bypassed none. The two Backends a Pick compares are never the same one, so the worst Backend never wins a comparison: a Trial request is how one penalized by a failure gets measured again. Its response time replaces the Backend's Score instead of averaging into it, so one failed request cannot keep a healthy Backend out of traffic. A Backend still failing costs one request every four Probe rounds that carry traffic: the round that sees the Trial request, then three bypassing it. A Trial request an `OnRequest` Middleware answers never reached the Backend, so the next request takes it.
 _Avoid_: probe request (a Probe is the health check), retry
 
+**Attempt**:
+One try of a client request at one Backend. A request usually has one Attempt; a Retry adds another, at another Backend.
+_Avoid_: try, call, upstream request
+
+**Connection failure**:
+An Attempt that fails before a connection to the Backend exists: the Backend refuses it, resets it while it is being opened, or does not answer within the dial timeout. No part of the request has reached the Backend, whatever its method. A Backend with no free connection is not a Connection failure, and neither is a failure on a connection that was already open.
+_Avoid_: connect error, dial error, unreachable (the client-facing 502 covers more than this)
+
+**Retry**:
+Sending a client request to another Alive Backend after a Connection failure, at most twice per request, so a Backend that just stopped costs the client latency instead of an error. Nothing else is retried on another Backend. A Retry never changes liveness: only a Probe moves a Backend to Down.
+_Avoid_: failover (traffic moving after a Backend goes Down), redispatch, resend
+
 **Client IP**:
 The address of the TCP peer that opened the connection to divisor. It is what `X-Forwarded-For` is appended with, what `$remote_addr` carries, and what ip-hash hashes. Divisor never reads a client-sent `X-Forwarded-For` to decide it: behind another proxy, the Client IP is that proxy.
 _Avoid_: real IP, remote address, origin IP
+
+**Trusted proxy**:
+A TCP peer whose address is in `server.trusted_proxies`. Divisor passes on the Forwarding headers it sends instead of replacing them. With the list empty, the default, no peer is one: divisor is the first proxy the client reaches.
+_Avoid_: upstream proxy, edge proxy, front proxy
+
+**Forwarding headers**:
+`X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`: the headers that tell a Backend how the client reached the first proxy. Divisor sets the first two and deletes the other two, and does neither to what a Trusted proxy sent. `X-Forwarded-For` is not one of them: it is a chain divisor always appends to.
+_Avoid_: proxy headers, X-headers
 
 **Virtual node**:
 One of the several positions a Backend occupies on the ip-hash ring so that client IPs spread evenly across Backends; a Backend leaves or rejoins the ring with all of its virtual nodes at once. Placed by the Backend address and Address occurrence (`addr#0`, `addr#1`), never by Index.
@@ -105,6 +125,10 @@ _Avoid_: the yield, Gosched optimization, write coalescing
 **Reload**:
 Applying an edited config file to a running divisor without restart: only the Backend set and Probe settings may change; an edit touching any other key — or an invalid new config — is rejected as a whole, divisor keeps serving with the old config and logs why. An entry left as it was keeps its Backend (liveness, stats) even if it moved in the list; a changed entry is a new Backend, so the old one is removed and the new one added. Triggered by SIGHUP or by a change to the config file, including a ConfigMap update (which replaces the file rather than writing it); a burst of changes is one Reload.
 _Avoid_: hot reload, live update, refresh
+
+**Certificate reload**:
+Divisor re-reading the TLS certificate and key at the configured paths and serving the new pair to the TLS handshakes that follow, without restart. Not a Reload: no config key changes, and each succeeds or fails on its own. A pair that does not load is not served: divisor keeps the certificate it has and logs why. Triggered by SIGHUP, and by divisor checking the files on its own once a minute.
+_Avoid_: certificate rotation (the renewal tool rotates; divisor reloads), hot certificate swap, TLS reload
 
 **Graceful shutdown**:
 How divisor stops on SIGTERM or SIGINT: `/ready` answers 503, no new connections are taken, and divisor exits once every request it has begun to serve has its full response, within `server.graceful_shutdown_timeout`. It never forwards a request it cannot answer: a request that arrives on a connection divisor is closing is dropped unhandled, so it never reaches a Backend.

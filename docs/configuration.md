@@ -36,7 +36,7 @@ little more than that.
 | `port` | string | required | 0.1.0 | no | Port divisor listens on for clients. A number such as `8000` is fine |
 | `host` | string | `0.0.0.0` | 0.1.0 | no | Address divisor listens on for clients. The default accepts IPv4 traffic from other hosts; the Monitoring server stays on `localhost`. An IPv6 address works too, bare or in brackets (`"::1"` or `"[::1]"`). divisor exits at startup when the port is already in use |
 | `type` | string | `round-robin` | 0.1.0 | no | The Balancer: `round-robin`, `w-round-robin`, `ip-hash`, `random`, `least-connection` or `least-response-time`; any other value is a startup error |
-| `health_checker_time` | duration | `30s` | 0.1.0 | yes | Interval between Probe rounds; each round Probes every Backend, Alive and Down. `0` or negative means the default |
+| `health_checker_time` | duration | `5s` | 0.1.0 | yes | Interval between Probe rounds; each round Probes every Backend, Alive and Down, all at the same time. `0` or negative means the default (30s before 1.2.0) |
 | `health_checker_timeout` | duration | `5s` | 1.0.0 | yes | Bound on each Probe as a whole (connect, send, answer); a slower answer is a failed Probe. `0` means the default; negative is a startup error |
 
 The [examples README](../examples/README.md#choosing-the-right-algorithm) has

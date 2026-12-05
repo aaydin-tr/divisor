@@ -8,7 +8,7 @@ type: ip-hash
 port: 8000
 host: localhost
 
-health_checker_time: 30s
+health_checker_time: 5s
 
 backends:
   # Client IP determines which backend handles the request
