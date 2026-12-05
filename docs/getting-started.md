@@ -145,9 +145,10 @@ not retry a failed request on another Backend. That lasts until the next
 Probe round reaches `whoami-2`: at most `health_checker_time`, how often
 divisor Probes each Backend, plus `health_checker_timeout`, the bound on one
 Probe, so at most 10 seconds with the defaults (`5s` each). A round Probes
-every Backend at the same time, so a slow Backend does not delay the others.
-Then divisor logs `Backend is Down, leaving rotation` and every request goes
-to `whoami-1`. Start it again:
+every Backend at the same time and acts on the results once the slowest Probe
+has answered, so the 10 seconds hold however many Backends are down. Then
+divisor logs `Backend is Down, leaving rotation` and every request goes to
+`whoami-1`. Start it again:
 
 ```bash
 docker start whoami-2

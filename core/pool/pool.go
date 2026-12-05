@@ -129,8 +129,7 @@ func (p *Pool) currentHealthCheckInterval() time.Duration {
 }
 
 // ProbeAllBackends Probes every Backend concurrently, then applies the
-// liveness transitions in config order. The Probe loop and tests share it. A
-// no-op after Shutdown.
+// transitions in config order; a no-op after Shutdown.
 func (p *Pool) ProbeAllBackends() {
 	p.transitionsMu.Lock()
 	defer p.transitionsMu.Unlock()
