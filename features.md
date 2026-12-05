@@ -17,7 +17,7 @@ parts that were cut included, for the grilling session before its spec.
 
 High
 - [ ] [F1a — Retry on another Backend when the connection fails](#f1a)
-- [ ] [F1c — A shorter default Probe interval](#f1c)
+- [x] [F1c — A shorter default Probe interval](#f1c)
 - [ ] [F2 — TLS certificate reload without a restart](#f2)
 - [ ] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
 - [ ] [F4 — Request metrics: status codes and latency](#f4)
@@ -94,9 +94,8 @@ cut. This section holds what the three entries share.
   failed request never touches liveness. ADR 0003 states it: divisor "never
   retries the request on another Backend". With the defaults, a crashed
   Backend's share of requests gets 502 for up to `health_checker_time` +
-  `health_checker_timeout` (35s): a quarter of all requests with four
-  Backends. Longer with several Down Backends while Probe rounds are
-  sequential ([TODO.md](TODO.md#kubernetes), Concurrent Probe rounds).
+  `health_checker_timeout` (10s since 1.2.0's [F1c](#f1c), 35s before): a
+  quarter of all requests with four Backends.
 - **Why it matters:**
   - A load balancer has two jobs: spread load, and hide a Backend failure
     from clients. divisor does the second only once a Probe has noticed.
@@ -104,7 +103,7 @@ cut. This section holds what the three entries share.
     502s, so the errors are routine, not rare.
   - It is the first test an evaluator runs: start three Backends, kill one,
     watch. nginx with its defaults keeps answering; divisor fails a third of
-    the requests for up to 35s.
+    the requests for up to 10s (35s before 1.2.0).
   - Clients do not cover it: a browser does not retry a 502.
 - **Other proxies** (from their documentation as recalled on 2026-11-12, not
   re-read: confirm before an ADR cites them):
@@ -256,12 +255,12 @@ Retry). Not implemented: it waits for [F4](#f4)'s failure counters.
 <a id="f1c"></a>
 ### F1c. A shorter default Probe interval
 
-Split from [F1](#f1). Design settled 2026-12-03. Not implemented: it follows
-Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)), both in 1.1.0.
+Split from [F1](#f1). Design settled 2026-12-03. Implemented for 1.2.0,
+after Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)).
 
-- **Gap:** `health_checker_time` defaults to 30s
+- **Gap:** `health_checker_time` defaulted to 30s
   ([pkg/config/config.go:79](pkg/config/config.go#L79)), which with the 5s
-  `health_checker_timeout` is the 35s window. HAProxy's default `inter` is
+  `health_checker_timeout` was the 35s window. HAProxy's default `inter` is
   2s, NGINX Plus's `health_check` interval 5s, a Kubernetes readiness probe's
   `periodSeconds` 10s; Caddy and Traefik default to 30s (recalled, as in F1).
 - **Shape:** the default becomes 5s, so the window is 10s. A Probe is one GET
@@ -292,7 +291,7 @@ Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)), both in 1.1.0.
     Backend gets its Trial request after about 15s, not 90s.
   - No ADR: a default, reversible in one line. No CONTEXT.md change.
 - **Docs and configs:**
-  - docs/configuration.md: the row says `5s`, "30s before 1.1.0". A release
+  - docs/configuration.md: the row says `5s`, "30s before 1.2.0". A release
     note: a config that does not set the key Probes six times as often;
     `health_checker_time: 30s` restores the old behavior. No migration page.
   - The quickstart, quickstart-local and observability examples and
@@ -991,7 +990,7 @@ list has the reasons.
   so the Probe stays the only judge of liveness and the Pool the Balancer's
   one writer. At most one triggered Probe per Backend at a time. A refused
   Backend is Down within milliseconds; a black-holed one after the dial
-  timeout plus the Probe's own timeout (about 8s with the defaults, not 35s).
+  timeout plus the Probe's own timeout (about 8s with the defaults, not 10s).
   No threshold and no time window to configure.
 - **Precedent:** HAProxy's `on-error fail-check` (its default mode) and
   `fastinter`: a traffic error feeds or speeds up the health check instead of
@@ -1006,10 +1005,8 @@ list has the reasons.
   - Is it still needed once F1a and F1c have shipped? What is left is a 3s
     delay on a black-holed Backend's share of requests for one short
     interval. Measure that before building this.
-  - `transitionsMu` is held for a whole sequential round, so a triggered
-    Probe would wait behind it: Concurrent Probe rounds
-    ([TODO.md](TODO.md#kubernetes)) first, or a path that does not wait for
-    the round.
+  - A Probe round holds `transitionsMu` for at most one Probe timeout, so a
+    triggered Probe waits at most that long behind it.
   - The limit on triggered Probes: one in flight per Backend; a minimum gap
     between two?
   - Whether a Backend it took Down gets an early Probe.
