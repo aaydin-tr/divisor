@@ -45,12 +45,12 @@ func NewClientRequestHandler(preparation ClientRequestPreparation, middlewareExe
 	return &ClientRequestHandler{
 		preparation:          preparation,
 		forwardedProto:       forwardedProto,
-		customHeadersSetHost: customHeadersNameHost(preparation.CustomHeaders),
+		customHeadersSetHost: customHeadersSetHost(preparation.CustomHeaders),
 		middlewareExecutor:   middlewareExecutor,
 	}
 }
 
-func customHeadersNameHost(customHeaders map[string]string) bool {
+func customHeadersSetHost(customHeaders map[string]string) bool {
 	for headerName := range customHeaders {
 		if strings.EqualFold(headerName, fasthttp.HeaderHost) {
 			return true
@@ -229,10 +229,7 @@ func (c *ClientRequestHandler) isTrustedProxy(peer net.IP) bool {
 // X-Forwarded-Proto, and X-Forwarded-Host when the request has a Host, each unless a Trusted proxy sent it with a value.
 func (c *ClientRequestHandler) setForwardingHeaders(req *fasthttp.Request, peerIsTrustedProxy bool) {
 	if !peerIsTrustedProxy {
-		for _, forwardingHeader := range forwardingHeaders {
-			req.Header.DelBytes(forwardingHeader)
-		}
-		deleteForwardingHeadersSpelledWithUnderscores(&req.Header)
+		deleteForwardingHeaders(&req.Header)
 	}
 	setUnlessATrustedProxySentIt(&req.Header, xForwardedProto, c.forwardedProto, peerIsTrustedProxy)
 	if clientHost := req.Header.Host(); len(clientHost) > 0 {
@@ -246,24 +243,45 @@ func setUnlessATrustedProxySentIt(header *fasthttp.RequestHeader, headerName, di
 	}
 }
 
-// A CGI-style Backend reads X_Forwarded_Proto as X-Forwarded-Proto, so a client's underscore spelling goes too.
-func deleteForwardingHeadersSpelledWithUnderscores(header *fasthttp.RequestHeader) {
-	var spelledWithUnderscores [][]byte
-	for headerName := range header.All() {
-		if isAForwardingHeaderSpelledWithUnderscores(headerName) {
-			spelledWithUnderscores = append(spelledWithUnderscores, bytes.Clone(headerName))
+// deleteForwardingHeaders deletes the first Forwarding header it finds, as often as it counted them, so it allocates
+// nothing; DelBytes copies the name before it removes the line.
+func deleteForwardingHeaders(header *fasthttp.RequestHeader) {
+	for deletionsLeft := forwardingHeaderCount(header); deletionsLeft > 0; deletionsLeft-- {
+		forwardingHeader := firstForwardingHeader(header)
+		if forwardingHeader == nil {
+			return
 		}
-	}
-	for _, headerName := range spelledWithUnderscores {
-		header.DelBytes(headerName)
+		header.DelBytes(forwardingHeader)
 	}
 }
 
-func isAForwardingHeaderSpelledWithUnderscores(headerName []byte) bool {
-	if bytes.IndexByte(headerName, '_') < 0 {
-		return false
+func forwardingHeaderCount(header *fasthttp.RequestHeader) int {
+	count := 0
+	for headerName := range header.All() {
+		if isAForwardingHeader(headerName) {
+			count++
+		}
 	}
-	for _, forwardingHeader := range forwardingHeaders {
+	return count
+}
+
+func firstForwardingHeader(header *fasthttp.RequestHeader) []byte {
+	for headerName := range header.All() {
+		if isAForwardingHeader(headerName) {
+			return headerName
+		}
+	}
+	return nil
+}
+
+// isAForwardingHeader reads '_' as '-': a CGI-style Backend reads X_Forwarded_Proto as X-Forwarded-Proto. So an
+// underscore spelling of X-Forwarded-For counts too, or it could stand in for divisor's chain.
+func isAForwardingHeader(headerName []byte) bool {
+	if len(headerName) > len(xForwardedNamePrefix) &&
+		equalFoldReadingUnderscoreAsHyphen(headerName[:len(xForwardedNamePrefix)], xForwardedNamePrefix) {
+		return !bytes.EqualFold(headerName, XForwardedFor)
+	}
+	for _, forwardingHeader := range forwardingHeadersNotNamedXForwarded {
 		if equalFoldReadingUnderscoreAsHyphen(headerName, forwardingHeader) {
 			return true
 		}

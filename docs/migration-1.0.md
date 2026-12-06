@@ -231,10 +231,11 @@ logging:
 
 **What changed:** since 1.2.0, divisor sets `X-Forwarded-Proto` (`https`
 when it serves TLS, else `http`) and `X-Forwarded-Host` (the client's `Host`)
-on every request, and removes what the client sent for them and for
-`X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and `X-Forwarded-Scheme`,
-underscore spellings (`X_Forwarded_Proto`) included. Earlier releases set none
-of them and passed all six through as they came. A proxy in front of divisor keeps its
+on every request, and removes what the client sent for them and for every
+other `X-Forwarded-*` header but `X-Forwarded-For`, and for `Forwarded`,
+`Front-End-Https` and `X-Url-Scheme`, underscore spellings
+(`X_Forwarded_Proto`) included. Earlier releases set none of them and passed
+them all through as they came. A proxy in front of divisor keeps its
 own values only when its address is in the new `server.trusted_proxies`
 list, which makes it a **trusted proxy**. The list is empty by default.
 
@@ -244,8 +245,8 @@ listener is plain HTTP there, so it replaces that value with `http`, and an
 app that redirects plain HTTP to HTTPS (Rails `force_ssl`, Django
 `SECURE_SSL_REDIRECT`) answers every request with a redirect: the site stops
 loading. Also Backends that read `X-Forwarded-Host`, `X-Forwarded-Port`,
-`Forwarded`, `X-Forwarded-Ssl` or `X-Forwarded-Scheme` from a proxy in front
-of divisor.
+`X-Forwarded-Prefix`, `X-Forwarded-Ssl`, `Forwarded` or another forwarding
+header from a proxy in front of divisor.
 
 **What to do:** list the proxy's addresses, as CIDRs or single addresses,
 before you upgrade:
@@ -267,13 +268,15 @@ The Client IP stays the proxy's address either way. See
 port included (on HTTP/2, the client's `:authority`). Earlier releases
 replaced it with the Backend's address, `host:port` from `backends[].url`. A
 request without a `Host` (HTTP/1.0) still gets the Backend's address, and so
-does every Probe.
+does every Probe. A `Host` entry in `custom_headers`, which earlier releases
+silently dropped, now reaches the Backend, under both `host_header` values.
 
 **Who is affected:** Backends that expect their own address in `Host`, such
 as a server that picks a virtual host by it, or an app whose host allow-list
 (Django `ALLOWED_HOSTS`) names only that address. Also Middlewares whose
 `OnRequest` read the picked Backend from `Host`: it is no longer in the
-request.
+request. Also configs that map `Host` in `custom_headers`: remove the entry
+to keep the Backend receiving the `Host` described above.
 
 **What to do:** to keep the old `Host`, set:
 

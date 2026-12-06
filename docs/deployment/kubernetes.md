@@ -142,9 +142,9 @@ config:
       - 10.244.0.0/16 # the pod network; replace with your cluster's
 ```
 
-Every address in the list may set the forwarding headers (`X-Forwarded-Proto`,
-`X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and
-`X-Forwarded-Scheme`), so a pod-network
+Every address in the list may set the forwarding headers (every
+`X-Forwarded-*` header but `X-Forwarded-For`, plus `Forwarded`,
+`Front-End-Https` and `X-Url-Scheme`), so a pod-network
 range lets every pod in the cluster set them too. Keep the range as narrow as
 your setup allows, and never list the networks your clients come from.
 

@@ -262,6 +262,17 @@ func TestClientSentForwardingHeadersNeverReachTheBackend(t *testing.T) {
 			"x-forwarded_SCHEME": {"https"},
 			"X-Forwarded-For":    {"203.0.113.9"},
 		},
+		"any other X-Forwarded-* and the other scheme headers, an unrelated header kept": {
+			"X-Forwarded-Prefix":      {"/evil"},
+			"x_forwarded_prefix":      {"/evil"},
+			"X-Forwarded-Protocol":    {"ssl"},
+			"X-Forwarded-Client-Cert": {"Hash=forged"},
+			"Front-End-Https":         {"on"},
+			"X_Url_Scheme":            {"https"},
+			"X_Forwarded_For":         {"198.51.100.7"},
+			"X-Forwarded-For":         {"203.0.113.9"},
+			"X-Request-Id":            {"kept"},
+		},
 	}
 	for name, clientHeaders := range sentByTheClient {
 		t.Run(name, func(t *testing.T) {
@@ -278,11 +289,13 @@ func TestClientSentForwardingHeadersNeverReachTheBackend(t *testing.T) {
 				assert.Empty(t, received.header.Values("X-Forwarded-Ssl"))
 				assert.Empty(t, received.header.Values("X-Forwarded-Scheme"))
 				assert.Equal(t, []string{"203.0.113.9, 127.0.0.1"}, received.header.Values("X-Forwarded-For"), "a client's chain is appended to, as before")
+				assert.Equal(t, clientHeaders.Values("X-Request-Id"), received.header.Values("X-Request-Id"), "a header that is not a Forwarding header passes")
 				for receivedName := range received.header {
-					if strings.Contains(receivedName, "_") {
-						assert.NotContains(t, []string{"X-FORWARDED-PROTO", "X-FORWARDED-HOST", "X-FORWARDED-PORT", "X-FORWARDED-SSL", "X-FORWARDED-SCHEME"},
-							strings.ToUpper(strings.ReplaceAll(receivedName, "_", "-")), receivedName)
+					readAsHyphens := strings.ToUpper(strings.ReplaceAll(receivedName, "_", "-"))
+					if strings.HasPrefix(readAsHyphens, "X-FORWARDED-") {
+						assert.Contains(t, []string{"X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-For"}, receivedName, "only divisor's own and the X-Forwarded-For chain")
 					}
+					assert.NotContains(t, []string{"FORWARDED", "FRONT-END-HTTPS", "X-URL-SCHEME"}, readAsHyphens, receivedName)
 				}
 			})
 		})
@@ -421,6 +434,8 @@ func TestATrustedProxysForwardingHeadersReachTheBackendByteForByte(t *testing.T)
 			"Forwarded":          {`for=203.0.113.9;proto=https;host="App.Example:8443", for="[2001:db8::7]";proto=http`},
 			"X-Forwarded-Ssl":    {"on"},
 			"X-Forwarded-Scheme": {"https"},
+			"X-Forwarded-Prefix": {"/app"},
+			"Front-End-Https":    {"on"},
 		},
 		"repeated lines": {
 			"X-Forwarded-Proto": {"https", "http"},

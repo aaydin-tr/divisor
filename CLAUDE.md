@@ -206,13 +206,13 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   `UseHostHeader`, so `Request.SetHost` and `Header.SetHost` both reach the Backend; under `backend` (no custom
   `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` and always send the Backend address
 - Forwarding headers (`setForwardingHeaders`, after `appendForwardedFor`, before custom headers so those win):
-  from a peer that is not a Trusted proxy, every line of `X-Forwarded-Proto`, `X-Forwarded-Host`,
-  `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and `X-Forwarded-Scheme` (`forwardingHeaders`; Rack reads the last
-  two for the scheme) is deleted, underscore spellings too
-  (`deleteForwardingHeadersSpelledWithUnderscores`: a CGI-style Backend reads `X_Forwarded_Proto` as the same), then `X-Forwarded-Proto` is set to the
+  from a peer that is not a Trusted proxy, every Forwarding header is deleted (`deleteForwardingHeaders`, one
+  name scan, no allocation): `isAForwardingHeader` matches any `X-Forwarded-*` but `X-Forwarded-For`, plus `Forwarded`,
+  `Front-End-Https` and `X-Url-Scheme`, reading `_` as `-` in any case (a CGI-style Backend reads `X_Forwarded_Proto`
+  as the same, so an underscore `X_Forwarded_For` goes too), then `X-Forwarded-Proto` is set to the
   startup constant (`https` iff `config.Server.ServesTLS()`, never `ctx.IsTLS()`: the HTTP/2 adapter's ctx has no
   TLS conn) and `X-Forwarded-Host` to the client's Host header (skipped when empty). From a Trusted proxy
-  (`isTrustedProxy(ctx.RemoteIP())`, `pkg/trustedproxy`; an empty list returns before touching the address) all six
+  (`isTrustedProxy(ctx.RemoteIP())`, `pkg/trustedproxy`; an empty list returns before touching the address) they all
   pass byte for byte and divisor sets each of its two only when no line of it has a value (`sentWithAValue`). The Client IP stays the TCP
   peer (F7 changes that)
 - One Attempt at one Backend (`Attempt`, `attempt.go`, through `IProxyClient.PrepareAttempt`/`ForwardAttempt`):

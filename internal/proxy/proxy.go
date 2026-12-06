@@ -74,12 +74,9 @@ var httpsB = []byte("https")
 var xForwardedProto = []byte("X-Forwarded-Proto")
 var xForwardedHost = []byte("X-Forwarded-Host")
 
-// forwardingHeaders are the Forwarding headers (CONTEXT.md); X-Forwarded-For is not one.
-var forwardingHeaders = [][]byte{
-	xForwardedProto, xForwardedHost, []byte("X-Forwarded-Port"), []byte("Forwarded"),
-	// Rack reads these two for the scheme, X-Forwarded-Ssl ahead of X-Forwarded-Proto.
-	[]byte("X-Forwarded-Ssl"), []byte("X-Forwarded-Scheme"),
-}
+// The Forwarding headers (CONTEXT.md) are every X-Forwarded-* but X-Forwarded-For, and these.
+var xForwardedNamePrefix = []byte("X-Forwarded-")
+var forwardingHeadersNotNamedXForwarded = [][]byte{[]byte("Forwarded"), []byte("Front-End-Https"), []byte("X-Url-Scheme")}
 
 // Weight of the newest sample in the response-time moving average. Low enough
 // that one slow response cannot steer traffic away from a Backend for long,
