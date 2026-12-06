@@ -135,17 +135,149 @@ no effect under `http_version: http2`.
 | `server.streaming` | bool | `false` | 1.0.0 | no | Forward a Backend response as its bytes arrive when it is `text/event-stream` or has no `Content-Length`; every other response is buffered. See [Streamed responses](#streamed-responses) |
 | `server.stream_idle_timeout` | duration | `5m` | 1.0.0 | no | Ends a Streamed response after this long with no data from the Backend, or with a write to the client blocked (a client that stopped reading). `0` means the default; negative is a startup error; there is no unlimited setting |
 
+The two keys that decide what a Backend learns about the client's request,
+`server.host_header` and `server.trusted_proxies`, are in
+[Forwarding](#forwarding).
+
 Header names are always normalized to canonical form (`x-api-key` →
 `X-Api-Key`) on both the request and the response, as RFC 9110 §5.1 makes them
 case-insensitive; Middleware lookups such as
 `ctx.Request.Header.Peek("X-Api-Key")` therefore match whatever case the
 client sent.
 
+## Forwarding
+
+**Upgrading from 1.1 or earlier behind a load balancer that terminates TLS?**
+Name it in `server.trusted_proxies` when you upgrade. Divisor now sets
+`X-Forwarded-Proto` on every request, and behind such a load balancer
+divisor's own listener is plain HTTP, so its value is `http`. It replaces the
+load balancer's `X-Forwarded-Proto: https` unless the load balancer is a
+**trusted proxy**: a proxy in front of divisor whose address is in
+`server.trusted_proxies`, and whose forwarding headers (every `X-Forwarded-*`
+header but `X-Forwarded-For`, plus `Forwarded`, `Front-End-Https` and
+`X-Url-Scheme`) divisor passes on
+instead of replacing. Without that, an app that redirects plain HTTP to HTTPS
+(Rails `force_ssl`, Django `SECURE_SSL_REDIRECT`) answers every request with a
+redirect to HTTPS, and the site never loads. See
+[Behind another proxy](#behind-another-proxy).
+
+The other change since 1.1: a Backend receives the `Host` the client sent, not
+its own address. `server.host_header: backend` brings the old `Host` back.
+
+| Key | Type | Default | Since | Reload | Description |
+| --- | --- | --- | --- | --- | --- |
+| `server.host_header` | string | `client` | 1.2.0 | no | The `Host` a Backend receives: `client` forwards the `Host` the client sent, its port included (on HTTP/2, the client's `:authority`); `backend` replaces it with the Backend's address, as divisor 1.0 and 1.1 did. A request that arrives without a `Host` (HTTP/1.0) gets the Backend's address under both. Health checks always send the Backend's address. Any other value is a startup error |
+| `server.trusted_proxies` | list of strings | `[]` (trusts nobody) | 1.2.0 | no | The trusted proxies: the addresses of the proxies in front of divisor, as CIDRs (`10.0.0.0/8`, `fd00::/8`) or bare IPv4/IPv6 addresses (one address). A request whose connection comes from one of them keeps the forwarding headers it carries (every `X-Forwarded-*` header but `X-Forwarded-For`, plus `Forwarded`, `Front-End-Https` and `X-Url-Scheme`); divisor sets `X-Forwarded-Proto` or `X-Forwarded-Host` only where it sent none with a value. From any other address divisor removes them all and sets its own two. An entry that does not parse is a startup error naming its index |
+
+### What a Backend receives
+
+- **`Host`**: the `Host` the client sent, port included; on HTTP/2, the
+  client's `:authority`. Only the header changes: the request still goes to
+  the Backend divisor picked. Under `server.host_header: backend`, the
+  Backend's own address (`host:port`, as in `backends[].url`), as in 1.0 and
+  1.1, and for a [Retry](#retry) the address of the Backend it goes to. A
+  request without a `Host`, which only HTTP/1.0 allows, gets the Backend's
+  address under both values.
+- **`X-Forwarded-Proto`**: `https` when divisor was started with `cert_file`
+  and `key_file`, else `http`. It depends on how divisor was started, not on
+  the request, so on `http_version: http2` it is always `https`.
+- **`X-Forwarded-Host`**: the client's `Host`, under both `host_header`
+  values, so a Backend that receives its own address in `Host` can still
+  learn the hostname. Not set on a request without a `Host`.
+- **Every other forwarding header**: any `X-Forwarded-*` header but
+  `X-Forwarded-For` (`X-Forwarded-Port`, `X-Forwarded-Prefix`,
+  `X-Forwarded-Ssl`, `X-Forwarded-Scheme`...), plus `Forwarded`,
+  `Front-End-Https` and `X-Url-Scheme`: never set by divisor. Frameworks read
+  them for the scheme or the URLs they build: Ruby Rack (and so Rails) reads
+  `X-Forwarded-Ssl: on` even ahead of `X-Forwarded-Proto`, and Spring and
+  Werkzeug read `X-Forwarded-Prefix`.
+- **What the client sent for all of these is removed**, every line of each,
+  also when the client names them in its `Connection` header, and also when
+  it spells them with underscores (`X_Forwarded_Proto`), which some Backends
+  (CGI, PHP, Python WSGI, Ruby Rack) read as the same header. A client cannot
+  make a Backend believe a plain request was HTTPS, or put its own hostname in
+  the links and redirects the Backend builds. A trusted proxy's are kept: see
+  below.
+- **`X-Forwarded-For`**: the Client IP appended to the chain, as before; see
+  [Custom headers](#custom-headers).
+
+[Custom headers](#custom-headers) have the last word: one named like any of
+these, `Host` included, replaces divisor's value. A Middleware's `OnRequest`
+sees the request with these headers already set, and what it changes is what
+the Backend receives (see [Middleware](middleware.md#onrequestctx)).
+
+### Behind another proxy
+
+When divisor runs behind another proxy, such as a cloud load balancer, a
+Kubernetes Ingress controller or a CDN, the client reached that proxy, not
+divisor: the proxy knows the scheme and hostname the client used, and divisor
+may only see plain HTTP from the proxy. List the addresses its connections to
+divisor come from in `server.trusted_proxies`:
+
+```yaml
+server:
+  trusted_proxies:
+    - 10.0.0.0/8      # the load balancer's subnet
+    - 192.168.1.10    # one proxy
+    - fd00::/8
+```
+
+For a request whose connection comes from a trusted proxy:
+
+- Its forwarding headers reach the Backend exactly as the proxy sent them, comma-separated chains and repeated lines included.
+- Divisor sets its own `X-Forwarded-Proto` or `X-Forwarded-Host`, each on its
+  own, only when the proxy sent no line of it with a value: none, or only
+  empty ones, which divisor's value replaces. One line with a value keeps
+  every line the proxy sent. The other headers never count: a proxy that
+  sends only `Forwarded: proto=https` still gets `X-Forwarded-Proto: http`
+  beside it, so have it send `X-Forwarded-Proto` too, or have the app read
+  `Forwarded`.
+- Trust depends only on the address the connection comes from, never on a
+  header, so a client cannot claim to be the proxy. An IPv4 address that
+  arrives in IPv6 form (`::ffff:10.0.0.5`) matches an IPv4 entry.
+
+Each entry is a CIDR or a single address, IPv4 or IPv6. A CIDR with host bits
+set (`10.1.2.3/8`) means its range (`10.0.0.0/8`). A hostname, a port, an
+address in brackets (`[::1]`), a zone (`fe80::1%eth0`), a range written as
+two addresses (`10.0.0.1-10.0.0.9`), or spaces around the entry fail startup
+with an error naming the entry's index:
+`server.trusted_proxies: entry at index 2 is neither a CIDR nor an IP address, got "10.0.0.0/33"`.
+An IPv4 range written in IPv6 form must stay inside `::ffff:0:0/96`
+(`::ffff:10.0.0.0/104` is `10.0.0.0/8`); a wider one, such as
+`::ffff:0:0/80`, fails startup too, since it would trust IPv6 addresses and
+no IPv4 one.
+The list is empty by default: divisor trusts nobody, which is right when
+clients connect to it directly.
+
+**Keep the list as narrow as your proxies.** Every address in it may set these
+headers for the requests it sends. A list as wide as `0.0.0.0/0` lets every
+IPv4 client set them (`::/0` every IPv6 one), so a client can again make a Backend believe a
+plain request was HTTPS, or choose the hostname in its links. Name the
+proxies' own addresses or subnet, never the networks your clients come from.
+
+**The Client IP stays the proxy's.** Setting `trusted_proxies` changes only
+the headers above. The Client IP is still the address the connection comes
+from, so behind a proxy it is the proxy: the Access log's `client_ip`,
+`$remote_addr`, the address divisor appends to `X-Forwarded-For`,
+`server.max_conns_per_ip` and the `ip-hash` Balancer all see the proxy, not
+the client. The client's own address is in the `X-Forwarded-For` chain the
+proxy sent, to which divisor appends.
+
+### Health checks and host allow-lists
+
+A Probe is divisor's own request, not a client's: it always sends the
+Backend's address as `Host`, under both `host_header` values, and no
+forwarding headers. An app that accepts only the hostnames it knows (Django
+`ALLOWED_HOSTS`, for one) now accepts proxied requests, which carry the
+client's `Host`, but still rejects the Probe, which keeps the Backend Down.
+Exempt its health path (`backends[].health_check_path`) from that check, or
+add the Backend's address to the list.
+
 ## Custom headers
 
 | Key | Type | Default | Since | Reload | Description |
 | --- | --- | --- | --- | --- | --- |
-| `custom_headers` | map | - | 0.1.0 | no | Headers set on every request sent to a Backend: header name to one special variable. A custom header replaces a same-named header from the client |
+| `custom_headers` | map | - | 0.1.0 | no | Headers set on every request sent to a Backend: header name to one special variable. A custom header replaces a same-named header, whether the client sent it or divisor set it (`Host` and the [forwarding headers](#forwarding) included) |
 
 **Special variables**, the only values accepted (anything else is a startup
 error):
@@ -161,7 +293,8 @@ Divisor always forwards `X-Forwarded-For`: the Client IP is appended to any
 chain the client sent (`client-sent, peer-ip`), so a Backend reads the
 rightmost entry as the address divisor actually saw. Client-sent chains are
 passed through, never trusted: behind another proxy, the Client IP (and the
-ip-hash key) is that proxy. A custom header named `X-Forwarded-For` replaces
+ip-hash key) is that proxy, also when it is a
+[trusted proxy](#behind-another-proxy). A custom header named `X-Forwarded-For` replaces
 that chain.
 
 [`production.config.yaml`](../examples/production.config.yaml) sets `$uuid`, `$time` and
@@ -204,6 +337,9 @@ error, naming it. A Reload applies the same rules and is rejected on any error.
 - **Middlewares**: each needs a `name`, and either `code` or `file` (not both)
   unless `disabled: true`
 - **Custom headers**: values accept only the four special variables
+- **Forwarding**: `server.host_header` must be `client` or `backend`, and each
+  `server.trusted_proxies` entry a CIDR or a single IP address; an invalid
+  entry is named by its index
 - **Negative durations**: `health_checker_timeout`,
   `server.read_header_timeout`, `server.idle_timeout`,
   `server.graceful_shutdown_timeout`, `server.dns_cache_duration` and
@@ -280,10 +416,13 @@ turns it off, and changing that key needs a restart.
 - **Liveness is the Probe's.** A failed attempt never marks a Backend Down.
 - **Once per request**: Middlewares run once (see
   [Middleware](middleware.md#retries)), the Client IP is appended to
-  `X-Forwarded-For` once, and the [custom headers](#custom-headers) `$remote_addr`,
-  `$time` and `$uuid` keep one value. `Host` is set to the address of the
-  Backend each attempt goes to, unless a Middleware set its own, and
-  `$incremental` to that Backend's Request sequence number.
+  `X-Forwarded-For` once, the [forwarding headers](#forwarding) are set once,
+  and the [custom headers](#custom-headers) `$remote_addr`, `$time` and
+  `$uuid` keep one value. So does `Host`: the client's, or the one a
+  Middleware set. Under `server.host_header: backend`, and for a request that
+  came without a `Host`, `Host` is instead the address of the Backend each
+  attempt goes to, unless a Middleware set its own. `$incremental` is set per
+  attempt, to the Request sequence number at the Backend it goes to.
 - **Counting**: every attempt counts in its Backend's request count and
   consumes a Request sequence number there, so a Backend that failed counts a
   request it never served. The Access log still has one line per request, and

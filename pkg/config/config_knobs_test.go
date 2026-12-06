@@ -4,12 +4,15 @@ import (
 	"crypto/tls"
 	"fmt"
 	"math"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/aaydin-tr/divisor/core/types"
+	"github.com/aaydin-tr/divisor/pkg/trustedproxy"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func oneBackendConfig() Config {
@@ -415,6 +418,67 @@ func TestRetry(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NoError(t, config.PrepareConfig())
 		assert.True(t, config.Server.DisableRetry)
+	})
+}
+
+func TestHostHeader(t *testing.T) {
+	t.Parallel()
+
+	t.Run("forwards the client's Host unless set", func(t *testing.T) {
+		config := oneBackendConfig()
+		assert.NoError(t, config.PrepareConfig())
+		assert.Equal(t, "client", config.Server.HostHeader)
+	})
+
+	for _, value := range []string{"client", "backend"} {
+		t.Run(value+" parses from the server section", func(t *testing.T) {
+			path := writeConfig(t, "port: \"8000\"\nbackends:\n  - url: localhost:2000\nserver:\n  host_header: "+value+"\n")
+			config, err := ParseConfigFile(path)
+			assert.NoError(t, err)
+			assert.NoError(t, config.PrepareConfig())
+			assert.Equal(t, value, config.Server.HostHeader)
+		})
+	}
+
+	t.Run("any other value is a startup error naming both accepted values", func(t *testing.T) {
+		config := oneBackendConfig()
+		config.Server.HostHeader = "Backend"
+		err := config.PrepareConfig()
+		assert.ErrorIs(t, err, ErrInvalidHostHeader)
+		assert.ErrorContains(t, err, `server.host_header must be client or backend, got "Backend"`)
+	})
+}
+
+func TestTrustedProxies(t *testing.T) {
+	t.Parallel()
+
+	t.Run("trusts no peer unless set", func(t *testing.T) {
+		config := oneBackendConfig()
+		assert.NoError(t, config.PrepareConfig())
+		assert.Empty(t, config.Server.TrustedProxies)
+		assert.False(t, config.Server.TrustedProxyList.Contains(netip.MustParseAddr("127.0.0.1")))
+	})
+
+	t.Run("CIDRs and bare addresses, IPv4 and IPv6, parse from the server section", func(t *testing.T) {
+		path := writeConfig(t, "port: \"8000\"\nbackends:\n  - url: localhost:2000\nserver:\n  trusted_proxies:\n    - 10.0.0.0/8\n    - 192.168.1.10\n    - fd00::/8\n    - ::1\n")
+		config, err := ParseConfigFile(path)
+		require.NoError(t, err)
+		require.NoError(t, config.PrepareConfig())
+		assert.Equal(t, []string{"10.0.0.0/8", "192.168.1.10", "fd00::/8", "::1"}, config.Server.TrustedProxies)
+		for _, trustedPeer := range []string{"10.1.2.3", "192.168.1.10", "fd00::5", "::1", "::ffff:10.0.0.5"} {
+			assert.True(t, config.Server.TrustedProxyList.Contains(netip.MustParseAddr(trustedPeer)), trustedPeer)
+		}
+		for _, untrustedPeer := range []string{"11.0.0.1", "192.168.1.11", "fe00::1", "::2"} {
+			assert.False(t, config.Server.TrustedProxyList.Contains(netip.MustParseAddr(untrustedPeer)), untrustedPeer)
+		}
+	})
+
+	t.Run("an entry that does not parse is a startup error naming its index", func(t *testing.T) {
+		config := oneBackendConfig()
+		config.Server.TrustedProxies = []string{"10.0.0.0/8", "::1", "10.0.0.0/33"}
+		err := config.PrepareConfig()
+		assert.ErrorIs(t, err, trustedproxy.ErrInvalidEntry)
+		assert.ErrorContains(t, err, `server.trusted_proxies: entry at index 2 is neither a CIDR nor an IP address, got "10.0.0.0/33"`)
 	})
 }
 

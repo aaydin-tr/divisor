@@ -117,6 +117,11 @@ type ScenarioSpec struct {
 	// DNSCacheDuration renders server.dns_cache_duration: how long divisor
 	// reuses a Backend's resolved IP, for Probes and proxying alike.
 	DNSCacheDuration time.Duration
+	// HostHeader renders server.host_header ("client" or "backend").
+	HostHeader string
+	// TrustTheScenarioNetwork lists the Scenario network's subnets in
+	// server.trusted_proxies, so the test client counts as a Trusted proxy.
+	TrustTheScenarioNetwork bool
 }
 
 type Echo struct {
@@ -487,6 +492,12 @@ func renderConfig(t *testing.T, s *Scenario) (string, string) {
 	if s.Spec.DNSCacheDuration > 0 {
 		server["dns_cache_duration"] = s.Spec.DNSCacheDuration.String()
 	}
+	if s.Spec.HostHeader != "" {
+		server["host_header"] = s.Spec.HostHeader
+	}
+	if s.Spec.TrustTheScenarioNetwork {
+		server["trusted_proxies"] = scenarioNetworkSubnets(t, s)
+	}
 
 	cfg := map[string]any{
 		"port":                containerPort,
@@ -549,6 +560,24 @@ func renderConfig(t *testing.T, s *Scenario) (string, string) {
 		t.Fatalf("marshaling scenario config: %v", err)
 	}
 	return string(out), mwFile
+}
+
+// scenarioNetworkSubnets reads the subnets Docker gave the Scenario network:
+// creating a network does not report them.
+func scenarioNetworkSubnets(t *testing.T, s *Scenario) []string {
+	t.Helper()
+	network, err := pool.Client.NetworkInfo(s.Network.Network.ID)
+	if err != nil {
+		t.Fatalf("inspecting the Scenario network: %v", err)
+	}
+	subnets := make([]string, 0, len(network.IPAM.Config))
+	for _, ipamConfig := range network.IPAM.Config {
+		subnets = append(subnets, ipamConfig.Subnet)
+	}
+	if len(subnets) == 0 {
+		t.Fatalf("the Scenario network %s has no subnet", network.Name)
+	}
+	return subnets
 }
 
 func publishPorts(hc *dc.HostConfig) {

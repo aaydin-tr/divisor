@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -81,7 +80,7 @@ type scrapedDivisor struct {
 
 func startScrapedDivisor(t *testing.T, stack listenerStack, setup divisorSetup) *scrapedDivisor {
 	t.Helper()
-	d := &scrapedDivisor{stack: stack, setup: setup, monitoringAddress: freeAddr(t)}
+	d := &scrapedDivisor{stack: stack, setup: setup}
 	if stack.httpVersion == config.Http2 {
 		certPath, keyPath, err := testcert.Write(t.TempDir())
 		require.NoError(t, err)
@@ -103,8 +102,9 @@ func startScrapedDivisor(t *testing.T, stack listenerStack, setup divisorSetup) 
 	require.NoError(t, err)
 	d.proxyURL = stack.scheme() + "://" + ln.Addr().String()
 
-	monitoringServer, err := Start(srv, d.balancer, d.monitoringAddress)
+	monitoringServer, err := Start(srv, d.balancer, cfg.GetMonitoringAddr())
 	require.NoError(t, err)
+	d.monitoringAddress = monitoringServer.Address()
 
 	var protocols http.Protocols
 	stack.enableClientProtocol(&protocols)
@@ -126,8 +126,7 @@ func startScrapedDivisor(t *testing.T, stack listenerStack, setup divisorSetup) 
 
 func (d *scrapedDivisor) configYAML(backendAddresses []string) string {
 	var yaml strings.Builder
-	monitoringHost, monitoringPort, _ := net.SplitHostPort(d.monitoringAddress)
-	fmt.Fprintf(&yaml, "host: 127.0.0.1\nport: \"0\"\nmonitoring:\n  host: %s\n  port: %q\n", monitoringHost, monitoringPort)
+	yaml.WriteString("host: 127.0.0.1\nport: \"0\"\nmonitoring:\n  host: 127.0.0.1\n  port: \"0\"\n")
 	if d.setup.healthCheckerTime > 0 {
 		fmt.Fprintf(&yaml, "health_checker_time: %s\n", d.setup.healthCheckerTime)
 	}

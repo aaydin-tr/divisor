@@ -120,14 +120,28 @@ more entries, including `file` Middlewares and a disabled one.
 
 Runs once per request, before the Backend is asked. The Backend is already
 picked, and `ctx.Request` is the request as divisor will forward it:
-hop-by-hop headers removed, `Host` set to the Backend's address, the Client
-IP appended to `X-Forwarded-For`, `custom_headers` applied. The request body is complete
-(`ctx.Request.Body()`): requests are buffered, never streamed. Header names
-are normalized, so `ctx.Request.Header.Peek("X-Api-Key")` matches whatever
-case the client sent. Whatever you change is what the Backend receives.
+hop-by-hop headers removed, the Client IP appended to `X-Forwarded-For`,
+`X-Forwarded-Proto` and `X-Forwarded-Host` set (see
+[Forwarding](configuration.md#forwarding)), `custom_headers` applied. The
+request body is complete (`ctx.Request.Body()`): requests are buffered, never
+streamed. Header names are normalized, so
+`ctx.Request.Header.Peek("X-Api-Key")` matches whatever case the client sent.
+Whatever you change is what the Backend receives, the forwarding headers
+included.
 
-The Backend whose address `OnRequest` sees in `Host` may not be the one that
-answers: see [Retries](#retries).
+`Host` is the client's `Host`: `ctx.Request.Header.Host()` reads it as sent,
+`ctx.Host()` and `ctx.Request.Host()` lowercased. The `Host` you set is the one
+the Backend receives, whether you set it with `ctx.Request.SetHost` or
+`ctx.Request.Header.SetHost`. The picked Backend is not in the request, so
+`OnRequest` cannot read it from `Host`; no hook is told which Backend was
+picked. A request that came without a `Host` (HTTP/1.0) carries the picked
+Backend's address there instead.
+
+Under `server.host_header: backend`, `Host` is the picked Backend's address,
+as in 1.0 and 1.1, and that Backend may not be the one that answers: see
+[Retries](#retries). Set your own `Host` there with `ctx.Request.SetHost`:
+`ctx.Request.Header.SetHost` does not reach the Backend, unless
+`custom_headers` sets `Host`.
 
 ### `OnResponse(ctx, err)`
 
@@ -263,13 +277,16 @@ tries:
   first attempt and is not run again for a Retry, so an auth check or a rate
   limiter counts the request once. `OnResponse` runs after the last attempt
   and sees an error only when that one failed too.
-- `OnRequest` sees the first picked Backend's address in `Host`, which may not
-  be the Backend that answers. Divisor sets `Host` to each new Backend's
-  address for a Retry, except when your `OnRequest` changed `Host`: a `Host`
-  you set is what every Backend receives. Set it with
-  `ctx.Request.SetHost("...")`; `ctx.Request.Header.SetHost` does not reach
-  the Backend, Retry or not, because divisor writes the request's own host
-  over that header when it sends the request.
+- `Host` is the client's on every attempt, or the one your `OnRequest` set.
+- Under `server.host_header: backend`, and on a request that came without a
+  `Host`, `OnRequest` sees the first picked Backend's address in `Host`,
+  which may not be the Backend that answers. Divisor sets `Host` to each new
+  Backend's address for a Retry, except when your `OnRequest` changed `Host`:
+  a `Host` you set is what every Backend receives. Under
+  `server.host_header: backend`, set it with `ctx.Request.SetHost("...")`;
+  `ctx.Request.Header.SetHost` does not reach the Backend there, Retry or
+  not, because divisor writes the request's own host over that header when it
+  sends the request.
 - A `custom_headers` header set to `$incremental` follows the same rule: for
   a Retry divisor sets it to the new Backend's sequence number, except when
   your `OnRequest` changed it.
@@ -334,8 +351,10 @@ Backends to declare a length, or streaming off.
 ## Request lifecycle
 
 1. A Backend is picked. (None Alive: `503`, no Middleware runs.)
-2. Divisor prepares the request: hop-by-hop headers removed, `Host`,
-   `X-Forwarded-For` and `custom_headers` set.
+2. Divisor prepares the request: hop-by-hop headers removed,
+   `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
+   `custom_headers` set. `Host` stays the client's (the Backend's address
+   under `server.host_header: backend`).
 3. `OnRequest` hooks run in config order. A Short-circuit sends the
    Middleware's response; any other error answers `500`. Either way the
    Backend is never asked and no `OnResponse` runs.

@@ -401,7 +401,7 @@ func onEveryListenerStackRetrying(t *testing.T, backends func(t *testing.T) (fir
 	for _, stack := range listenerStacks {
 		t.Run(stack.name, func(t *testing.T) {
 			firstBackend, retryBackends := backends(t)
-			clientRequests := NewClientRequestHandler(nil, nil)
+			clientRequests := NewClientRequestHandler(ClientRequestPreparation{}, nil)
 			serve := func(ctx *fasthttp.RequestCtx) {
 				_ = clientRequests.Serve(ctx, firstBackend, forwardRetryingAt(0, retryBackends...))
 			}

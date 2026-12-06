@@ -109,9 +109,13 @@ type testProxy struct {
 }
 
 func newTestProxy(backend *config.Backend, customHeaders map[string]string, middlewareExecutor *middlewarePkg.Executor) *testProxy {
+	return newTestProxyWithPreparation(backend, ClientRequestPreparation{CustomHeaders: customHeaders}, middlewareExecutor)
+}
+
+func newTestProxyWithPreparation(backend *config.Backend, preparation ClientRequestPreparation, middlewareExecutor *middlewarePkg.Executor) *testProxy {
 	return &testProxy{
-		ProxyClient:    NewProxyClient(backend, customHeaders).(*ProxyClient),
-		clientRequests: NewClientRequestHandler(customHeaders, middlewareExecutor),
+		ProxyClient:    NewProxyClient(backend, preparation.CustomHeaders).(*ProxyClient),
+		clientRequests: NewClientRequestHandler(preparation, middlewareExecutor),
 	}
 }
 
@@ -407,7 +411,7 @@ func TestServeClientRequest(t *testing.T) {
 		})
 	})
 
-	t.Run("x-forwarded-for and host header should be added", func(t *testing.T) {
+	t.Run("x-forwarded-for is added and a request without Host gets the Backend address", func(t *testing.T) {
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 		p.serveClientRequest(&ctx)
 		assert.Equal(t, "0.0.0.0", string(ctx.Request.Header.PeekBytes(XForwardedFor)))
@@ -1577,12 +1581,12 @@ func TestConnectionNominatedHeadersStripped(t *testing.T) {
 		p := newTestProxy(&b, nil, nil)
 
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-		ctx.Request.SetHost("spoofed.example")
+		ctx.Request.Header.SetHost("app.example")
 		ctx.Request.Header.Set("Connection", "Host, X-Forwarded-For")
 		ctx.Request.Header.Set("X-Forwarded-For", "1.2.3.4")
 
 		assert.NoError(t, p.serveClientRequest(&ctx))
-		assert.Equal(t, b.Url, seenHost)
+		assert.Equal(t, b.Url, seenHost, "a nominated Host leaves the request without one: it gets the Backend address")
 		assert.Equal(t, "0.0.0.0", seen.Get("X-Forwarded-For"))
 	})
 

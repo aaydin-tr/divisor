@@ -199,8 +199,12 @@ type Server struct {
 	httpServer *fasthttp.Server
 	// ready gates /ready only. Backend health never does: zero Alive
 	// Backends is divisor working, and gating on it risks a bootstrap deadlock.
-	ready atomic.Bool
+	ready        atomic.Bool
+	boundAddress string
 }
+
+// Address is the address the server is bound to: the port the system picked when Start was given port 0.
+func (s *Server) Address() string { return s.boundAddress }
 
 // Start binds addr synchronously, so a bind failure is reported to the
 // caller instead of being logged from a goroutine.
@@ -214,7 +218,7 @@ func start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetrics
 		return nil, fmt.Errorf("monitoring server listen on %s: %w", addr, err)
 	}
 
-	s := &Server{}
+	s := &Server{boundAddress: listener.Addr().String()}
 	s.httpServer = newMonitoringHTTPServer(
 		newStatsCollector(connections, statsAndMetrics, readSystem),
 		&metricsCollector{clientConnections: connections, statsAndMetrics: statsAndMetrics},

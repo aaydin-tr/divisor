@@ -79,7 +79,7 @@ oversized header (`431`) or a read timeout (`408`).
 | Field | Type | Present | Meaning |
 | --- | --- | --- | --- |
 | `time` | string | always | When the line was written, RFC 3339 in UTC with milliseconds (`2026-10-29T16:44:56.444Z`) |
-| `client_ip` | string | always | The Client IP: the TCP peer that opened the connection. A client-sent `X-Forwarded-For` is ignored; behind another proxy this is that proxy |
+| `client_ip` | string | always | The Client IP: the TCP peer that opened the connection. A client-sent `X-Forwarded-For` is ignored; behind another proxy this is that proxy, also when `server.trusted_proxies` lists it |
 | `method` | string | always | The method as the client sent it; a Middleware rewrite is not logged |
 | `path` | string | always | The path exactly as the client sent it, without the query string: no percent-decoding or normalizing (`/a//b/../c%20d?q=1` logs `/a//b/../c%20d`); a Middleware rewrite is not logged |
 | `status` | number | always | The status divisor sent: the Backend's, `502` for a Backend that failed or that divisor could not connect to (after any [Retry](configuration.md#retry)), `504` when `server.proxy_timeout` expired, `500` when a Middleware returned an error, a Short-circuit's own status, or `503` with no Alive Backend. A Streamed response cut short keeps the status it started with |

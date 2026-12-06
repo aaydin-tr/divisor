@@ -402,13 +402,14 @@ func New(config map[string]any) middleware.Middleware {
 }
 `
 
-// retriedOnce sends requests until one is Retried from the refused Backend (index 0) to the answering one, and
-// returns that request's context.
-func retriedOnce(t *testing.T, balancer LoadBalancer) *fasthttp.RequestCtx {
+// retriedOnce sends requests with clientHost as their Host (none when empty) until one is Retried from the refused
+// Backend (index 0) to the answering one, and returns that request's context.
+func retriedOnce(t *testing.T, balancer LoadBalancer, clientHost string) *fasthttp.RequestCtx {
 	t.Helper()
 	serve := balancer.Serve()
 	for request := range 4 {
 		ctx := mocks.RequestFrom("10.0.0.7")
+		ctx.Request.Header.SetHost(clientHost)
 		serve(ctx)
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 		if requestCountOf(balancer, 0) == 1 {
@@ -423,12 +424,13 @@ func TestARetriedRequestReachesTheAnsweringBackendAsItsOwn(t *testing.T) {
 	answering := newRecordingBackend(t)
 	cfg := balancerConfig(config.RoundRobinType, alwaysAlive, refusedAddress(t), answering.address())
 	cfg.CustomHeaders = map[string]string{"X-Sequence": "$incremental", "X-Request-Id": "$uuid", "X-Client": "$remote_addr"}
+	cfg.Server.HostHeader = config.HostHeaderBackend
 	middlewareExecutor, err := middleware.NewExecutor([]config.Middleware{{Name: "hooks", Code: hooksMiddleware}})
 	require.NoError(t, err)
 	balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
 	defer balancer.Shutdown() //nolint:errcheck
 
-	ctx := retriedOnce(t, balancer)
+	ctx := retriedOnce(t, balancer, "app.example")
 
 	served := answering.servedRequests()
 	retried := served[len(served)-1]
@@ -442,6 +444,50 @@ func TestARetriedRequestReachesTheAnsweringBackendAsItsOwn(t *testing.T) {
 	assert.Equal(t, []string{"without an error"}, responseHeaderValues(ctx, "X-OnResponse-Run"), "OnResponse ran once, after the answering Attempt")
 	assert.Equal(t, uint64(1), requestCountOf(balancer, 0), "the failed Attempt counts at its Backend")
 	assert.Equal(t, uint64(len(served)), requestCountOf(balancer, 1))
+}
+
+func TestARetriedRequestCarriesTheHostItWasPreparedWithOnce(t *testing.T) {
+	tests := []struct {
+		name       string
+		clientHost func(refused string) string
+		wantHost   func(refused string, answering *recordingBackend) string
+	}{
+		{
+			"the client's Host",
+			func(string) string { return "app.example:8443" },
+			func(string, *recordingBackend) string { return "app.example:8443" },
+		},
+		{
+			"the client's Host, even when it names the failed Backend",
+			func(refused string) string { return refused },
+			func(refused string, _ *recordingBackend) string { return refused },
+		},
+		{
+			"without a Host, the answering Backend's address",
+			func(string) string { return "" },
+			func(_ string, answering *recordingBackend) string { return answering.address() },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			refused, answering := refusedAddress(t), newRecordingBackend(t)
+			cfg := balancerConfig(config.RoundRobinType, alwaysAlive, refused, answering.address())
+			middlewareExecutor, err := middleware.NewExecutor([]config.Middleware{{Name: "hooks", Code: hooksMiddleware}})
+			require.NoError(t, err)
+			balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
+			defer balancer.Shutdown() //nolint:errcheck
+
+			clientHost := tt.clientHost(refused)
+			retriedOnce(t, balancer, clientHost)
+
+			served := answering.servedRequests()
+			retried := served[len(served)-1]
+			assert.Equal(t, tt.wantHost(refused, answering), retried.host)
+			if clientHost != "" {
+				assert.Equal(t, clientHost, retried.hostAtOnRequest, "OnRequest saw the client's Host")
+			}
+		})
+	}
 }
 
 func TestOnResponseGetsAnErrorOnlyWhenEveryAttemptFailed(t *testing.T) {
@@ -460,17 +506,24 @@ func TestOnResponseGetsAnErrorOnlyWhenEveryAttemptFailed(t *testing.T) {
 }
 
 func TestAHostSetByOnRequestSurvivesARetry(t *testing.T) {
-	answering := newRecordingBackend(t)
-	cfg := balancerConfig(config.RoundRobinType, alwaysAlive, refusedAddress(t), answering.address())
-	middlewareExecutor, err := middleware.NewExecutor([]config.Middleware{{Name: "host-rewriter", Code: hostRewritingMiddleware}})
-	require.NoError(t, err)
-	balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
-	defer balancer.Shutdown() //nolint:errcheck
+	for _, hostHeader := range []string{config.HostHeaderClient, config.HostHeaderBackend} {
+		for _, clientHost := range []string{"client.example", ""} {
+			t.Run(fmt.Sprintf("host_header %s, client Host %q", hostHeader, clientHost), func(t *testing.T) {
+				answering := newRecordingBackend(t)
+				cfg := balancerConfig(config.RoundRobinType, alwaysAlive, refusedAddress(t), answering.address())
+				cfg.Server.HostHeader = hostHeader
+				middlewareExecutor, err := middleware.NewExecutor([]config.Middleware{{Name: "host-rewriter", Code: hostRewritingMiddleware}})
+				require.NoError(t, err)
+				balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
+				defer balancer.Shutdown() //nolint:errcheck
 
-	retriedOnce(t, balancer)
+				retriedOnce(t, balancer, clientHost)
 
-	for _, request := range answering.servedRequests() {
-		assert.Equal(t, "app.example", request.host)
+				for _, request := range answering.servedRequests() {
+					assert.Equal(t, "app.example", request.host)
+				}
+			})
+		}
 	}
 }
 
@@ -504,7 +557,7 @@ func TestAnIncrementalHeaderSetByOnRequestSurvivesARetry(t *testing.T) {
 	balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
 	defer balancer.Shutdown() //nolint:errcheck
 
-	retriedOnce(t, balancer)
+	retriedOnce(t, balancer, "")
 
 	for _, request := range answering.servedRequests() {
 		assert.Equal(t, "set-by-middleware", request.sequence)
@@ -544,7 +597,7 @@ func TestTheProxyTimeoutBudgetStartsWhenTheFirstAttemptIsForwardedNotBeforeOnReq
 	balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
 	defer balancer.Shutdown() //nolint:errcheck
 
-	retriedOnce(t, balancer)
+	retriedOnce(t, balancer, "")
 }
 
 func responseHeaderValues(ctx *fasthttp.RequestCtx, key string) []string {
@@ -717,7 +770,7 @@ func TestARetriedRequestWritesOneAccessLogLineNamingTheAnsweringBackend(t *testi
 	defer balancer.Shutdown() //nolint:errcheck
 	accessLog := observeAccessLog(t)
 
-	retriedOnce(t, balancer)
+	retriedOnce(t, balancer, "")
 
 	lines := accessLog.All()
 	retriedLine := lines[len(lines)-1].ContextMap()

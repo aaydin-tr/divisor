@@ -110,7 +110,49 @@ kubectl apply -f examples/kubernetes/
 
 Clients inside the cluster reach divisor at `http://divisor` (or
 `divisor.<namespace>.svc.cluster.local`); expose it outside the cluster with an
-Ingress or a `LoadBalancer` Service of your own.
+Ingress or a `LoadBalancer` Service of your own (see
+[Behind an Ingress or a load balancer](#behind-an-ingress-or-a-load-balancer)).
+
+## Behind an Ingress or a load balancer
+
+An Ingress controller, or a cloud load balancer that terminates TLS, is a
+proxy in front of divisor: the client's connection ends there, and the proxy
+opens its own connection to divisor, in plain HTTP. Divisor forwards the
+`Host` it receives, and sets `X-Forwarded-Proto` and `X-Forwarded-Host`
+itself, replacing what the proxy sent, unless the proxy is a
+**trusted proxy**: one whose address is in `server.trusted_proxies`. Until
+you list it, every Backend receives `X-Forwarded-Proto: http`, also for a
+client that used HTTPS, and an app that redirects plain HTTP to HTTPS answers
+every request with a redirect to HTTPS. See
+[Forwarding](../configuration.md#forwarding).
+
+List the addresses the proxy's connections come from. To see them, turn on
+the Access log (`logging.access_log: true`), send a request through the proxy,
+and read `client_ip` in a divisor pod's log line: it is the address the
+connection came from. For an Ingress controller that is a controller pod's
+address, from the cluster's pod network, and it changes whenever the pod is
+replaced, so list the range the controller's pods get their addresses from
+(`kubectl get pods -o wide` in the controller's namespace shows them). With
+the chart:
+
+```yaml
+config:
+  server:
+    trusted_proxies:
+      - 10.244.0.0/16 # the pod network; replace with your cluster's
+```
+
+Every address in the list may set the forwarding headers (every
+`X-Forwarded-*` header but `X-Forwarded-For`, plus `Forwarded`,
+`Front-End-Https` and `X-Url-Scheme`), so a pod-network
+range lets every pod in the cluster set them too. Keep the range as narrow as
+your setup allows, and never list the networks your clients come from.
+
+Behind the proxy, divisor's Client IP is the proxy's address: the Access log's
+`client_ip`, `$remote_addr` and the `ip-hash` Balancer see the proxy, not the
+client, also with `trusted_proxies` set. A load balancer that passes TCP
+connections through without reading them (a network load balancer, no TLS
+termination) sets no headers: leave `trusted_proxies` empty for it.
 
 ## Probes
 
