@@ -2,6 +2,7 @@ package core
 
 import (
 	"sync/atomic"
+	"time"
 
 	ip_hash "github.com/aaydin-tr/divisor/core/ip-hash"
 	least_connection "github.com/aaydin-tr/divisor/core/least-connection"
@@ -38,10 +39,18 @@ type LoadBalancer interface {
 	ApplyReload(plan *config.ReloadPlan)
 }
 
+// A client request gets at most this many Retries: 3 Attempts cover a rolling deploy with two Backends
+// unreachable at once (ADR 0011).
+const maxRetries = 2
+
 type loadBalancer struct {
-	pool                       *pool.Pool
-	balancer                   pool.Balancer
-	newBackendProxy            func(*config.Backend) proxy.IProxyClient
+	pool            *pool.Pool
+	balancer        pool.Balancer
+	newBackendProxy func(*config.Backend) proxy.IProxyClient
+	clientRequests  *proxy.ClientRequestHandler
+	retryDisabled   bool
+	// proxyTimeout is the budget a client request's Attempts share; zero keeps none, as only unprepared configs have.
+	proxyTimeout               time.Duration
 	noAliveBackendRequestCount atomic.Uint64
 }
 
@@ -56,9 +65,14 @@ func NewBalancer(cfg *config.Config, middlewareExecutor *middleware.Executor, pr
 		return nil
 	}
 
-	poolAndBalancer := &loadBalancer{newBackendProxy: func(backendConfig *config.Backend) proxy.IProxyClient {
-		return proxyFunc(backendConfig, cfg.CustomHeaders, middlewareExecutor)
-	}}
+	poolAndBalancer := &loadBalancer{
+		newBackendProxy: func(backendConfig *config.Backend) proxy.IProxyClient {
+			return proxyFunc(backendConfig, cfg.CustomHeaders)
+		},
+		clientRequests: proxy.NewClientRequestHandler(cfg.CustomHeaders, middlewareExecutor),
+		retryDisabled:  cfg.Server.DisableRetry,
+		proxyTimeout:   cfg.Server.ProxyTimeout,
+	}
 	backends := make([]*pool.Backend, 0, len(cfg.Backends))
 	for i := range cfg.Backends {
 		backend := poolAndBalancer.newBackend(&cfg.Backends[i])
@@ -108,14 +122,44 @@ func (l *loadBalancer) ApplyReload(plan *config.ReloadPlan) {
 
 func (l *loadBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
 	return func(ctx *fasthttp.RequestCtx) {
-		backend := l.balancer.Pick(ctx)
-		if backend == nil {
+		firstBackend := l.balancer.Pick(ctx)
+		if firstBackend == nil {
 			l.noAliveBackendRequestCount.Add(1)
 			proxy.NoAliveBackends(ctx)
 			return
 		}
-		backend.Proxy.ReverseProxyHandler(ctx) //nolint:errcheck
+		l.clientRequests.Serve(ctx, firstBackend.Proxy, func(firstAttempt *proxy.Attempt) *proxy.Attempt { //nolint:errcheck
+			firstAttempt.Forward()
+			if !firstAttempt.EndedInConnectionFailure() || l.retryDisabled {
+				return firstAttempt
+			}
+			return l.retryOnUntriedBackends(ctx, firstBackend, firstAttempt)
+		})
 	}
+}
+
+// retryOnUntriedBackends Retries a client request whose Attempt ended in a Connection failure on Backends the
+// Balancer picks among the untried ones, and returns its last Attempt.
+func (l *loadBalancer) retryOnUntriedBackends(ctx *fasthttp.RequestCtx, firstBackend *pool.Backend, failedAttempt *proxy.Attempt) *proxy.Attempt {
+	triedBackends := make([]*pool.Backend, 1, maxRetries+1)
+	triedBackends[0] = firstBackend
+	for range maxRetries {
+		nextBackend := l.balancer.PickUntried(ctx, triedBackends)
+		if nextBackend == nil {
+			return failedAttempt
+		}
+		retry := failedAttempt.RetryAt(nextBackend.Proxy, l.proxyTimeout)
+		if retry == nil {
+			return failedAttempt
+		}
+		retry.Forward()
+		if !retry.EndedInConnectionFailure() {
+			return retry
+		}
+		triedBackends = append(triedBackends, nextBackend)
+		failedAttempt = retry
+	}
+	return failedAttempt
 }
 
 func (l *loadBalancer) Stats() []types.ProxyStat {

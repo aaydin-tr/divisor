@@ -295,9 +295,9 @@ func TestNetHttpAdapterForwardsAnnouncedTrailers(t *testing.T) {
 	defer backendServer.Close()
 
 	backend := config.Backend{Url: protocolRegex.ReplaceAllString(backendServer.URL, "")}
-	proxyClient := NewProxyClient(&backend, nil, nil).(*ProxyClient)
+	proxyClient := newTestProxy(&backend, nil, nil)
 	adapter := NewNetHttpAdapter(&stubBalancer{handler: func(ctx *fasthttp.RequestCtx) {
-		_ = proxyClient.ReverseProxyHandler(ctx)
+		_ = proxyClient.serveClientRequest(ctx)
 	}}, 1<<20)
 
 	for _, declaredLength := range []int64{-1, 5} {

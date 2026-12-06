@@ -238,12 +238,14 @@ func TestMonitoringReportsPerBackendRequestsAndFailures(t *testing.T) {
 	t.Parallel()
 	// /stats total_req_count and /metrics divisor_requests_total count the
 	// requests proxied to each Backend; a Down Backend in the middle of the
-	// config keeps its row, its place and a zero count. Killing a Backend
-	// turns its next requests into 502s, each counted as a failed Attempt.
+	// config keeps its row, its place and a zero count. With the Retry off,
+	// killing a Backend turns its next requests into 502s, each counted as a
+	// failed Attempt.
 	s := startScenario(t, ScenarioSpec{
 		Name:             "monreq",
 		Type:             "round-robin",
 		ExposeMonitoring: true,
+		DisableRetry:     true,
 		Backends: []BackendSpec{
 			{ID: "a"},
 			{ID: "b", StartDown: true},
@@ -334,9 +336,13 @@ func TestMonitoringReportsPerBackendRequestsAndFailures(t *testing.T) {
 	if err := requireSample(samples, requestsSeries(s, backendC, http.StatusBadGateway), float64(badGatewayCount)); err != nil {
 		t.Errorf("after the kill: %v", err)
 	}
-	if err := requireSample(samples, backendFailuresSeries(s, backendC, "connect"), float64(badGatewayCount)); err != nil {
-		t.Errorf("after the kill: %v (timeout %v, other %v)", err,
-			samples[backendFailuresSeries(s, backendC, "timeout")], samples[backendFailuresSeries(s, backendC, "other")])
+	// The first request c gets may take its one pooled connection, now dead: fasthttp's Repeat of the GET then
+	// cannot connect, but the Attempt reached a connection, so it counts as other, not connect.
+	connectFailures := samples[backendFailuresSeries(s, backendC, "connect")]
+	otherFailures := samples[backendFailuresSeries(s, backendC, "other")]
+	if connectFailures+otherFailures != float64(badGatewayCount) || otherFailures > 1 {
+		t.Errorf("after the kill: c's failed Attempts are connect %v, other %v (timeout %v), want %d in all, at most one other",
+			connectFailures, otherFailures, samples[backendFailuresSeries(s, backendC, "timeout")], badGatewayCount)
 	}
 	if err := requireSample(samples, backendFailuresSeries(s, backendA, "connect"), 0); err != nil {
 		t.Errorf("the Alive a: %v", err)

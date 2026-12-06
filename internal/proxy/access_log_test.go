@@ -47,11 +47,11 @@ func TestAccessLogOnSuccessfulProxy(t *testing.T) {
 	backendServer := httptest.NewServer(&handler)
 	defer backendServer.Close()
 	b := config.Backend{Url: protocolRegex.ReplaceAllString(backendServer.URL, "")}
-	p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+	p := newTestProxy(&b, nil, nil)
 
 	observed := observeAccessLog(t)
 	ctx := accessLogRequestCtx("GET", "/api/test?x=1")
-	require.NoError(t, p.ReverseProxyHandler(ctx))
+	require.NoError(t, p.serveClientRequest(ctx))
 
 	fields := singleAccessLogEntry(t, observed)
 	assert.Equal(t, ctx.RemoteIP().String(), fields["client_ip"])
@@ -63,15 +63,16 @@ func TestAccessLogOnSuccessfulProxy(t *testing.T) {
 	assert.GreaterOrEqual(t, fields["duration_ms"], float64(0))
 	assert.Equal(t, int64(len(ctx.Response.Body())), fields["bytes_out"])
 	assert.NotContains(t, fields, "short_circuit")
+	assert.NotContains(t, fields, "failed_backends", "a request answered on its first Attempt")
 }
 
 func TestAccessLogOnFailedProxyAttempt(t *testing.T) {
 	b := config.Backend{Url: "localhost:1"}
-	p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+	p := newTestProxy(&b, nil, nil)
 
 	observed := observeAccessLog(t)
 	ctx := accessLogRequestCtx("POST", "/orders")
-	assert.Error(t, p.ReverseProxyHandler(ctx))
+	assert.Error(t, p.serveClientRequest(ctx))
 
 	fields := singleAccessLogEntry(t, observed)
 	assert.Equal(t, int64(fasthttp.StatusBadGateway), fields["status"])
@@ -79,6 +80,7 @@ func TestAccessLogOnFailedProxyAttempt(t *testing.T) {
 	assert.Equal(t, uint64(1), fields["request_seq"])
 	assert.Equal(t, int64(len(ctx.Response.Body())), fields["bytes_out"])
 	assert.NotContains(t, fields, "short_circuit")
+	assert.NotContains(t, fields, "failed_backends", "a request answered on its first Attempt")
 }
 
 func TestAccessLogOnMiddlewareShortCircuit(t *testing.T) {
@@ -94,7 +96,7 @@ func TestAccessLogOnMiddlewareShortCircuit(t *testing.T) {
 
 		observed := observeAccessLog(t)
 		ctx := accessLogRequestCtx("GET", "/blocked")
-		require.NoError(t, p.ReverseProxyHandler(ctx))
+		require.NoError(t, p.serveClientRequest(ctx))
 
 		fields := singleAccessLogEntry(t, observed)
 		assert.Equal(t, true, fields["short_circuit"])
@@ -115,7 +117,7 @@ func TestAccessLogOnMiddlewareShortCircuit(t *testing.T) {
 
 		observed := observeAccessLog(t)
 		ctx := accessLogRequestCtx("GET", "/fallback")
-		assert.Error(t, p.ReverseProxyHandler(ctx), "handler reports the proxy outcome")
+		assert.Error(t, p.serveClientRequest(ctx), "handler reports the proxy outcome")
 
 		fields := singleAccessLogEntry(t, observed)
 		assert.Equal(t, true, fields["short_circuit"])
@@ -136,7 +138,7 @@ func TestAccessLogRecordsMethodAndPathAsClientSentThem(t *testing.T) {
 
 	observed := observeAccessLog(t)
 	ctx := accessLogRequestCtx("GET", "/as-sent")
-	require.NoError(t, p.ReverseProxyHandler(ctx))
+	require.NoError(t, p.serveClientRequest(ctx))
 
 	fields := singleAccessLogEntry(t, observed)
 	assert.Equal(t, "GET", fields["method"], "method is the one the client sent, not the Middleware rewrite")
@@ -152,7 +154,7 @@ const (
 
 func TestAccessLogRecordsThePathAsTheClientSentIt(t *testing.T) {
 	t.Run("proxied", func(t *testing.T) {
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			observed := observeAccessLog(t)
 			backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {})
 			f := startFrontend(t, createTestProxyWithMiddlewares(config.Backend{Url: backendAddr, ProxyTimeout: time.Second}, nil))
@@ -197,7 +199,7 @@ func TestAccessLogDoesNotBufferAStreamedBody(t *testing.T) {
 
 	observed := observeAccessLog(t)
 	ctx := accessLogRequestCtx("GET", "/stream")
-	require.NoError(t, p.ReverseProxyHandler(ctx))
+	require.NoError(t, p.serveClientRequest(ctx))
 
 	fields := singleAccessLogEntry(t, observed)
 	assert.Equal(t, int64(0), fields["bytes_out"], "a streamed body's size is unknown at emission")
@@ -236,7 +238,7 @@ func requireAccessLoggedOnce(t *testing.T, observed *observer.ObservedLogs, back
 // its line is written, covering the whole stream.
 func TestStreamedResponseIsAccessLoggedAtStreamEnd(t *testing.T) {
 	const openFor = 200 * time.Millisecond
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		observed := observeAccessLog(t)
 		releaseLastFrame := make(chan struct{})
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
@@ -275,7 +277,7 @@ func TestStreamCutShortIsAccessLoggedWithTheBytesForwarded(t *testing.T) {
 
 	t.Run("idle timeout", func(t *testing.T) {
 		const idleTimeout = 150 * time.Millisecond
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			observed := observeAccessLog(t)
 			backendAddr, _ := newOpenEventStreamBackend(t)
 			p := newStreamingProxyClient(backendAddr)
@@ -294,7 +296,7 @@ func TestStreamCutShortIsAccessLoggedWithTheBytesForwarded(t *testing.T) {
 
 	t.Run("client disconnected", func(t *testing.T) {
 		const connectedFor = 150 * time.Millisecond
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			observed := observeAccessLog(t)
 			backendAddr, _ := newOpenEventStreamBackend(t)
 
@@ -311,7 +313,7 @@ func TestStreamCutShortIsAccessLoggedWithTheBytesForwarded(t *testing.T) {
 	})
 
 	t.Run("client stopped reading", func(t *testing.T) {
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			observed := observeAccessLog(t)
 			backendAddr, _ := newFloodingBackend(t)
 			p := newStreamingProxyClient(backendAddr)
@@ -330,7 +332,7 @@ func TestStreamCutShortIsAccessLoggedWithTheBytesForwarded(t *testing.T) {
 // A Middleware replacing a stream answers the request itself: one line, for
 // the Short-circuit, and none for the Backend stream it closed.
 func TestStreamReplacedByMiddlewareIsAccessLoggedOnce(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		observed := observeAccessLog(t)
 		backendAddr, backendStreamClosed := newOpenEventStreamBackend(t)
 		mw := &mockMiddleware{onResponseFunc: func(ctx *middleware.Context, err error) error {
@@ -348,5 +350,149 @@ func TestStreamReplacedByMiddlewareIsAccessLoggedOnce(t *testing.T) {
 		assert.Equal(t, true, fields["short_circuit"])
 		assert.Equal(t, int64(http.StatusTeapot), fields["status"])
 		assert.Equal(t, int64(len("crafted")), fields["bytes_out"])
+	})
+}
+
+// forwardRetryingAt forwards a client request's Attempts as core's Attempt loop does: each Connection failure is
+// Retried at the next of retryBackends, within proxyTimeout (zero keeps no budget).
+func forwardRetryingAt(proxyTimeout time.Duration, retryBackends ...IProxyClient) ForwardAttempts {
+	return func(attempt *Attempt) *Attempt {
+		attempt.Forward()
+		for _, backend := range retryBackends {
+			if !attempt.EndedInConnectionFailure() {
+				break
+			}
+			retry := attempt.RetryAt(backend, proxyTimeout)
+			if retry == nil {
+				break
+			}
+			attempt = retry
+			attempt.Forward()
+		}
+		return attempt
+	}
+}
+
+// slowlyRefusedBackend is a Backend whose every Attempt is refused after failAfter.
+type slowlyRefusedBackend struct {
+	*ProxyClient
+	failAfter time.Duration
+}
+
+func newSlowlyRefusedBackend(t *testing.T, failAfter time.Duration) slowlyRefusedBackend {
+	t.Helper()
+	return slowlyRefusedBackend{newTestProxy(&config.Backend{Url: refusedAddress(t)}, nil, nil).ProxyClient, failAfter}
+}
+
+func (b slowlyRefusedBackend) ForwardAttempt(req *fasthttp.Request, res *fasthttp.Response, attemptStartedAt, deadline time.Time) AttemptOutcome {
+	time.Sleep(b.failAfter)
+	return b.ProxyClient.ForwardAttempt(req, res, attemptStartedAt, deadline)
+}
+
+func refusedProxyClient(t *testing.T) *ProxyClient {
+	t.Helper()
+	return newTestProxy(&config.Backend{Url: refusedAddress(t)}, nil, nil).ProxyClient
+}
+
+// onEveryListenerStackRetrying serves a client request, on each listener stack, with its first Attempt at
+// firstBackend and its Retries at retryBackends; the Backends are built per stack, so each stack starts afresh.
+func onEveryListenerStackRetrying(t *testing.T, backends func(t *testing.T) (firstBackend IProxyClient, retryBackends []IProxyClient), test func(t *testing.T, f frontend)) {
+	t.Helper()
+	for _, stack := range listenerStacks {
+		t.Run(stack.name, func(t *testing.T) {
+			firstBackend, retryBackends := backends(t)
+			clientRequests := NewClientRequestHandler(nil, nil)
+			serve := func(ctx *fasthttp.RequestCtx) {
+				_ = clientRequests.Serve(ctx, firstBackend, forwardRetryingAt(0, retryBackends...))
+			}
+			test(t, stack.startFrontendServing(t, serve, noWriteTimeout))
+		})
+	}
+}
+
+func TestARetriedRequestIsAccessLoggedOnceWithTheBackendsThatFailedBeforeIt(t *testing.T) {
+	const (
+		firstAttemptFailsAfter   = 100 * time.Millisecond
+		thirdAttemptAnswersAfter = 50 * time.Millisecond
+	)
+	var firstFailed, secondFailed, answering string
+	onEveryListenerStackRetrying(t, func(t *testing.T) (IProxyClient, []IProxyClient) {
+		slowlyRefused, refused := newSlowlyRefusedBackend(t, firstAttemptFailsAfter), refusedProxyClient(t)
+		answeringBackend := newTestProxy(&config.Backend{Url: newBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(thirdAttemptAnswersAfter)
+			io.WriteString(w, "answered") //nolint:errcheck
+		})}, nil, nil).ProxyClient
+		firstFailed, secondFailed, answering = slowlyRefused.Address(), refused.Address(), answeringBackend.Address()
+		return slowlyRefused, []IProxyClient{refused, answeringBackend}
+	}, func(t *testing.T, f frontend) {
+		observed := observeAccessLog(t)
+
+		res := getWithin(t, f)
+		body, err := io.ReadAll(res.Body)
+		require.NoError(t, err)
+		require.Equal(t, "answered", string(body))
+
+		fields := requireAccessLoggedOnce(t, observed, answering)
+		assert.Equal(t, 1, observed.Len(), "one line per client request, however many Attempts it took")
+		assert.Equal(t, int64(http.StatusOK), fields["status"])
+		assert.Equal(t, uint64(1), fields["request_seq"], "the answering Backend's Request sequence number")
+		assert.Equal(t, []any{firstFailed, secondFailed}, fields["failed_backends"])
+		assert.GreaterOrEqual(t, fields["duration_ms"], float64((firstAttemptFailsAfter + thirdAttemptAnswersAfter).Milliseconds()),
+			"duration covers every Attempt")
+	})
+}
+
+func TestEveryAttemptFailingIsAccessLoggedUnderTheLastFailedBackend(t *testing.T) {
+	var firstFailed, lastFailed string
+	onEveryListenerStackRetrying(t, func(t *testing.T) (IProxyClient, []IProxyClient) {
+		first, last := refusedProxyClient(t), refusedProxyClient(t)
+		firstFailed, lastFailed = first.Address(), last.Address()
+		return first, []IProxyClient{last}
+	}, func(t *testing.T, f frontend) {
+		observed := observeAccessLog(t)
+
+		res := getWithin(t, f)
+		require.Equal(t, http.StatusBadGateway, res.StatusCode)
+
+		fields := requireAccessLoggedOnce(t, observed, lastFailed)
+		assert.Equal(t, int64(http.StatusBadGateway), fields["status"])
+		assert.Equal(t, uint64(1), fields["request_seq"])
+		assert.Equal(t, []any{firstFailed}, fields["failed_backends"])
+	})
+}
+
+func TestARetriedStreamedResponseIsAccessLoggedAtStreamEndWithItsFailedBackends(t *testing.T) {
+	const openFor = 200 * time.Millisecond
+	var refused, answering string
+	var releaseLastFrame chan struct{}
+	onEveryListenerStackRetrying(t, func(t *testing.T) (IProxyClient, []IProxyClient) {
+		releaseLastFrame = make(chan struct{})
+		released := releaseLastFrame
+		answering = newBackend(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeFrame(w, "data: 0\n")
+			if waitFor(r, released) {
+				writeFrame(w, "data: 1\n")
+			}
+		})
+		refused = refusedAddress(t)
+		return newStreamingProxyClient(refused).ProxyClient, []IProxyClient{newStreamingProxyClient(answering).ProxyClient}
+	}, func(t *testing.T, f frontend) {
+		observed := observeAccessLog(t)
+
+		body := bufio.NewReader(getWithin(t, f).Body)
+		assert.Equal(t, "data: 0\n", readFrameWithin(t, body))
+		time.Sleep(openFor)
+		assert.Empty(t, accessLogLinesFor(observed, answering), "an open stream has no line yet")
+
+		close(releaseLastFrame)
+		_, err := within(t, waitLimit, func() ([]byte, error) { return io.ReadAll(body) })
+		require.NoError(t, err)
+
+		fields := requireAccessLoggedOnce(t, observed, answering)
+		assert.Equal(t, int64(http.StatusOK), fields["status"])
+		assert.Equal(t, []any{refused}, fields["failed_backends"])
+		assert.GreaterOrEqual(t, fields["duration_ms"], float64(openFor.Milliseconds()))
+		assert.Equal(t, int64(len("data: 0\ndata: 1\n")), fields["bytes_out"])
 	})
 }

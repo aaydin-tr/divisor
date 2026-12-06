@@ -17,7 +17,7 @@ func copyTrailerKeys(keys [][]byte) [][]byte {
 }
 
 // reannounceTrailers re-registers the client's trailers for the Backend hop.
-// The Trailer header is hop-by-hop and stripped by preReq, and fasthttp's Del of
+// The Trailer header is hop-by-hop and stripped by prepareClientRequest, and fasthttp's Del of
 // it also forgets which headers are trailers; without this they would be
 // sent to the Backend as ordinary headers.
 func reannounceTrailers(req *fasthttp.Request, trailerKeys [][]byte) {

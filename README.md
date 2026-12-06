@@ -40,6 +40,9 @@ HTTP/3, WebSockets or other connection upgrades.
   forwarded as their bytes arrive, on HTTP/1.1 and HTTP/2
 - **Middleware in Go**, interpreted at startup: rewrite requests and
   responses, or Short-circuit a request with a response of your own
+- **Retry on another Backend**: a request divisor cannot connect to its
+  Backend goes to another Alive Backend, whatever its method, so a Backend
+  that stops costs clients time, not errors (on by default)
 - **Bounded failure**: `502` for an unreachable Backend, `504` past
   `server.proxy_timeout`, `413` for an oversized request body
 - **Observability**: JSON Application logs on stderr, an opt-in Access log on

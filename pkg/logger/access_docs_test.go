@@ -36,12 +36,13 @@ func accessLogFieldsDocumentedInObservabilityGuide(t *testing.T) []string {
 	return fields
 }
 
-func accessLogFieldsEmittedForAShortCircuitedRequest(t *testing.T) []string {
+func accessLogFieldsEmittedWhenEveryFieldIsSet(t *testing.T) []string {
 	t.Helper()
 	disableAccessLoggerOnCleanup(t)
 	_, stdout := captureStreams(t, func() {
 		InitAccessLogger(true)
 		entry := fullAccessLogEntry()
+		entry.FailedBackends = []string{"backend-2:8080"}
 		entry.ShortCircuit = true
 		LogAccess(entry)
 	})
@@ -57,7 +58,7 @@ func accessLogFieldsEmittedForAShortCircuitedRequest(t *testing.T) []string {
 
 func TestObservabilityGuideDocumentsEveryAccessLogField(t *testing.T) {
 	assert.ElementsMatch(t,
-		accessLogFieldsEmittedForAShortCircuitedRequest(t),
+		accessLogFieldsEmittedWhenEveryFieldIsSet(t),
 		accessLogFieldsDocumentedInObservabilityGuide(t),
 		"the Access log field table in %s must list exactly the fields the Access log emits", observabilityGuidePath)
 }

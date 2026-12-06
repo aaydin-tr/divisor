@@ -13,12 +13,14 @@ import (
 )
 
 // Balancer picks a Backend for each request from the ones the Pool handed it.
-// Join and Leave come from one writer at a time (a Probe round or a Reload);
-// Pick runs on every request goroutine and returns nil when nothing is Alive.
+// Join and Leave come from one writer at a time (a Probe round or a Reload).
 type Balancer interface {
 	Join(*Backend)
 	Leave(*Backend)
+	// Pick runs on every request goroutine and returns nil when nothing is Alive.
 	Pick(ctx *fasthttp.RequestCtx) *Backend
+	// PickUntried picks a Retry's Backend by Pick's rule among the Alive ones not in triedBackends; nil when none is left.
+	PickUntried(ctx *fasthttp.RequestCtx, triedBackends []*Backend) *Backend
 }
 
 // RingBalancer places each Backend by its Addr and AddressOccurrence (ip-hash).

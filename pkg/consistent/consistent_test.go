@@ -135,6 +135,79 @@ func TestACollidingPositionGoesToTheLowerKeyWhateverTheOrder(t *testing.T) {
 	}
 }
 
+func TestOwnerOfSkippingIsTheNextOwnerNotSkipped(t *testing.T) {
+	positions := map[string]uint32{"low|0": 100, "middle|0": 200, "high|0": 300}
+	ring := NewConsistentHash[*owner](1, func(key []byte) uint32 { return positions[string(key)] })
+	low, middle, high := &owner{"low"}, &owner{"middle"}, &owner{"high"}
+	ring.AddNode("low", low)
+	ring.AddNode("middle", middle)
+	ring.AddNode("high", high)
+
+	for _, tc := range []struct {
+		name    string
+		hash    uint32
+		skipped []*owner
+		want    *owner
+	}{
+		{"nothing skipped is OwnerOf", 150, nil, middle},
+		{"the owner skipped", 150, []*owner{middle}, high},
+		{"two in a row skipped", 150, []*owner{middle, high}, low},
+		{"wrapping past the last position", 250, []*owner{high}, low},
+		{"a skipped owner elsewhere on the ring changes nothing", 150, []*owner{low}, middle},
+	} {
+		if got, ok := ring.OwnerOfSkipping(tc.hash, tc.skipped); !ok || got != tc.want {
+			t.Errorf("%s: OwnerOfSkipping(%d) = %v, %v; want %s", tc.name, tc.hash, got, ok, tc.want.name)
+		}
+	}
+}
+
+func TestOwnerOfSkippingFindsNoOwnerWhenEveryOwnerIsSkipped(t *testing.T) {
+	ring := NewConsistentHash[*owner](testVirtualNodes, helper.HashFunc)
+	if got, ok := ring.OwnerOfSkipping(42, nil); ok || got != nil {
+		t.Fatalf("OwnerOfSkipping on an empty ring = %v, %v; want nil, false", got, ok)
+	}
+
+	ownerA, ownerB := &owner{"a"}, &owner{"b"}
+	ring.AddNode("a", ownerA)
+	ring.AddNode("b", ownerB)
+	if got, ok := ring.OwnerOfSkipping(42, []*owner{ownerB, ownerA}); ok || got != nil {
+		t.Fatalf("OwnerOfSkipping with every owner skipped = %v, %v; want nil, false", got, ok)
+	}
+}
+
+// Skipping an owner must route every hash where removing it would.
+func TestOwnerOfSkippingIsOwnerOfOnceTheSkippedNodesAreRemoved(t *testing.T) {
+	ownerA, ownerB, ownerC, ownerD := &owner{"a"}, &owner{"b"}, &owner{"c"}, &owner{"d"}
+	full := NewConsistentHash[*owner](testVirtualNodes, helper.HashFunc)
+	withoutBAndD := NewConsistentHash[*owner](testVirtualNodes, helper.HashFunc)
+	for key, node := range map[string]*owner{"a": ownerA, "b": ownerB, "c": ownerC, "d": ownerD} {
+		full.AddNode(key, node)
+		withoutBAndD.AddNode(key, node)
+	}
+	withoutBAndD.RemoveNode("b", ownerB)
+	withoutBAndD.RemoveNode("d", ownerD)
+
+	for i, want := range ownersOfSampledHashes(withoutBAndD) {
+		if got, _ := full.OwnerOfSkipping(sampledHash(i), []*owner{ownerB, ownerD}); got != want {
+			t.Fatalf("hash %d: skipping b and d gives %s, removing them gives %s", sampledHash(i), got.name, want.name)
+		}
+	}
+}
+
+// A position two keys hash to passes to the next key's owner, as RemoveNode leaves it.
+func TestOwnerOfSkippingAtACollidingPositionTakesTheNextKeysOwner(t *testing.T) {
+	everyKeyCollides := func([]byte) uint32 { return 7 }
+	ring := NewConsistentHash[*owner](1, everyKeyCollides)
+	ownerA, ownerB, ownerC := &owner{"a"}, &owner{"b"}, &owner{"c"}
+	ring.AddNode("c", ownerC)
+	ring.AddNode("a", ownerA)
+	ring.AddNode("b", ownerB)
+
+	if got, _ := ring.OwnerOfSkipping(0, []*owner{ownerA}); got != ownerB {
+		t.Errorf("OwnerOfSkipping(a) = %v, want b, the next key at the position", got)
+	}
+}
+
 func TestRemovingANodeAndAddingItBackRestoresEveryOwner(t *testing.T) {
 	ring := NewConsistentHash[*owner](testVirtualNodes, helper.HashFunc)
 	ownerA, flapping, ownerC := &owner{"a"}, &owner{"b"}, &owner{"c"}

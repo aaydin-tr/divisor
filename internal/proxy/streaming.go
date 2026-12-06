@@ -22,12 +22,12 @@ const eventStreamMediaType = "text/event-stream"
 
 // forwardAllowingStream returns a Streamed response's body for the caller to
 // forward after OnResponse; any other response is read whole into res.
-func (h *ProxyClient) forwardAllowingStream(req *fasthttp.Request, res *fasthttp.Response, start time.Time) (*streamedBody, error) {
+func (h *ProxyClient) forwardAllowingStream(req *fasthttp.Request, res *fasthttp.Response, start, deadline time.Time) (*streamedBody, error) {
 	// A separate Response: OnResponse must never see one still holding the
 	// stream, which Response.Body() would read to the end.
 	backendRes := fasthttp.AcquireResponse()
 	backendRes.StreamBody = true
-	err := h.doWithProxyTimeout(req, backendRes)
+	err := h.doBeforeDeadlineOrWithinProxyTimeout(deadline, req, backendRes)
 	if err != nil {
 		fasthttp.ReleaseResponse(backendRes)
 		h.recordFailure(time.Since(start))
@@ -312,9 +312,9 @@ func (c *backendConn) LocalAddr() net.Addr {
 	return c.localAddr
 }
 
-func dialBackendConn(dial fasthttp.DialFunc) fasthttp.DialFunc {
-	return func(addr string) (net.Conn, error) {
-		conn, err := dial(addr)
+func dialBackendConn(dial fasthttp.DialFuncWithTimeout) fasthttp.DialFuncWithTimeout {
+	return func(addr string, requestTimeLeft time.Duration) (net.Conn, error) {
+		conn, err := dial(addr, requestTimeLeft)
 		if err != nil {
 			return nil, err
 		}

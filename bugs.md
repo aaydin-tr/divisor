@@ -317,6 +317,10 @@ Docs
   (no retry on another Backend, see [features.md F1](features.md#f1)).
 - **Fix:** say so, and give the window (`health_checker_time` plus
   `health_checker_timeout`).
+- **Resolved by:** the guide names the window since [features.md F1c](features.md#f1c),
+  and since 1.2.0's Retry ([features.md F1a](features.md#f1a)) those requests
+  go to another Alive Backend: the guide now says what a stopped Backend
+  still costs (time, and the requests already sent to it).
 
 <a id="d3"></a>
 ### D3. The benchmark is from 0.x

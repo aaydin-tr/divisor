@@ -138,8 +138,8 @@ func TestServeAnswers503WhenNothingIsAlive(t *testing.T) {
 	assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "a Rejoined Backend serves again")
 }
 
-// Run with -race: every balancer's Pick runs on request goroutines while a
-// Probe round Joins and Leaves Backends.
+// Run with -race: every balancer's Pick and PickUntried run on request
+// goroutines while a Probe round Joins and Leaves Backends.
 func TestPickConcurrentWithProbeRound(t *testing.T) {
 	for balancerType, newBalancer := range balancers {
 		t.Run(balancerType, func(t *testing.T) {
@@ -152,17 +152,17 @@ func TestPickConcurrentWithProbeRound(t *testing.T) {
 			alive := func(url string, _ types.ExpectedProbeStatus) bool {
 				return url != backends[0].ProbeURL || !flapping.Load()
 			}
-			pool := pool.NewPool(backends, alive, time.Hour, picker)
-			defer pool.Shutdown() //nolint:errcheck
+			backendPool := pool.NewPool(backends, alive, time.Hour, picker)
+			defer backendPool.Shutdown() //nolint:errcheck
 
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
 				for i := 0; i < 300; i++ {
 					flapping.Store(true)
-					pool.ProbeAllBackends()
+					backendPool.ProbeAllBackends()
 					flapping.Store(false)
-					pool.ProbeAllBackends()
+					backendPool.ProbeAllBackends()
 				}
 			}()
 
@@ -172,8 +172,14 @@ func TestPickConcurrentWithProbeRound(t *testing.T) {
 				case <-done:
 					return
 				default:
-					if b := picker.Pick(ctx); b != nil {
-						assert.Contains(t, backends, b)
+					picked := picker.Pick(ctx)
+					if picked == nil {
+						continue
+					}
+					assert.Contains(t, backends, picked)
+					if retried := picker.PickUntried(ctx, []*pool.Backend{picked}); retried != nil {
+						assert.Contains(t, backends, retried)
+						assert.NotSame(t, picked, retried)
 					}
 				}
 			}

@@ -104,6 +104,39 @@ func TestAccessLogMarksShortCircuits(t *testing.T) {
 	assert.Equal(t, true, entry["short_circuit"])
 }
 
+func TestAccessLogListsFailedBackendsInAttemptOrder(t *testing.T) {
+	disableAccessLoggerOnCleanup(t)
+	_, stdout := captureStreams(t, func() {
+		InitAccessLogger(true)
+		entry := fullAccessLogEntry()
+		entry.FailedBackends = []string{"backend-3:8080", "backend-2:8080"}
+		LogAccess(entry)
+	})
+
+	var entry map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout)), &entry))
+	assert.Equal(t, []any{"backend-3:8080", "backend-2:8080"}, entry["failed_backends"])
+	assert.Equal(t, "backend-1:8080", entry["backend"])
+}
+
+// A request answered on its first Attempt logs the line it logged before the Retry existed.
+func TestAccessLogLineWithoutFailedBackendsIsUnchanged(t *testing.T) {
+	const lineAfterTime = `"client_ip":"10.0.0.1","method":"GET","path":"/api/users","status":200,"backend":"backend-1:8080","request_seq":42,"duration_ms":1.5,"bytes_out":512}`
+	for _, failedBackends := range [][]string{nil, {}} {
+		disableAccessLoggerOnCleanup(t)
+		_, stdout := captureStreams(t, func() {
+			InitAccessLogger(true)
+			entry := fullAccessLogEntry()
+			entry.FailedBackends = failedBackends
+			LogAccess(entry)
+		})
+
+		_, afterTime, found := strings.Cut(strings.TrimSpace(stdout), `Z",`)
+		require.True(t, found, "no time field in %q", stdout)
+		assert.Equal(t, lineAfterTime, afterTime)
+	}
+}
+
 func TestAccessLogOffByDefaultAndWhenDisabled(t *testing.T) {
 	disableAccessLoggerOnCleanup(t)
 	t.Run("disabled explicitly", func(t *testing.T) {

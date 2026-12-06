@@ -28,7 +28,8 @@ func benchCtx(ip string) *fasthttp.RequestCtx {
 }
 
 // BenchmarkServe times the selection path alone (MockProxy, no network):
-// one Pick plus the handler dispatch, per balancer, serial and parallel.
+// one Pick plus the handler dispatch, per balancer, serial and parallel. Each
+// iteration deletes the X-Forwarded-For the previous one appended to.
 func BenchmarkServe(b *testing.B) {
 	for _, t := range config.ValidTypes {
 		lb := NewBalancer(benchConfig(t), nil, mocks.CreateNewMockProxy)
@@ -40,6 +41,7 @@ func BenchmarkServe(b *testing.B) {
 			ctx := benchCtx("10.1.2.3")
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
+				ctx.Request.Header.Del("X-Forwarded-For")
 				h(ctx)
 			}
 		})
@@ -48,6 +50,7 @@ func BenchmarkServe(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				ctx := benchCtx("10.1.2.4")
 				for pb.Next() {
+					ctx.Request.Header.Del("X-Forwarded-For")
 					h(ctx)
 				}
 			})

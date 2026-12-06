@@ -58,7 +58,7 @@ func BenchmarkPick(b *testing.B) {
 func poolOfProxyClients(b *testing.B, backendAddress string, poolSize, unmeasuredCount int) pool.Balancer {
 	lrt := New(nil)
 	for i := range poolSize {
-		proxyClient := proxy.NewProxyClient(&config.Backend{Url: backendAddress}, nil, nil)
+		proxyClient := proxy.NewProxyClient(&config.Backend{Url: backendAddress}, nil)
 		b.Cleanup(func() { proxyClient.Close() }) //nolint:errcheck
 		lrt.Join(&pool.Backend{Index: i, Addr: backendAddress, Weight: 1, Proxy: proxyClient})
 		if i < poolSize-unmeasuredCount {
@@ -71,7 +71,8 @@ func poolOfProxyClients(b *testing.B, backendAddress string, poolSize, unmeasure
 func scoreWithOneRequest(b *testing.B, proxyClient proxy.IProxyClient) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Init(&fasthttp.Request{}, &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 40000}, nil)
-	if err := proxyClient.ReverseProxyHandler(ctx); err != nil || proxyClient.RecentResponseTime() == 0 {
+	forwardOneAttempt := func(attempt *proxy.Attempt) *proxy.Attempt { attempt.Forward(); return attempt }
+	if err := proxy.NewClientRequestHandler(nil, nil).Serve(ctx, proxyClient, forwardOneAttempt); err != nil || proxyClient.RecentResponseTime() == 0 {
 		b.Fatalf("the scoring request left the Backend unmeasured: %v", err)
 	}
 }

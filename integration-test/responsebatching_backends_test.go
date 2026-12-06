@@ -7,16 +7,19 @@ import (
 	"time"
 )
 
-// A Backend dies and another hangs while traffic flows: requests divisor routes to the dead one get 502, to the
-// hanging one 504 within proxy_timeout plus a margin, and those to the healthy one are answered as before.
+// A Backend dies and another hangs while traffic flows: with the Retry off, requests divisor routes to the dead one
+// get 502, to the hanging one 504 within proxy_timeout plus a margin, and those to the healthy one are answered as
+// before.
 func TestOneCPUGatewayErrorsUnderLoadLeaveTheHealthyBackendAlone(t *testing.T) {
 	t.Parallel()
-	const proxyTimeout = 3 * time.Second
+	// Above the 3s dial timeout: the dead Backend's black-holed dial ends on its own (502), not by the budget (504).
+	const proxyTimeout = 4 * time.Second
 	const margin = 5 * time.Second
 	onOneCPUWithBatchingOnAndOff(t, ScenarioSpec{
 		Name:         "rb-gwerrors",
 		Type:         "round-robin",
 		ProxyTimeout: proxyTimeout,
+		DisableRetry: true,
 		Backends:     []BackendSpec{{ID: "healthy"}, {ID: "dead"}, {ID: "hanging"}},
 	}, func(t *testing.T, s *Scenario) {
 		s.KillBackend(t, "dead")

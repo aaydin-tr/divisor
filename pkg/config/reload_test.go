@@ -280,6 +280,19 @@ backends:
 			changedKeys: []string{"server.http2.max_concurrent_streams", "server.proxy_timeout"},
 		},
 		{
+			name: "the Retry switch",
+			next: `
+port: 8000
+health_checker_time: 30s
+server:
+  disable_retry: true
+backends:
+  - url: a:8080
+  - url: b:8080
+`,
+			changedKeys: []string{"server.disable_retry"},
+		},
+		{
 			name: "logging, monitoring, custom headers and middlewares",
 			next: `
 port: 8000

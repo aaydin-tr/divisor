@@ -18,9 +18,16 @@ func New(*config.Config) pool.Balancer {
 }
 
 func (r *roundRobin) Pick(*fasthttp.RequestCtx) *pool.Backend {
-	aliveBackends := r.AliveBackends()
-	if len(aliveBackends) == 0 {
+	return r.nextTurnAmong(r.AliveBackends())
+}
+
+func (r *roundRobin) PickUntried(_ *fasthttp.RequestCtx, triedBackends []*pool.Backend) *pool.Backend {
+	return r.nextTurnAmong(r.UntriedAliveBackends(triedBackends))
+}
+
+func (r *roundRobin) nextTurnAmong(backends []*pool.Backend) *pool.Backend {
+	if len(backends) == 0 {
 		return nil
 	}
-	return aliveBackends[r.requestCounter.Add(1)%uint64(len(aliveBackends))]
+	return backends[r.requestCounter.Add(1)%uint64(len(backends))]
 }

@@ -16,7 +16,7 @@ parts that were cut included, for the grilling session before its spec.
 ## Checklist
 
 High
-- [ ] [F1a — Retry on another Backend when the connection fails](#f1a)
+- [x] [F1a — Retry on another Backend when the connection fails](#f1a)
 - [x] [F1c — A shorter default Probe interval](#f1c)
 - [ ] [F2 — TLS certificate reload without a restart](#f2)
 - [ ] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
@@ -106,12 +106,14 @@ cut. This section holds what the three entries share.
     the requests for up to 10s (35s before 1.2.0).
   - Clients do not cover it: a browser does not retry a 502.
 - **Other proxies** (from their documentation as recalled on 2026-11-12, not
-  re-read: confirm before an ADR cites them):
+  re-read: confirm before an ADR cites them; the HAProxy row was re-read on
+  2026-12-06 from the 3.2 manual, `doc/configuration.txt` at v3.2.0, and its
+  source for the `retries` default):
 
   | Proxy | Retry on a connection failure | Passive ejection |
   |---|---|---|
   | nginx | On by default: `proxy_next_upstream error timeout`. A non-idempotent request is not passed on once it was sent (`non_idempotent` lifts that) | On by default: `max_fails=1 fail_timeout=10s`. It is the only health check in open-source nginx (active checks are NGINX Plus). Ignored for a group of one server |
-  | HAProxy | `retries 3` by default, on connection failures (`retry-on conn-failure`); `option redispatch` sends the retry to another server | Opt-in: `observe` with `on-error`, whose default mode `fail-check` counts the error as a failed health check instead of marking the server down |
+  | HAProxy | `retries 3` by default (`CONN_RETRIES` in its source; the manual names no default), only on connection failures by default (`retry-on conn-failure`: "the connection or the SSL handshake failed and the request could not be sent"), on the same server after a turn-around of min(`timeout connect`, 1s). `option redispatch`, off by default, moves the last retry to another server (`option redispatch <interval>` sets which retries) | Opt-in: `observe` (layer4 or layer7, "disabled" by default, needs health checks) with `on-error`, whose default mode `fail-check` counts the error as a failed health check instead of marking the server down |
   | Caddy | Opt-in (`lb_try_duration`, `lb_retries`). A failed dial is always retryable; once connected, only requests matching `lb_retry_match` (GET by default) | Opt-in (`fail_duration`, `max_fails`) |
   | Traefik | Opt-in Retry middleware (`attempts`) | Not looked up |
   | Envoy | Opt-in retry policy (`retry_on: connect-failure`) | Opt-in outlier detection, guarded by `max_ejection_percent` (default 10%) and an ejection time that grows with each ejection |
@@ -178,14 +180,39 @@ cut. This section holds what the three entries share.
 Split from [F1](#f1), which has the evidence and what was cut. Design settled
 2026-12-03: [ADR 0011](development/adr/0011-retry-only-on-connection-failure.md)
 holds every decision, CONTEXT.md the terms (Attempt, Connection failure,
-Retry). Not implemented: it waits for [F4](#f4)'s failure counters.
+Retry). Implemented 2026-12-06 (`.scratch/retry/`) for 1.2.0, after
+[F4](#f4)'s failure counters. Departures from the ADR, each amended there:
+the Access log field kept its name `request_seq`; least-response-time skips a
+Backend whose Trial request is due or in flight, and answers 502 when only
+such Backends are left; each dial ends after 3s or when the `proxy_timeout`
+budget runs out, whichever comes first, a dial the budget cut short answering
+504 (ADR 0003 amended); an Attempt that took a connection, on its first
+send or on a Repeat, is never Retried, and counts as `other`. The first
+Attempt keeps its Backend's whole `proxy_timeout` from when it is forwarded, and with no untried Alive Backend
+left the answer is 502 whatever the budget. Hot-path A/B (ADR 0011's
+Consequences): Throughput medians 30,325 req/s before and 30,001 after
+(−1.1%), inside a run-to-run spread of about 20%; a lean of a few percent
+within ABBA blocks (median −3.2%) is not ruled out on the noisy machine.
+Accepted as no measurable cost (2026-12-06).
 
 - **Gain:** a crashed, restarting or deploying Backend costs almost no client
   an error while another Backend is Alive. The 502 window becomes added
   latency: nothing for a refused connection, the 3s dial timeout for a
   black-holed one. What is left are the requests already holding a dead
-  pooled connection when the Backend stops (see F1, re-read 2026-12-03); a
-  kill-under-load test has to measure how many.
+  pooled connection when the Backend stops (see F1, re-read 2026-12-03):
+  a POST, and a GET too, since a request that reached a connection may have
+  reached the Backend and is never Retried, even when fasthttp's same-Backend
+  re-send of it then fails to connect. Measured 2026-12-06 by the integration
+  suite's kill-under-load Scenario (`retry_test.go`: three Backends, 16
+  clients of mixed GET and POST, one Backend killed, Probes every second),
+  80 runs, 40 over HTTP/1.1 and 40 over HTTP/2: 1 to 10 failed requests per
+  kill (median 3; 1 in 15 runs, 2 in 12, 3 in 22, 4 in 16, 5 in 11, 6, 7, 9
+  and 10 once each), out of 480 to 790 requests; by method 0 to 5 GETs
+  (median 1, at least one in 58 of the 80 runs) and 0 to 7 POSTs (median 1).
+  Each failed within 50ms with a 502; no request was served twice. A killed
+  container's address is black-holed, not refused, so the requests sent to
+  it before the Probe marked it Down (32 in every run) each took the 3s dial
+  timeout and then succeeded on another Backend.
 - **Shape:**
   - When an Attempt ends in a Connection failure (refused, reset during the
     dial, dial timeout), Pick another Alive Backend and try again, whatever
@@ -203,13 +230,16 @@ Retry). Not implemented: it waits for [F4](#f4)'s failure counters.
     the Probe notices.
 - **Cost:**
   - The retry loop is small and runs only after a failure: the success path
-    gains one branch. Measure it A/B anyway, as H5 and the Access log were.
-  - The work is in `ReverseProxyHandler`
-    ([internal/proxy/proxy.go:108-194](internal/proxy/proxy.go#L108-L194)):
-    one per-Backend method owns the whole request (sequence number, Access
-    log entry, `preReq`, `OnRequest`, the attempt, `OnResponse`, the error
-    answer). `preReq` rewrites `ctx.Request` in place, before `OnRequest`: it
-    sets `Host`, appends to `X-Forwarded-For` and sets `custom_headers`.
+    gains one branch. Measure it A/B anyway, as H5 and the Access log were
+    (done: see the Implemented line above).
+  - The work was in `ReverseProxyHandler` (since split into
+    `ClientRequestHandler` in
+    [internal/proxy/client_request.go](internal/proxy/client_request.go) and
+    `Attempt` in [internal/proxy/attempt.go](internal/proxy/attempt.go)):
+    one per-Backend method owned the whole request (sequence number, Access
+    log entry, `preReq` (now `prepareClientRequest`), `OnRequest`, the
+    attempt, `OnResponse`, the error answer). `preReq` rewrote `ctx.Request`
+    in place, before `OnRequest`: it set `Host`, appends to `X-Forwarded-For` and sets `custom_headers`.
     Handing the request to a second Backend's handler would append
     `X-Forwarded-For` twice, run `OnRequest` twice and write two Access log
     lines. So "the client request, once" has to be split from "the attempt,
@@ -244,13 +274,15 @@ Retry). Not implemented: it waits for [F4](#f4)'s failure counters.
     next slot of an untried Backend. least-response-time: two untried
     Backends, no Trial request claimed. The others: their usual Pick over the
     untried Backends.
-- **Open:** HAProxy's row in F1's table is still from memory (its manual
-  could not be read on 2026-12-03); the ADR does not cite it.
-- **Docs:** shrink the 502 window in docs/getting-started.md
-  ([bugs.md D2](bugs.md#d2)) once shipped, and update the [FD1](#fd1) line.
-  Then also: docs/configuration.md (the key), docs/observability.md
-  (`failed_backends`), docs/middleware.md (hooks run once, `Host`), and the
-  Access log and Request sequence number entries in CONTEXT.md.
+- **Open:** nothing. HAProxy's row in F1's table was re-read on 2026-12-06;
+  the ADR still does not cite it.
+- **Docs** (done 2026-12-06): docs/getting-started.md's stopped-Backend step
+  ([bugs.md D2](bugs.md#d2)), the Retry section and `server.disable_retry` in
+  docs/configuration.md, `failed_backends` and the counting rule in
+  docs/observability.md, "hooks run once" and the `Host` rule in
+  docs/middleware.md, the client-retry advice in docs/deployment/kubernetes.md,
+  the [FD1](#fd1) line, and the Access log and Request sequence number
+  entries in CONTEXT.md.
 
 <a id="f1c"></a>
 ### F1c. A shorter default Probe interval
@@ -478,10 +510,11 @@ here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
   "set these headers" and "whom to trust" as one feature.
 - **Verified** (2026-11-13, fasthttp v1.78.0; the first two by running a
   small program against fasthttp):
-  - `preReq`'s `req.SetHostBytes` changes the request URI's host only.
+  - `req.SetHostBytes` (in `PrepareAttempt` since [F1a](#f1a); `preReq`
+    when this was verified) changes the request URI's host only.
     `req.Header.Host()` and `Header.Peek("Host")` still return the client's
     `Host` afterwards. So the value for `X-Forwarded-Host` is at hand in
-    `preReq`, and a Middleware's `OnRequest` can read it today, although
+    `prepareClientRequest`, and a Middleware's `OnRequest` can read it today, although
     [docs/middleware.md:121-124](docs/middleware.md#L121-L124) says only
     "`Host` set to the Backend's address".
   - `Request.Write` puts the URI's host on the wire unless
@@ -551,7 +584,7 @@ here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
     setup works today, because the header passes through; it would become a
     redirect loop.
 - **Cost:** small code: one flag and two header writes per request in
-  `preReq`, and a CIDR check only when the list is set. Measure the hot path
+  `prepareClientRequest`, and a CIDR check only when the list is set. Measure the hot path
   A/B. The work is the decisions and the docs.
 - **To verify while building:** how fasthttp's `Request.SetHost` and
   `Header.SetHost` behave once `UseHostHeader` is on. Pin with a test what a
@@ -854,9 +887,10 @@ cut, and PROXY protocol gets its own entry ([F17](#f17)).
 - **Verified in the code** (2026-11-16): the Client IP is read as
   `ctx.RemoteIP()` in three places: ip-hash's `Pick`
   ([core/ip-hash/ip_hash.go:67](core/ip-hash/ip_hash.go#L67)),
-  `ReverseProxyHandler`
-  ([internal/proxy/proxy.go:114](internal/proxy/proxy.go#L114): the
-  `X-Forwarded-For` append, `$remote_addr`, the Access log entry) and
+  `ClientRequestHandler.Serve`
+  ([internal/proxy/client_request.go:40](internal/proxy/client_request.go#L40): the
+  `X-Forwarded-For` append, `$remote_addr`, the Access log entry; `ReverseProxyHandler`
+  when this was verified) and
   `NoAliveBackends`' Access log line
   ([internal/proxy/proxy.go:401](internal/proxy/proxy.go#L401)).
 - **Shape:**
@@ -1502,8 +1536,8 @@ request. The entry is expanded so that a request can start from it.
   - `max_conn_duration` defaults to 10s
     ([pkg/config/config.go:75](pkg/config/config.go#L75)): every Backend
     connection is replaced every 10 seconds.
-  - `preReq` sets the request's scheme to `http`
-    ([internal/proxy/proxy.go:277](internal/proxy/proxy.go#L277)).
+  - `prepareClientRequest` sets the request's scheme to `http`
+    ([internal/proxy/client_request.go:144](internal/proxy/client_request.go#L144)).
   - A Streamed response finds its Backend connection through the dialed
     connection's `LocalAddr` (`backendConnOf`,
     [internal/proxy/streaming.go:339-344](internal/proxy/streaming.go#L339-L344)).
@@ -1636,8 +1670,11 @@ file: about half a day, and it is the only item that helps users today.
     - No TCP or UDP balancing and no HTTP/3
       ([README.md:23-26](README.md#L23-L26)).
   - **Not yet** (each line goes when its feature ships):
-    - Probe-only failure detection and no retry ([F1](#f1)): a lower
-      `health_checker_time`, and [FD4](#fd4)'s way of deploying.
+    - Probe-only failure detection ([F1b](#f1b)): a request already sent
+      on a connection to a Backend that stops gets 502, and a Backend whose
+      address stops answering costs each request routed to it up to 3s (then
+      a Retry) until a Probe marks it Down: a lower `health_checker_time`,
+      and [FD4](#fd4)'s way of deploying.
     - Certificate rotation needs a restart ([F2](#f2)): restart from the
       renewal hook.
     - `Host` rewritten and no `X-Forwarded-Proto` ([F3](#f3)): a Middleware

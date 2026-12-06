@@ -235,3 +235,56 @@ func TestIPHashBackendAddedAfterConstructionTakesOverSomeClients(t *testing.T) {
 		assert.Same(t, backends[1], ih.Pick(mocks.RequestFrom(clientIP(i))))
 	}
 }
+
+func ipHashWith(backends ...*pool.Backend) pool.Balancer {
+	ih := New(ipHashConfig(len(backends)))
+	mocks.JoinAll(ih, backends)
+	return ih
+}
+
+// A Retry lands where the Client IP stays once the Pool marks the tried Backends Down.
+func TestIPHashPickUntriedIsTheBackendTheClientMapsToOnceTheTriedOnesLeave(t *testing.T) {
+	backends := mocks.NewBackends(4)
+	ih := ipHashWith(backends...)
+	withoutEach := map[*pool.Backend]pool.Balancer{}
+	for left := range backends {
+		remaining := append(append([]*pool.Backend{}, backends[:left]...), backends[left+1:]...)
+		withoutEach[backends[left]] = ipHashWith(remaining...)
+	}
+	withoutTheFirstAndThird := ipHashWith(backends[1], backends[3])
+
+	for i := 0; i < clientSamples; i++ {
+		client := mocks.RequestFrom(clientIP(i))
+		firstAttempt := ih.Pick(client)
+		assert.Same(t, withoutEach[firstAttempt].Pick(client), ih.PickUntried(client, []*pool.Backend{firstAttempt}), "client %d after its own Backend failed", i)
+		assert.Same(t, withoutTheFirstAndThird.Pick(client), ih.PickUntried(client, []*pool.Backend{backends[0], backends[2]}), "client %d with two Backends tried", i)
+	}
+}
+
+func TestIPHashPickUntriedFindsNothingOnceEveryAliveBackendIsTried(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	ih := New(ipHashConfig(2))
+	client := mocks.RequestFrom("10.0.0.1")
+	assert.Nil(t, ih.PickUntried(client, nil), "nothing Alive → nil")
+
+	mocks.JoinAll(ih, backends)
+	assert.Nil(t, ih.PickUntried(client, backends))
+}
+
+func TestIPHashPickUntriedTellsApartBackendsSharingAnAddress(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	backends[1].Addr = backends[0].Addr
+	backends[1].AddressOccurrence = 1
+	ih := New(ipHashConfig(2))
+	mocks.JoinAll(ih, backends)
+
+	for i := 0; i < clientSamples; i++ {
+		client := mocks.RequestFrom(clientIP(i))
+		tried := ih.Pick(client)
+		twin := backends[0]
+		if tried == backends[0] {
+			twin = backends[1]
+		}
+		assert.Same(t, twin, ih.PickUntried(client, []*pool.Backend{tried}), "client %d", i)
+	}
+}

@@ -63,12 +63,16 @@ One try of a client request at one Backend. A request usually has one Attempt; a
 _Avoid_: try, call, upstream request
 
 **Connection failure**:
-An Attempt that fails before a connection to the Backend exists: the Backend refuses it, resets it while it is being opened, or does not answer within the dial timeout. No part of the request has reached the Backend, whatever its method. A Backend with no free connection is not a Connection failure, and neither is a failure on a connection that was already open.
+An Attempt that fails before a connection to the Backend exists: the Backend refuses it, resets it while it is being opened, or does not answer within the dial timeout (3s; a dial that the `proxy_timeout` budget cuts short first is a timeout, answered 504, not a Connection failure). No part of the request has reached the Backend, whatever its method. A Backend with no free connection is not a Connection failure, and neither is a failure on a connection that was already open, nor an Attempt whose request took a connection, on its first send or on a Repeat, whatever its last error.
 _Avoid_: connect error, dial error, unreachable (the client-facing 502 covers more than this)
 
 **Retry**:
 Sending a client request to another Alive Backend after a Connection failure, at most twice per request, so a Backend that just stopped costs the client latency instead of an error. Nothing else is retried on another Backend. A Retry never changes liveness: only a Probe moves a Backend to Down.
 _Avoid_: failover (traffic moving after a Backend goes Down), redispatch, resend
+
+**Repeat**:
+fasthttp sending an idempotent request (GET, HEAD, PUT, QUERY) again to the same Backend, within one Attempt, after the connection it went out on failed; an Attempt sends a request at most `max_idemponent_call_attempts` times. A Repeat follows a send that reached a connection, so an Attempt with a Repeat is never a Connection failure and never Retried, even when the Repeat cannot connect: the Backend may have received the request.
+_Avoid_: resend, re-send, try, retry (a Retry goes to another Backend)
 
 **Client IP**:
 The address of the TCP peer that opened the connection to divisor. It is what `X-Forwarded-For` is appended with, what `$remote_addr` carries, and what ip-hash hashes. Divisor never reads a client-sent `X-Forwarded-For` to decide it: behind another proxy, the Client IP is that proxy.
@@ -99,11 +103,11 @@ A Middleware answering the request itself: from `OnRequest`, so the Backend is n
 _Avoid_: handled, override, fallback, intercept, abort
 
 **Request sequence number**:
-The position of a request among all requests divisor has routed to one Backend since the process started: the first is 1, every later one is exactly one higher, and no two requests to the same Backend share a number. It equals the Backend's total request count at the moment the request was counted, so a request a Middleware short-circuits still consumes a number and the Backend sees a gap. Two Backends each have their own sequence; it restarts at 1 with the process. Exposed as the `$incremental` custom-header variable.
+The position of an Attempt among all Attempts divisor has routed to one Backend since the process started: the first is 1, every later one is exactly one higher, and no two Attempts at the same Backend share a number. It equals the Backend's total request count at the moment the Attempt was counted, so a request a Middleware short-circuits, or an Attempt that ended in a Connection failure and was Retried elsewhere, still consumes a number and the Backend sees a gap. A Retry carries the number of the Backend it goes to. Two Backends each have their own sequence; it restarts at 1 with the process. Exposed as the `$incremental` custom-header variable.
 _Avoid_: incremental counter, request counter, request ID
 
 **Access log**:
-One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend that served it (or that a Middleware short-circuited), duration, bytes out, and the Request sequence number. A Streamed response's line is written when its stream ends, so it covers the whole stream. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
+One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend of its last Attempt (the one that served it, failed last, or that a Middleware short-circuited) and that Attempt's Request sequence number, the Backends whose Attempts failed before it in Attempt order (`failed_backends`, only when the request was Retried), duration (every Attempt included), and bytes out. Still one line per request however many Attempts it took. A Streamed response's line is written when its stream ends, so it covers the whole stream. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
 _Avoid_: request log, traffic log
 
 **Application log**:

@@ -400,6 +400,24 @@ func TestStreaming(t *testing.T) {
 	})
 }
 
+func TestRetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("is on unless disabled", func(t *testing.T) {
+		config := oneBackendConfig()
+		assert.NoError(t, config.PrepareConfig())
+		assert.False(t, config.Server.DisableRetry)
+	})
+
+	t.Run("disable_retry parses from the server section", func(t *testing.T) {
+		path := writeConfig(t, "port: \"8000\"\nbackends:\n  - url: localhost:2000\nserver:\n  disable_retry: true\n")
+		config, err := ParseConfigFile(path)
+		assert.NoError(t, err)
+		assert.NoError(t, config.PrepareConfig())
+		assert.True(t, config.Server.DisableRetry)
+	})
+}
+
 func TestStreamIdleTimeout(t *testing.T) {
 	t.Parallel()
 

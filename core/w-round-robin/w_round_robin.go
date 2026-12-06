@@ -63,3 +63,33 @@ func (w *wRoundRobin) Pick(*fasthttp.RequestCtx) *pool.Backend {
 	}
 	return (*slots)[w.requestCounter.Add(1)%uint64(len(*slots))]
 }
+
+// PickUntried takes turns over the untried Backends' slots only: walking on
+// from a tried Backend's slot would hand its whole share to the slot after it.
+func (w *wRoundRobin) PickUntried(_ *fasthttp.RequestCtx, triedBackends []*pool.Backend) *pool.Backend {
+	slots := w.slots.Load()
+	if slots == nil {
+		return nil
+	}
+	isUntried := func(backend *pool.Backend) bool { return !slices.Contains(triedBackends, backend) }
+	untriedSlotCount := 0
+	for _, backend := range *slots {
+		if isUntried(backend) {
+			untriedSlotCount++
+		}
+	}
+	if untriedSlotCount == 0 {
+		return nil
+	}
+	untriedSlotsBeforeTurn := w.requestCounter.Add(1) % uint64(untriedSlotCount)
+	for _, backend := range *slots {
+		if !isUntried(backend) {
+			continue
+		}
+		if untriedSlotsBeforeTurn == 0 {
+			return backend
+		}
+		untriedSlotsBeforeTurn--
+	}
+	return nil
+}
