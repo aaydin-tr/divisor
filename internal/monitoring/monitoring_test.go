@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -29,13 +28,8 @@ func (c fixedConnections) ClientConnectionsCount() (count int32, measured bool) 
 	return int32(c), true
 }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer ln.Close()
-	return ln.Addr().String()
-}
+// anyFreePort lets the system pick the Monitoring server's port at bind time; Server.Address reads it back.
+const anyFreePort = "127.0.0.1:0"
 
 func TestSnapshotKeepsLastGoodSystemStatsOnError(t *testing.T) {
 	var readShouldFail atomic.Bool
@@ -73,11 +67,11 @@ func TestSnapshotBeforeAnySuccessfulReadReportsZeroSystemStats(t *testing.T) {
 
 func TestStartServesStatsAndShutdownClosesTheListener(t *testing.T) {
 	balancer := fixedStatsAndMetrics{}
-	addr := freeAddr(t)
 	read := func() (systemStats, error) { return systemStats{Cpu: CPUStats{TotalPercent: 1}}, nil }
 
-	s, err := start(fixedConnections(2), balancer, addr, read)
+	s, err := start(fixedConnections(2), balancer, anyFreePort, read)
 	require.NoError(t, err)
+	addr := s.Address()
 
 	res, err := http.Get(fmt.Sprintf("http://%s/stats", addr))
 	require.NoError(t, err)
@@ -112,9 +106,9 @@ func probeStatus(t *testing.T, addr, path string) int {
 }
 
 func TestProbeEndpointTransitionsAcrossLifecycle(t *testing.T) {
-	addr := freeAddr(t)
-	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, addr, func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
 	require.NoError(t, err)
+	addr := s.Address()
 
 	assert.Equal(t, http.StatusOK, probeStatus(t, addr, "/healthz"), "liveness answers 200 while serving")
 	assert.Equal(t, http.StatusOK, probeStatus(t, addr, "/ready"), "readiness answers 200 once the listener is bound")
@@ -142,9 +136,9 @@ func (b *flippableStatsAndMetrics) Stats() []types.ProxyStat {
 func TestBackendLivenessGatesNeitherProbeEndpoint(t *testing.T) {
 	balancer := &flippableStatsAndMetrics{}
 	balancer.backendAlive.Store(true)
-	addr := freeAddr(t)
-	s, err := start(fixedConnections(0), balancer, addr, func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), balancer, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
 	require.NoError(t, err)
+	addr := s.Address()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

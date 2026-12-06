@@ -14,10 +14,10 @@ import (
 func noSystemStats() (systemStats, error) { return systemStats{}, nil }
 
 func TestStartRefusesAnAddressAnotherListenerHolds(t *testing.T) {
-	addr := freeAddr(t)
-	first, err := start(fixedConnections(0), fixedStatsAndMetrics{}, addr, noSystemStats)
+	first, err := start(fixedConnections(0), fixedStatsAndMetrics{}, anyFreePort, noSystemStats)
 	require.NoError(t, err)
 	defer first.Shutdown(context.Background()) //nolint:errcheck
+	addr := first.Address()
 
 	second, err := start(fixedConnections(0), fixedStatsAndMetrics{}, addr, noSystemStats)
 	if err == nil {
