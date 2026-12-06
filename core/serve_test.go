@@ -44,6 +44,7 @@ func New(config map[string]any) middleware.Middleware {
 // servedRequest is what a recording Backend saw of one request.
 type servedRequest struct {
 	method, body, host, hostAtOnRequest, sequence, requestID, requestIDAtOnRequest, clientAddress string
+	forwardedProto                                                                                string
 	forwardedFor, onRequestRuns                                                                   []string
 }
 
@@ -72,6 +73,7 @@ func newRecordingBackend(t *testing.T) *recordingBackend {
 			onRequestRuns:        r.Header.Values("X-Onrequest-Run"),
 			clientAddress:        r.Header.Get("X-Client"),
 			forwardedFor:         r.Header.Values("X-Forwarded-For"),
+			forwardedProto:       r.Header.Get("X-Forwarded-Proto"),
 		})
 	}))
 	t.Cleanup(backend.server.Close)
@@ -90,6 +92,7 @@ func TestServeForwardsEachClientRequestToThePickedBackendOnce(t *testing.T) {
 	first, second := newRecordingBackend(t), newRecordingBackend(t)
 	cfg := balancerConfig(config.RoundRobinType, alwaysAlive, first.address(), second.address())
 	cfg.CustomHeaders = map[string]string{"X-Sequence": "$incremental", "X-Request-Id": "$uuid", "X-Client": "$remote_addr"}
+	cfg.Server.HostHeader = config.HostHeaderBackend
 	middlewareExecutor, err := middleware.NewExecutor([]config.Middleware{{Name: "host-recorder", Code: hostAtOnRequestMiddleware}})
 	require.NoError(t, err)
 	balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
@@ -101,6 +104,7 @@ func TestServeForwardsEachClientRequestToThePickedBackendOnce(t *testing.T) {
 	serve := balancer.Serve()
 	for range requestCount {
 		ctx := mocks.RequestFrom("10.0.0.7")
+		ctx.Request.Header.SetHost("app.example")
 		serve(ctx)
 		require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 	}
@@ -135,5 +139,77 @@ func TestServeForwardsEachClientRequestToThePickedBackendOnce(t *testing.T) {
 
 	for i, backend := range backendsOf(balancer) {
 		assert.Equal(t, uint64(requestCount/2), backend.Proxy.TotalRequestCount(), "Backend %d counts the requests routed to it", i)
+	}
+}
+
+// preparedConfigWithServerKey is a config with one server key and one Backend, parsed and prepared as at startup.
+func preparedConfigWithServerKey(t *testing.T, serverKey, backendAddress string) *config.Config {
+	t.Helper()
+	cfg, err := config.ParseConfig([]byte("port: \"8000\"\nserver:\n  " + serverKey + "\nbackends:\n  - url: " + backendAddress + "\n"))
+	require.NoError(t, err)
+	require.NoError(t, cfg.PrepareConfig())
+	return cfg
+}
+
+func TestProbesSendTheBackendAddressAsHostUnderEitherHostHeader(t *testing.T) {
+	for _, hostHeader := range []string{config.HostHeaderClient, config.HostHeaderBackend} {
+		t.Run(hostHeader, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			cfg := preparedConfigWithServerKey(t, "host_header: "+hostHeader, backend.address())
+
+			balancer := NewBalancer(cfg, nil, proxy.NewProxyClient)
+			defer balancer.Shutdown() //nolint:errcheck
+
+			probes := backend.servedRequests()
+			require.Len(t, probes, 1, "NewBalancer runs the first Probe round")
+			assert.Equal(t, backend.address(), probes[0].host)
+		})
+	}
+}
+
+func TestXForwardedProtoIsHttpsOnlyWhenDivisorWasStartedWithACertificate(t *testing.T) {
+	for _, test := range []struct{ certFile, keyFile, expectedProto string }{
+		{"", "", "http"},
+		{"cert.pem", "key.pem", "https"},
+	} {
+		t.Run(test.expectedProto, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			cfg := balancerConfig(config.RoundRobinType, alwaysAlive, backend.address())
+			cfg.Server.CertFile, cfg.Server.KeyFile = test.certFile, test.keyFile
+			balancer := NewBalancer(cfg, nil, proxy.NewProxyClient)
+			defer balancer.Shutdown() //nolint:errcheck
+
+			ctx := mocks.RequestFrom("10.0.0.7")
+			balancer.Serve()(ctx)
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+			served := backend.servedRequests()
+			require.Len(t, served, 1)
+			assert.Equal(t, test.expectedProto, served[0].forwardedProto)
+		})
+	}
+}
+
+func TestOnlyAPeerInServerTrustedProxiesKeepsItsXForwardedProto(t *testing.T) {
+	for _, test := range []struct {
+		name, trustedProxies, expectedProto string
+	}{
+		{"the peer is in the list", "[10.0.0.0/8]", "https"},
+		{"the peer is outside the list", "[10.0.0.8]", "http"},
+		{"the list is empty", "[]", "http"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			backend := newRecordingBackend(t)
+			cfg := preparedConfigWithServerKey(t, "trusted_proxies: "+test.trustedProxies, backend.address())
+			balancer := NewBalancer(cfg, nil, proxy.NewProxyClient)
+			defer balancer.Shutdown() //nolint:errcheck
+
+			ctx := mocks.RequestFrom("10.0.0.7")
+			ctx.Request.Header.Set("X-Forwarded-Proto", "https")
+			balancer.Serve()(ctx)
+			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+			served := backend.servedRequests()
+			require.Len(t, served, 2, "the first Probe round, then the client request")
+			assert.Equal(t, test.expectedProto, served[1].forwardedProto)
+		})
 	}
 }

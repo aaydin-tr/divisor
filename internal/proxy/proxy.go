@@ -24,8 +24,8 @@ type ProxyFunc func(backend *config.Backend, customHeaders map[string]string) IP
 // IProxyClient is one Backend's side of serving: its Attempts (CONTEXT.md), its counts and its Score.
 type IProxyClient interface {
 	Address() string
-	// PrepareAttempt counts a request routed to the Backend and sets the request's Host and $incremental headers
-	// for it, returning the request's Request sequence number at the Backend.
+	// PrepareAttempt counts a request routed to the Backend, sets its $incremental headers and its Host when Host is
+	// per Attempt (ADR 0013), and returns the request's Request sequence number at the Backend.
 	PrepareAttempt(req *fasthttp.Request) (requestSequenceNumber uint64)
 	// PrepareRetry is PrepareAttempt for a Retry: it rewrites Host and $incremental headers only while they still
 	// hold the failed Attempt's values, so a Middleware's own survive.
@@ -69,6 +69,13 @@ var hopHeaders = [][]byte{
 }
 var XForwardedFor = []byte("X-Forwarded-For")
 var httpB = []byte("http")
+var httpsB = []byte("https")
+
+var xForwardedProto = []byte("X-Forwarded-Proto")
+var xForwardedHost = []byte("X-Forwarded-Host")
+
+// forwardingHeaders are the Forwarding headers (CONTEXT.md); X-Forwarded-For is not one.
+var forwardingHeaders = [][]byte{xForwardedProto, xForwardedHost, []byte("X-Forwarded-Port"), []byte("Forwarded")}
 
 // Weight of the newest sample in the response-time moving average. Low enough
 // that one slow response cannot steer traffic away from a Backend for long,

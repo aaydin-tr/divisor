@@ -23,6 +23,8 @@ Logs
 
 Traffic
 
+- [ ] [Name a load balancer that terminates TLS in `server.trusted_proxies`](#x-forwarded-proto-and-x-forwarded-host-are-set-by-divisor)
+- [ ] [Set `server.host_header: backend` for Backends that expect their own address in `Host`](#backends-receive-the-clients-host)
 - [ ] [Raise `server.proxy_timeout` for Backends slower than 60s](#backend-requests-time-out-after-60s)
 - [ ] [Raise `server.max_request_body_size` for uploads over 4MB](#request-bodies-are-capped-at-4mb-on-both-stacks)
 - [ ] [Raise `server.idle_timeout` or `server.read_header_timeout` for clients that idle long or send headers slowly](#slow-and-idle-client-connections-are-closed)
@@ -224,6 +226,65 @@ logging:
 ```
 
 ## Traffic
+
+### X-Forwarded-Proto and X-Forwarded-Host are set by divisor
+
+**What changed:** since 1.2.0, divisor sets `X-Forwarded-Proto` (`https`
+when it serves TLS, else `http`) and `X-Forwarded-Host` (the client's `Host`)
+on every request, and removes what the client sent for them and for
+`X-Forwarded-Port` and `Forwarded`. Earlier releases set none of them and
+passed all four through as they came. A proxy in front of divisor keeps its
+own values only when its address is in the new `server.trusted_proxies`
+list, which makes it a **trusted proxy**. The list is empty by default.
+
+**Who is affected:** divisor behind a load balancer, Ingress controller or
+CDN that terminates TLS and sends `X-Forwarded-Proto: https`. Divisor's own
+listener is plain HTTP there, so it replaces that value with `http`, and an
+app that redirects plain HTTP to HTTPS (Rails `force_ssl`, Django
+`SECURE_SSL_REDIRECT`) answers every request with a redirect: the site stops
+loading. Also Backends that read `X-Forwarded-Host`, `X-Forwarded-Port` or
+`Forwarded` from a proxy in front of divisor.
+
+**What to do:** list the proxy's addresses, as CIDRs or single addresses,
+before you upgrade:
+
+```yaml
+server:
+  trusted_proxies:
+    - 10.0.0.0/8 # the load balancer's subnet
+```
+
+Name only your proxies: every address in the list may set these headers for
+its requests, so a list as wide as `0.0.0.0/0` lets every client set them.
+The Client IP stays the proxy's address either way. See
+[Configuration](configuration.md#behind-another-proxy).
+
+### Backends receive the client's Host
+
+**What changed:** since 1.2.0, a Backend receives the `Host` the client sent,
+port included (on HTTP/2, the client's `:authority`). Earlier releases
+replaced it with the Backend's address, `host:port` from `backends[].url`. A
+request without a `Host` (HTTP/1.0) still gets the Backend's address, and so
+does every Probe.
+
+**Who is affected:** Backends that expect their own address in `Host`, such
+as a server that picks a virtual host by it, or an app whose host allow-list
+(Django `ALLOWED_HOSTS`) names only that address. Also Middlewares whose
+`OnRequest` read the picked Backend from `Host`: it is no longer in the
+request.
+
+**What to do:** to keep the old `Host`, set:
+
+```yaml
+server:
+  host_header: backend
+```
+
+The client's `Host` then reaches the Backend in `X-Forwarded-Host`. To move to
+the new default instead, add your public hostnames to the app's allow-list
+and keep the Backend's address there for the Probe, or exempt the health path
+from the check. See [Configuration](configuration.md#forwarding) and
+[Middleware](middleware.md#onrequestctx).
 
 ### Backend requests time out after 60s
 

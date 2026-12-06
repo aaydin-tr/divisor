@@ -117,8 +117,9 @@ Hostname: whoami-1
 ```
 
 Each request went to the next Backend in turn. The whole response is whoami
-echoing the request it received, including the `X-Forwarded-For` header
-divisor added with your Client IP.
+echoing the request it received: the `Host` curl sent, the
+`X-Forwarded-Proto` and `X-Forwarded-Host` headers divisor set, and the
+`X-Forwarded-For` header divisor added with your Client IP.
 
 ## 4. Watch the Pool
 

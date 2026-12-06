@@ -72,7 +72,7 @@ func scoreWithOneRequest(b *testing.B, proxyClient proxy.IProxyClient) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Init(&fasthttp.Request{}, &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 40000}, nil)
 	forwardOneAttempt := func(attempt *proxy.Attempt) *proxy.Attempt { attempt.Forward(); return attempt }
-	if err := proxy.NewClientRequestHandler(nil, nil).Serve(ctx, proxyClient, forwardOneAttempt); err != nil || proxyClient.RecentResponseTime() == 0 {
+	if err := proxy.NewClientRequestHandler(proxy.ClientRequestPreparation{}, nil).Serve(ctx, proxyClient, forwardOneAttempt); err != nil || proxyClient.RecentResponseTime() == 0 {
 		b.Fatalf("the scoring request left the Backend unmeasured: %v", err)
 	}
 }

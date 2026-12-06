@@ -181,9 +181,9 @@ with the last failure (502, never 503). All Attempts share one
 is outside both): the first Attempt keeps its Backend's whole `proxy_timeout`
 (`DoTimeout`), a Retry gets what is left (`DoDeadline`), and `RetryAt` returns
 nil with nothing left, so the client gets 504 without another Attempt. A Retry
-(`IProxyClient.PrepareRetry`) rewrites `Host` and the `$incremental` headers
-only while they still hold the failed Attempt's values (a Middleware's own
-survive); each Retry links the Attempt it follows
+(`IProxyClient.PrepareRetry`) rewrites `Host` (only when `Host` is per Attempt:
+`!req.UseHostHeader`, see Proxy Layer) and the `$incremental` headers only while
+they still hold the failed Attempt's values (a Middleware's own survive); each Retry links the Attempt it follows
 (`Attempt.retryLink.failedAttempt`, allocated on the failure path so the first
 Attempt stays one pointer bigger), so the failed ones are listed in order.
 
@@ -191,13 +191,30 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 
 `internal/proxy` handles the actual HTTP proxying, split in two:
 - The client request, once (`ClientRequestHandler`, `client_request.go`; one per process, built by `core.NewBalancer`
-  from `custom_headers` and the Middleware executor; belongs to no Backend): the Access log entry, the once-only
-  preparation (`prepareClientRequest`: hop-by-hop and Connection-nominated headers, trailers, URI credentials,
-  `X-Forwarded-For`, `$remote_addr`/`$time`/`$uuid`), `OnRequest` (after the first Attempt is prepared, so it sees
-  that Backend as `Host`; a Short-circuit or error hands back its Trial request), `OnResponse`, the 502/504/500
+  from a `ClientRequestPreparation` (`custom_headers`, `server.host_header`, `ServesTLS`, the Trusted proxy list)
+  and the Middleware executor; belongs to no Backend): the Access log entry, the once-only
+  preparation (`prepareClientRequest`: hop-by-hop and Connection-nominated headers, trailers, `Host` mode, URI
+  credentials, `X-Forwarded-For`, the Forwarding headers, `$remote_addr`/`$time`/`$uuid`), `OnRequest` (after the
+  first Attempt is prepared; a Short-circuit or error hands back its Trial request), `OnResponse`, the 502/504/500
   answer, the Streamed response hand-over, and the answered-request metrics under the last Attempt's Backend
+- `Host` (ADR 0013): `prepareClientRequest` sets `req.UseHostHeader` (fasthttp writes the Host header, else the
+  URI's host) when the client sent a `Host` under `server.host_header: client` (the default), or when a
+  `custom_headers` key names `Host` (`customHeadersSetHost`); then `Host` is once per client request. Otherwise it is
+  per Attempt: `PrepareAttempt`/`PrepareRetry` set the URI's host to the Backend address only while
+  `!req.UseHostHeader` (`backend`, or a request without `Host`). Under `client`, `runOnRequest` snapshots the URI's
+  host and, after `OnRequest`, `sendTheHostOnRequestSet` copies a changed one into the Host header and recomputes
+  `UseHostHeader`, so `Request.SetHost` and `Header.SetHost` both reach the Backend; under `backend` (no custom
+  `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` and always send the Backend address
+- Forwarding headers (`setForwardingHeaders`, after `appendForwardedFor`, before custom headers so those win):
+  from a peer that is not a Trusted proxy, every line of `X-Forwarded-Proto`, `X-Forwarded-Host`,
+  `X-Forwarded-Port` and `Forwarded` (`forwardingHeaders`) is deleted, then `X-Forwarded-Proto` is set to the
+  startup constant (`https` iff `config.Server.ServesTLS()`, never `ctx.IsTLS()`: the HTTP/2 adapter's ctx has no
+  TLS conn) and `X-Forwarded-Host` to the client's Host header (skipped when empty). From a Trusted proxy
+  (`isTrustedProxy(ctx.RemoteIP())`, `pkg/trustedproxy`; an empty list returns before touching the address) all four
+  pass byte for byte and divisor sets each of its two only when no line of it has a value (`sentWithAValue`). The Client IP stays the TCP
+  peer (F7 changes that)
 - One Attempt at one Backend (`Attempt`, `attempt.go`, through `IProxyClient.PrepareAttempt`/`ForwardAttempt`):
-  count the request and consume its Request sequence number, set `Host` and `$incremental`, forward, record the
+  count the request and consume its Request sequence number, set `$incremental` (and `Host` when per Attempt), forward, record the
   Score, count a failure by reason. `ForwardAttempts` (`core`'s Attempt loop) runs them; the first Attempt
   shares the Middleware context's allocation (`clientRequestState`), so the success path allocates as before.
   `Attempt.EndedInConnectionFailure()` is the Retry's condition (`classifyBackendFailure`: the pinned dialer marks
@@ -216,7 +233,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   connections (`HostClient.CloseIdleConnections`, never those in use; ADR 0011); a timeout closes nothing
 - `ProxyClient` wraps `fasthttp.HostClient` for each backend
 - Removes hop-by-hop headers (Connection, Keep-Alive, etc.)
-- Sets `X-Forwarded-For` header with client IP
+- Appends the Client IP to `X-Forwarded-For` (a chain, not a Forwarding header)
 - Forwards headers as the client sent them: no default `Content-Type` or `User-Agent`; URI userinfo becomes `Authorization: Basic` in `prepareClientRequest` (a client Authorization header wins)
 - Supports custom headers with special variables: `$remote_addr`, `$time`, `$uuid`, `$incremental`
 - Tracks metrics: total requests, average response time, last use time, Pending requests (an open stream counts until it ends) for `/stats`;
@@ -265,6 +282,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 - Weighted round-robin with a single Backend stays `w-round-robin` (its unset `weight` defaults to 1), so a Reload can cross one Backend in either direction
 - Under w-round-robin, a Backend `weight` above 1000 once divided by the gcd of every configured weight is a startup error naming the Backend's index (that bounds its slots under any Alive subset); other Balancers ignore `weight`, so it is not bounded there
 - w-round-robin gives each Alive Backend weight/gcd slots (gcd over the Alive weights), so every Join/Leave rebuilds every Backend's slots
+- `server.host_header` (`client` | `backend`, default `client`, `HostHeaderClient`/`HostHeaderBackend`; any other value is `ErrInvalidHostHeader`) and `server.trusted_proxies` (list of CIDRs or bare IPv4/IPv6 addresses, default empty = trusts nobody), both restart-only (ADR 0013). `prepareServer` parses the list into `Server.TrustedProxyList` (`yaml:"-"`, `trustedproxy.Parse`; `PlanReload` compares the strings): a CIDR with host bits set is masked, an IPv4-mapped entry matches as the IPv4 range it names; an empty string, hostname, port, brackets, zone, range or surrounding whitespace is a startup error naming the entry's index (`trustedproxy.ErrInvalidEntry`). `Server.ServesTLS()` (cert_file and key_file both set) decides `X-Forwarded-Proto` once at startup. The Helm chart and the Kubernetes example set neither key
 - `PlanReload(running, newYAML)` is the pure Reload classifier (ADR 0006): it
   parses and prepares the new config, rejects it as invalid
   (`ErrReloadInvalidConfig`) or for changed restart-only keys
@@ -498,7 +516,15 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
   on HTTP/1.1 and HTTP/2: until the Probe marks it Down only a request that took a dead pooled
   connection fails (a 502, GETs and POSTs together within `maxFailedRequestsAfterAKill`), and no request is served
   twice (the Echo backend's `/counters/all`); with `ScenarioSpec.DisableRetry` the killed
-  Backend's third gets 502, and `TestUnreachableBackendGets502` kills every Backend.)
+  Backend's third gets 502, and `TestUnreachableBackendGets502` kills every Backend;
+  the Forwarding headers — `forwarding_test.go`, asserting the Echo backend's echoed `host`
+  (the `Host` it received; `Scenario.Request` sends a `Host` entry of its headers as the request's
+  Host): with TLS at the edge a public hostname arrives as `Host` and `X-Forwarded-Host` with
+  `X-Forwarded-Proto: https`, a client's Forwarding headers replaced by divisor's two; behind a Trusted
+  proxy (`ScenarioSpec.TrustTheScenarioNetwork` lists the Scenario network's subnets in
+  `server.trusted_proxies`; published ports hand divisor a peer inside it, which the test checks
+  first) the client's pass through and a missing `X-Forwarded-Proto` is divisor's `http`;
+  `ScenarioSpec.HostHeader: backend` sends the Echo backend its own address as `Host`.)
 
 ## Agent skills
 

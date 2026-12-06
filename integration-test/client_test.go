@@ -24,6 +24,7 @@ import (
 // silently, so drift shows up only as zero-valued assertions.
 type EchoResp struct {
 	Backend       string              `json:"backend"`
+	Host          string              `json:"host"`
 	Method        string              `json:"method"`
 	Path          string              `json:"path"`
 	RawQuery      string              `json:"raw_query"`
@@ -93,6 +94,11 @@ func (s *Scenario) Request(method, path string, body io.Reader, hdr http.Header)
 		return nil, err
 	}
 	for k, vals := range hdr {
+		// Go's client sends req.Host and drops a Host header entry.
+		if http.CanonicalHeaderKey(k) == "Host" {
+			req.Host = vals[0]
+			continue
+		}
 		for _, v := range vals {
 			req.Header.Add(k, v)
 		}

@@ -66,11 +66,17 @@ func NewBalancer(cfg *config.Config, middlewareExecutor *middleware.Executor, pr
 		return nil
 	}
 
+	clientRequestPreparation := proxy.ClientRequestPreparation{
+		CustomHeaders:            cfg.CustomHeaders,
+		SendBackendAddressAsHost: cfg.Server.HostHeader == config.HostHeaderBackend,
+		ServesTLS:                cfg.Server.ServesTLS(),
+		TrustedProxies:           cfg.Server.TrustedProxyList,
+	}
 	poolAndBalancer := &loadBalancer{
 		newBackendProxy: func(backendConfig *config.Backend) proxy.IProxyClient {
 			return proxyFunc(backendConfig, cfg.CustomHeaders)
 		},
-		clientRequestHandler: proxy.NewClientRequestHandler(cfg.CustomHeaders, middlewareExecutor),
+		clientRequestHandler: proxy.NewClientRequestHandler(clientRequestPreparation, middlewareExecutor),
 		retryDisabled:        cfg.Server.DisableRetry,
 		proxyTimeout:         cfg.Server.ProxyTimeout,
 	}

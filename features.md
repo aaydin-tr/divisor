@@ -19,7 +19,7 @@ High
 - [x] [F1a — Retry on another Backend when the connection fails](#f1a)
 - [x] [F1c — A shorter default Probe interval](#f1c)
 - [ ] [F2 — TLS certificate reload without a restart](#f2)
-- [ ] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
+- [x] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
 - [x] [F4 — Request metrics: status codes and latency](#f4)
 - [x] [F5 — A load-aware least-response-time](#f5)
 - [ ] [F6 — One Backend per DNS record](#f6)
@@ -63,7 +63,9 @@ matters; this says what comes first, and why.
    retry's effect can be measured. Then F1a.
 3. **Small and independent, at any time:** [F2](#f2).
 4. **One release together:** [F3](#f3) and [F7](#f7), which share the
-   `trusted_proxies` list. Then [F8a](#f8a), which builds on F7's Client IP.
+   `trusted_proxies` list. F3 is implemented (2026-12-06, with the list);
+   F7 is next, before that release ships. Then [F8a](#f8a), which builds on
+   F7's Client IP.
 5. **Kubernetes:** [F6](#f6) after F1a, with [F9](#f9) in the same change to
    the chart.
 6. **Streams:** end open streams when the drain begins
@@ -468,6 +470,20 @@ and the half-written pair are added.
 Reviewed 2026-11-13: kept at High and widened. Forwarding the client's `Host`
 becomes the main part and the default, and the `trusted_proxies` list moves
 here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
+Implemented 2026-12-06 (`.scratch/forwarding-headers/`) for 1.2.0, as
+[ADR 0013](development/adr/0013-forward-the-clients-host-and-own-the-forwarding-headers.md)
+decided. Pinned while building (fasthttp v1.81.0): `Request.SetHost` changes
+the URI's host only, and fasthttp writes the URI's host unless
+`UseHostHeader` is set, so the two setters differ; divisor reconciles them
+after `OnRequest` under `host_header: client`, and both reach the Backend. A
+`custom_headers` mapping of `Host` wins under both values and on a request
+without a `Host`. A Trusted proxy's `X-Forwarded-Proto` or `X-Forwarded-Host`
+counts as sent when any of its lines has a value (then every line passes);
+only empty lines count as not sent. Hot-path A/B of the Release
+benchmark's Throughput Workload (2026-12-06, default empty list, 12 turns
+each): 33,418 vs 33,744 req/s on main (-1%, within the 3-5% turn spread but
+consistent across blocks), p50/p99 unchanged; the cost of setting the two
+headers and deleting the four on every request, not of the trust check.
 
 - **Gap:** divisor replaces `Host` with the Backend address
   ([internal/proxy/proxy.go:278](internal/proxy/proxy.go#L278)) and sets
@@ -590,12 +606,14 @@ here from [F7](#f7) (both decided). `Forwarded` (RFC 7239) is cut.
   `Header.SetHost` behave once `UseHostHeader` is on. Pin with a test what a
   Middleware reads and what its change puts on the wire, before
   docs/middleware.md promises it.
-- **Docs** (the condition for changing 1.0 behavior): docs/configuration.md
-  (what divisor forwards, the upgrade note for a load balancer that
-  terminates TLS, a host allow-list and the Probe's `Host`),
-  docs/middleware.md:121-124 (what `OnRequest` sees), the release notes, and
-  the [FD1](#fd1) line goes. A list that is too wide is a warning for
-  [FD2](#fd2).
+- **Docs** (done 2026-12-06, the condition for changing 1.0 behavior):
+  docs/configuration.md's Forwarding section (what divisor forwards, the
+  upgrade note for a load balancer that terminates TLS first, a host
+  allow-list and the Probe's `Host`, the too-wide-list warning, the Client IP
+  still the TCP peer), docs/middleware.md (what `OnRequest` sees),
+  docs/deployment/kubernetes.md (an Ingress or load balancer in front), and
+  docs/migration-1.0.md (both behavior changes). The [FD1](#fd1) line is gone
+  from its shape; the too-wide list stays a line for [FD2](#fd2).
 
 <a id="f4"></a>
 ### F4. Request metrics: status codes and latency
@@ -1677,8 +1695,6 @@ file: about half a day, and it is the only item that helps users today.
       and [FD4](#fd4)'s way of deploying.
     - Certificate rotation needs a restart ([F2](#f2)): restart from the
       renewal hook.
-    - `Host` rewritten and no `X-Forwarded-Proto` ([F3](#f3)): a Middleware
-      that sets the header.
     - No metrics by status code ([F4](#f4)): alert from the Access log.
     - Balancing per pod needs a StatefulSet ([F6](#f6)).
     - Behind a proxy the Client IP is that proxy, and `max_conns_per_ip`
@@ -1726,10 +1742,10 @@ reference.
     (`os/exec`, `net`, files), so a Middleware file deserves the same
     protection as the binary and the config.
   - TLS: `tls_min_version`.
-  - Forged headers: today a client-sent `X-Forwarded-Proto` or
-    `X-Forwarded-Host` reaches the Backend ([F3](#f3)). After F3 and
-    [F7](#f7), a `trusted_proxies` list that is too wide lets a client
-    choose its `client_ip` and its ip-hash Backend.
+  - Forged headers: since [F3](#f3), a `trusted_proxies` list that is too
+    wide lets a client set the Forwarding headers (docs/configuration.md
+    warns). After [F7](#f7), it also lets a client choose its `client_ip`
+    and its ip-hash Backend.
   - Memory: large responses ([F19](#f19)).
 - **Changed from the old shape, and why:**
   - "Client timeouts (the defaults are unlimited)" was out of date.

@@ -50,5 +50,7 @@ server:
   dns_cache_duration: 60s # How long a resolved Backend IP is reused, by the proxy and by Probes. Set a few seconds when Backend IPs churn, e.g. Kubernetes pods. 0 means the default; negative is a startup error. Default: 60 seconds
   disable_keepalive: false # Close each client connection after its first response. Default: false
   disable_response_batching: false # Turn off response batching: on 2 CPUs or fewer (GOMAXPROCS of 2 or less, which a CPU limit of 2 or less also gives) divisor sends the responses that are ready at the same time together, for more requests per second. Never used on 3 CPUs or more. HTTP/1.1 path only. Default: false
+  host_header: client # The Host a Backend receives: client (the Host the client sent) or backend (the Backend's address). Health checks always send the Backend's address. Default: client
+  trusted_proxies: [] # CIDRs or IP addresses of the proxies in front of divisor; a request from one keeps its X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Port and Forwarded headers. Default: empty (trusts nobody)
   http2: # HTTP/2 server tuning. HTTP/2 path only; idle HTTP/2 connections follow idle_timeout
     max_concurrent_streams: 250 # Max concurrent streams a client may open per HTTP/2 connection. 0 or negative means the default; above 2147483647 is a startup error. Default: 250

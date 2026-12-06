@@ -23,7 +23,7 @@
 //	                          its client (divisor) closes it before the last frame
 //	GET  /bytes?size=N&seed=S -> N pseudo-random bytes (ChaCha8 keyed by S) with a
 //	                          Content-Length, X-Body-Seed: S and X-Body-Sha256: their hex SHA-256
-//	*    /*                -> echo JSON, with query knobs:
+//	*    /*                -> echo JSON (Host and the headers as received), with query knobs:
 //	     delay=<dur>            sleep before responding
 //	     status=<code>          respond with this status code
 //	     fail_key=K&fail_times=N  hijack-close the connection for the first N
@@ -53,6 +53,7 @@ const maxInlineBody = 64 * 1024
 
 type echoResponse struct {
 	Backend       string              `json:"backend"`
+	Host          string              `json:"host"`
 	Method        string              `json:"method"`
 	Path          string              `json:"path"`
 	RawQuery      string              `json:"raw_query"`
@@ -232,6 +233,7 @@ func (s *server) handleEcho(w http.ResponseWriter, r *http.Request) {
 	sum := sha256.Sum256(body)
 	resp := echoResponse{
 		Backend:       s.id,
+		Host:          r.Host,
 		Method:        r.Method,
 		Path:          r.URL.Path,
 		RawQuery:      r.URL.RawQuery,

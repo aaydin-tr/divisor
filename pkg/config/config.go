@@ -17,6 +17,7 @@ import (
 	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/pkg/helper"
 	"github.com/aaydin-tr/divisor/pkg/http"
+	"github.com/aaydin-tr/divisor/pkg/trustedproxy"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/yaml.v3"
@@ -29,6 +30,7 @@ var (
 	ErrBackendWeightTooLarge            = fmt.Errorf("weight must not exceed %d", MaxBackendWeight)
 	ErrHttp2WithoutTls                  = errors.New("The HTTP/2 connection can be only established if the server is using TLS. Please provide cert and key file")
 	ErrInvalidHttpVersion               = errors.New("server.http_version must be http1 or http2")
+	ErrInvalidHostHeader                = errors.New("server.host_header must be client or backend")
 	ErrConfigFileEmpty                  = errors.New("Config file is empty")
 	ErrInvalidTLSKeyPair                = errors.New("cert_file/key_file could not be loaded as a TLS key pair")
 	ErrCertFileWithoutKeyFile           = errors.New("server.cert_file is set but server.key_file is missing, TLS needs both")
@@ -116,6 +118,10 @@ const (
 
 	Http1 = "http1.1"
 	Http2 = "http2"
+
+	// server.host_header: the Host a Backend receives (ADR 0013).
+	HostHeaderClient  = "client"
+	HostHeaderBackend = "backend"
 
 	LoggingFormatJSON    = "json"
 	LoggingFormatConsole = "console"
@@ -205,6 +211,15 @@ type Server struct {
 	// Opt-in for 1.0 (ADR 0007); see CONTEXT.md, Streamed response.
 	Streaming         bool          `yaml:"streaming"`
 	StreamIdleTimeout time.Duration `yaml:"stream_idle_timeout"`
+
+	HostHeader       string            `yaml:"host_header"`
+	TrustedProxies   []string          `yaml:"trusted_proxies"`
+	TrustedProxyList trustedproxy.List `yaml:"-"`
+}
+
+// ServesTLS is divisor started with a certificate; a certificate reload (ADR 0012) does not change it.
+func (s *Server) ServesTLS() bool {
+	return s.CertFile != "" && s.KeyFile != ""
 }
 
 // TLSMinVersionValue maps the validated tls_min_version onto crypto/tls
@@ -250,7 +265,7 @@ func listenAddress(host, port string) string {
 
 func (c *Config) GetURL() string {
 	schema := "http"
-	if c.Server.KeyFile != "" && c.Server.CertFile != "" {
+	if c.Server.ServesTLS() {
 		schema = "https"
 	}
 	return schema + "://" + c.GetAddr()
@@ -512,6 +527,20 @@ func (s *Server) prepareServer() error {
 	if s.HttpVersion == Http2 && (s.CertFile == "" || s.KeyFile == "") {
 		return ErrHttp2WithoutTls
 	}
+
+	switch s.HostHeader {
+	case "":
+		s.HostHeader = HostHeaderClient
+	case HostHeaderClient, HostHeaderBackend:
+	default:
+		return fmt.Errorf("%w, got %q", ErrInvalidHostHeader, s.HostHeader)
+	}
+
+	trustedProxyList, err := trustedproxy.Parse(s.TrustedProxies)
+	if err != nil {
+		return fmt.Errorf("server.trusted_proxies: %w", err)
+	}
+	s.TrustedProxyList = trustedProxyList
 
 	if err := s.prepareTLS(); err != nil {
 		return err
