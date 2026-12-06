@@ -207,7 +207,8 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` and always send the Backend address
 - Forwarding headers (`setForwardingHeaders`, after `appendForwardedFor`, before custom headers so those win):
   from a peer that is not a Trusted proxy, every line of `X-Forwarded-Proto`, `X-Forwarded-Host`,
-  `X-Forwarded-Port` and `Forwarded` (`forwardingHeaders`) is deleted, then `X-Forwarded-Proto` is set to the
+  `X-Forwarded-Port` and `Forwarded` (`forwardingHeaders`) is deleted, underscore spellings too
+  (`deleteForwardingHeadersSpelledWithUnderscores`: a CGI-style Backend reads `X_Forwarded_Proto` as the same), then `X-Forwarded-Proto` is set to the
   startup constant (`https` iff `config.Server.ServesTLS()`, never `ctx.IsTLS()`: the HTTP/2 adapter's ctx has no
   TLS conn) and `X-Forwarded-Host` to the client's Host header (skipped when empty). From a Trusted proxy
   (`isTrustedProxy(ctx.RemoteIP())`, `pkg/trustedproxy`; an empty list returns before touching the address) all four

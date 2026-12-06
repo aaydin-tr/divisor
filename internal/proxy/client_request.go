@@ -156,13 +156,16 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, firstBackend IPro
 	return serverErr
 }
 
+// The snapshot of the URI's host stays on the stack up to this length; a longer host allocates.
+const hostSnapshotStackBytes = 64
+
 func (c *ClientRequestHandler) runOnRequest(middlewareContext *middleware.Context, req *fasthttp.Request) error {
 	// Under host_header: backend, Host is the Attempt's Backend address and OnRequest keeps 1.x's contract, unless a
 	// custom header sets Host.
 	if hostIsPerAttempt(req) && c.preparation.SendBackendAddressAsHost {
 		return c.middlewareExecutor.RunOnRequest(middlewareContext)
 	}
-	var hostBuffer [64]byte
+	var hostBuffer [hostSnapshotStackBytes]byte
 	uriHostBeforeOnRequest := append(hostBuffer[:0], req.URI().Host()...)
 	err := c.middlewareExecutor.RunOnRequest(middlewareContext)
 	sendTheHostOnRequestSet(req, uriHostBeforeOnRequest)
@@ -229,13 +232,65 @@ func (c *ClientRequestHandler) setForwardingHeaders(req *fasthttp.Request, peerI
 		for _, forwardingHeader := range forwardingHeaders {
 			req.Header.DelBytes(forwardingHeader)
 		}
+		deleteForwardingHeadersSpelledWithUnderscores(&req.Header)
 	}
-	if !peerIsTrustedProxy || !sentWithAValue(&req.Header, xForwardedProto) {
-		req.Header.SetBytesKV(xForwardedProto, c.forwardedProto)
+	setUnlessATrustedProxySentIt(&req.Header, xForwardedProto, c.forwardedProto, peerIsTrustedProxy)
+	if clientHost := req.Header.Host(); len(clientHost) > 0 {
+		setUnlessATrustedProxySentIt(&req.Header, xForwardedHost, clientHost, peerIsTrustedProxy)
 	}
-	if clientHost := req.Header.Host(); len(clientHost) > 0 && (!peerIsTrustedProxy || !sentWithAValue(&req.Header, xForwardedHost)) {
-		req.Header.SetBytesKV(xForwardedHost, clientHost)
+}
+
+func setUnlessATrustedProxySentIt(header *fasthttp.RequestHeader, headerName, divisorsValue []byte, peerIsTrustedProxy bool) {
+	if !peerIsTrustedProxy || !sentWithAValue(header, headerName) {
+		header.SetBytesKV(headerName, divisorsValue)
 	}
+}
+
+// A CGI-style Backend reads X_Forwarded_Proto as X-Forwarded-Proto, so a client's underscore spelling goes too.
+func deleteForwardingHeadersSpelledWithUnderscores(header *fasthttp.RequestHeader) {
+	var spelledWithUnderscores [][]byte
+	for headerName := range header.All() {
+		if isAForwardingHeaderSpelledWithUnderscores(headerName) {
+			spelledWithUnderscores = append(spelledWithUnderscores, bytes.Clone(headerName))
+		}
+	}
+	for _, headerName := range spelledWithUnderscores {
+		header.DelBytes(headerName)
+	}
+}
+
+func isAForwardingHeaderSpelledWithUnderscores(headerName []byte) bool {
+	if bytes.IndexByte(headerName, '_') < 0 {
+		return false
+	}
+	for _, forwardingHeader := range forwardingHeaders {
+		if equalFoldReadingUnderscoreAsHyphen(headerName, forwardingHeader) {
+			return true
+		}
+	}
+	return false
+}
+
+func equalFoldReadingUnderscoreAsHyphen(headerName, canonicalName []byte) bool {
+	if len(headerName) != len(canonicalName) {
+		return false
+	}
+	for i, nameByte := range headerName {
+		if nameByte == '_' {
+			nameByte = '-'
+		}
+		if asciiLower(nameByte) != asciiLower(canonicalName[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + 'a' - 'A'
+	}
+	return b
 }
 
 func sentWithAValue(header *fasthttp.RequestHeader, headerName []byte) bool {

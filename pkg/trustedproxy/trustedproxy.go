@@ -60,7 +60,7 @@ func (l List) IsEmpty() bool {
 
 // Contains reports whether peer is a Trusted proxy; an IPv4-mapped IPv6 peer matches the IPv4 entries.
 func (l List) Contains(peer netip.Addr) bool {
-	if len(l.ranges) == 0 {
+	if l.IsEmpty() {
 		return false
 	}
 	peer = peer.Unmap()

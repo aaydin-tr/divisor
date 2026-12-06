@@ -252,6 +252,12 @@ func TestClientSentForwardingHeadersNeverReachTheBackend(t *testing.T) {
 			"Forwarded":         {"for=203.0.113.9", "proto=https"},
 			"X-Forwarded-For":   {"203.0.113.9"},
 		},
+		"spelled with underscores, which CGI-style Backends read as the same header": {
+			"X_Forwarded_Proto": {"https"},
+			"X-Forwarded_host":  {"evil.example"},
+			"x_FORWARDED-port":  {"443"},
+			"X-Forwarded-For":   {"203.0.113.9"},
+		},
 	}
 	for name, clientHeaders := range sentByTheClient {
 		t.Run(name, func(t *testing.T) {
@@ -266,6 +272,12 @@ func TestClientSentForwardingHeadersNeverReachTheBackend(t *testing.T) {
 				assert.Empty(t, received.header.Values("X-Forwarded-Port"))
 				assert.Empty(t, received.header.Values("Forwarded"))
 				assert.Equal(t, []string{"203.0.113.9, 127.0.0.1"}, received.header.Values("X-Forwarded-For"), "a client's chain is appended to, as before")
+				for receivedName := range received.header {
+					if strings.Contains(receivedName, "_") {
+						assert.NotContains(t, []string{"X-FORWARDED-PROTO", "X-FORWARDED-HOST", "X-FORWARDED-PORT"},
+							strings.ToUpper(strings.ReplaceAll(receivedName, "_", "-")), receivedName)
+					}
+				}
 			})
 		})
 	}
@@ -411,6 +423,10 @@ func TestATrustedProxysForwardingHeadersReachTheBackendByteForByte(t *testing.T)
 		"an empty line before a non-empty one": {
 			"X-Forwarded-Proto": {"", "https"},
 			"X-Forwarded-Host":  {"", "public.example"},
+		},
+		"spelled with underscores": {
+			"X_Forwarded_Proto": {"https"},
+			"X-Forwarded_host":  {"public.example"},
 		},
 	}
 	for name, proxyHeaders := range sentByTheTrustedProxy {

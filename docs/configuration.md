@@ -185,7 +185,9 @@ its own address. `server.host_header: backend` brings the old `Host` back.
   learn the hostname. Not set on a request without a `Host`.
 - **`X-Forwarded-Port` and `Forwarded`**: never set by divisor.
 - **What the client sent for these four is removed**, every line of each,
-  also when the client names them in its `Connection` header. A client cannot
+  also when the client names them in its `Connection` header, and also when
+  it spells them with underscores (`X_Forwarded_Proto`), which some Backends
+  (CGI, PHP, Python WSGI, Ruby Rack) read as the same header. A client cannot
   make a Backend believe a plain request was HTTPS, or put its own hostname in
   the links and redirects the Backend builds. A trusted proxy's are kept: see
   below.
