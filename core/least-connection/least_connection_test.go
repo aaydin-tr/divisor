@@ -111,3 +111,21 @@ func TestLeastConnectionPickUntriedPicksFewestPendingAmongTheUntried(t *testing.
 		assert.Same(t, sameAddress, lc.PickUntried(nil, []*pool.Backend{tried}))
 	})
 }
+
+// Equally loaded, a refusing Backend must keep getting only its own turns: a Retry's pick never moves Pick's tie-break.
+func TestLeastConnectionPickUntriedLeavesPicksTieBreakAlone(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	lc := New(nil)
+	mocks.JoinAll(lc, backends)
+	refusing := backends[1]
+
+	seen := map[*pool.Backend]int{}
+	for range 10 {
+		picked := lc.Pick(nil)
+		seen[picked]++
+		if picked == refusing {
+			assert.Same(t, backends[0], lc.PickUntried(nil, []*pool.Backend{picked}))
+		}
+	}
+	assert.Equal(t, map[*pool.Backend]int{backends[0]: 5, backends[1]: 5}, seen)
+}

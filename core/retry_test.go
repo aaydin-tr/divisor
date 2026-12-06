@@ -734,15 +734,15 @@ func TestARetriedRequestWritesOneAccessLogLineNamingTheAnsweringBackend(t *testi
 func TestAccessLogListsEveryFailedBackendInAttemptOrder(t *testing.T) {
 	firstRefused, secondRefused, thirdRefused := refusedAddress(t), refusedAddress(t), refusedAddress(t)
 	answering := newRecordingBackend(t)
-	// round-robin's first request takes Backend 1, then its Retries take turns over the untried ones: 0, then 2.
+	// round-robin's first request takes Backend 1, then its Retries take their own turns over the untried ones: 2, then 0.
 	tests := []struct {
 		name                   string
 		addresses              []string
 		wantStatus             int
 		wantLastAttemptBackend string
 	}{
-		{"answered on the third Attempt", []string{firstRefused, secondRefused, answering.address()}, fasthttp.StatusOK, answering.address()},
-		{"every Attempt failed", []string{firstRefused, secondRefused, thirdRefused}, fasthttp.StatusBadGateway, thirdRefused},
+		{"answered on the third Attempt", []string{answering.address(), firstRefused, secondRefused}, fasthttp.StatusOK, answering.address()},
+		{"every Attempt failed", []string{thirdRefused, firstRefused, secondRefused}, fasthttp.StatusBadGateway, thirdRefused},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -758,7 +758,7 @@ func TestAccessLogListsEveryFailedBackendInAttemptOrder(t *testing.T) {
 			line := accessLog.All()[0].ContextMap()
 			assert.Equal(t, tt.wantLastAttemptBackend, line["backend"])
 			assert.Equal(t, uint64(1), line["request_seq"], "the last Attempt's Request sequence number at its Backend")
-			assert.Equal(t, []any{secondRefused, firstRefused}, line["failed_backends"], "the earlier failed Attempts, in Attempt order")
+			assert.Equal(t, []any{firstRefused, secondRefused}, line["failed_backends"], "the earlier failed Attempts, in Attempt order")
 			assert.Equal(t, int64(tt.wantStatus), line["status"])
 		})
 	}

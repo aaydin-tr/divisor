@@ -154,3 +154,23 @@ func TestWeightedRoundRobinPickUntriedTellsApartBackendsSharingAnAddress(t *test
 		assert.Same(t, sameAddress, wrr.PickUntried(nil, []*pool.Backend{tried}))
 	}
 }
+
+// A refusing Backend must keep getting only its weight's share: a Retry's pick never moves Pick's turn.
+func TestWeightedRoundRobinPickUntriedLeavesPicksTurnAlone(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	wrr := New(nil)
+	for _, b := range backends {
+		wrr.Join(b)
+	}
+	refusing := backends[1]
+
+	seen := map[*pool.Backend]int{}
+	for range 40 {
+		picked := wrr.Pick(nil)
+		seen[picked]++
+		if picked == refusing {
+			assert.Equal(t, backends[0], wrr.PickUntried(nil, []*pool.Backend{picked}))
+		}
+	}
+	assert.Equal(t, map[*pool.Backend]int{backends[0]: 20, backends[1]: 20}, seen)
+}

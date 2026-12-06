@@ -72,3 +72,23 @@ func TestRoundRobinPickUntriedTellsApartBackendsSharingAnAddress(t *testing.T) {
 		assert.Same(t, sameAddress, rr.PickUntried(nil, []*pool.Backend{tried}))
 	}
 }
+
+// A refusing Backend must keep getting only its own turns: a Retry's pick never moves Pick's turn.
+func TestRoundRobinPickUntriedLeavesPicksTurnAlone(t *testing.T) {
+	backends := mocks.NewBackends(2)
+	rr := New(nil)
+	for _, b := range backends {
+		rr.Join(b)
+	}
+	refusing := backends[1]
+
+	var picks []*pool.Backend
+	for range 6 {
+		picked := rr.Pick(nil)
+		picks = append(picks, picked)
+		if picked == refusing {
+			assert.Equal(t, backends[0], rr.PickUntried(nil, []*pool.Backend{picked}))
+		}
+	}
+	assert.Equal(t, []*pool.Backend{backends[1], backends[0], backends[1], backends[0], backends[1], backends[0]}, picks)
+}
