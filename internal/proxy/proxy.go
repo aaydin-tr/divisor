@@ -7,7 +7,6 @@ import (
 	"math"
 	"net"
 	"net/url"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +27,9 @@ type IProxyClient interface {
 	// PrepareAttempt counts a request routed to the Backend and sets the request's Host and $incremental headers
 	// for it, returning the request's Request sequence number at the Backend.
 	PrepareAttempt(req *fasthttp.Request) (requestSequenceNumber uint64)
+	// PrepareRetry is PrepareAttempt for a Retry: it rewrites Host and $incremental headers only while they still
+	// hold the failed Attempt's values, so a Middleware's own survive.
+	PrepareRetry(req *fasthttp.Request, failedBackendAddress string, failedRequestSequenceNumber uint64) (requestSequenceNumber uint64)
 	// ForwardAttempt sends a prepared request to the Backend and records the Backend's Score. A zero deadline gives
 	// it the Backend's whole proxy_timeout from now.
 	ForwardAttempt(req *fasthttp.Request, res *fasthttp.Response, attemptStartedAt, deadline time.Time) AttemptOutcome
@@ -217,15 +219,6 @@ func (h *ProxyClient) storeRecentResTime(micros float64) {
 			return
 		}
 	}
-}
-
-func (h *ProxyClient) PrepareAttempt(req *fasthttp.Request) uint64 {
-	requestSequenceNumber := atomic.AddUint64(h.totalRequestCount, 1)
-	req.SetHostBytes(h.addrB)
-	for _, header := range h.incrementalHeaders {
-		req.Header.Set(header, strconv.FormatUint(requestSequenceNumber, 10))
-	}
-	return requestSequenceNumber
 }
 
 // Left in the URI, userinfo replaces the client's Authorization header when

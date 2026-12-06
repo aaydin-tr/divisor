@@ -286,7 +286,7 @@ Backend that got no response from it, by `reason`:
 | `connect` | A Connection failure: divisor could not open a connection, because the Backend refused it, reset it while it was being opened, or did not accept it within 3 seconds. No part of the request reached the Backend | The answer of a [Retry](configuration.md#retry) on another Backend; `502` when no Backend it tried could be connected to, none was left to try, or the Retry is off; `504` when `server.proxy_timeout` ran out before a Retry |
 | `timeout` | `server.proxy_timeout` expired before the Backend's response was in, connecting included | `504` |
 | `no_free_connection` | All the Backend's `backends[].max_conn` connections stayed busy for `backends[].max_conn_timeout` (when `server.proxy_timeout` expires first, it is a `timeout`): raise `max_conn` or add capacity | `502` |
-| `other` | Every other failure, such as a connection closed or reset before the response (a Backend stopping with a request on it, also when divisor then could not connect to it to send a `GET` again, a Repeat), or a malformed response | `502` |
+| `other` | Every other failure, such as divisor itself running out of open files, sockets or local ports while connecting, a connection closed or reset before the response (a Backend stopping with a request on it, also when divisor then could not connect to it to send a `GET` again, a Repeat), or a malformed response | `502` |
 
 - A Backend that answers, even with a `5xx`, is not a failure: that answer is
   in `divisor_requests_total` under its own `code`.

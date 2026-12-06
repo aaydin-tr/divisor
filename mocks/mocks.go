@@ -39,6 +39,10 @@ func (m *MockProxy) PrepareAttempt(*fasthttp.Request) uint64 {
 	return m.requestCount.Add(1)
 }
 
+func (m *MockProxy) PrepareRetry(*fasthttp.Request, string, uint64) uint64 {
+	return m.requestCount.Add(1)
+}
+
 func (m *MockProxy) ForwardAttempt(*fasthttp.Request, *fasthttp.Response, time.Time, time.Time) proxy.AttemptOutcome {
 	m.IsCalled = true
 	m.scoreExpired.Store(false)

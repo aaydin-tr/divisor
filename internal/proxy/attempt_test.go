@@ -46,7 +46,7 @@ func TestAnAttemptReportsWhetherItEndedInAConnectionFailure(t *testing.T) {
 				req.SetRequestURI("http://" + test.backend.Addr + "/")
 				req.Header.SetMethod(fasthttp.MethodPost)
 
-				attempt := prepareAttempt(test.backend.ProxyClient, req, res, time.Now())
+				attempt := prepareAttempt(test.backend.ProxyClient, req, res)
 				attempt.Forward()
 
 				assert.Equal(t, test.endedInConnectionFailure, attempt.EndedInConnectionFailure())

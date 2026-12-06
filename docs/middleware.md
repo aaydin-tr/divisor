@@ -120,8 +120,8 @@ more entries, including `file` Middlewares and a disabled one.
 
 Runs once per request, before the Backend is asked. The Backend is already
 picked, and `ctx.Request` is the request as divisor will forward it:
-hop-by-hop headers removed, `Host` set to the Backend's address, the Client IP appended to
-`X-Forwarded-For`, `custom_headers` applied. The request body is complete
+hop-by-hop headers removed, `Host` set to the Backend's address, the Client
+IP appended to `X-Forwarded-For`, `custom_headers` applied. The request body is complete
 (`ctx.Request.Body()`): requests are buffered, never streamed. Header names
 are normalized, so `ctx.Request.Header.Peek("X-Api-Key")` matches whatever
 case the client sent. Whatever you change is what the Backend receives.
@@ -270,6 +270,9 @@ tries:
   `ctx.Request.SetHost("...")`; `ctx.Request.Header.SetHost` does not reach
   the Backend, Retry or not, because divisor writes the request's own host
   over that header when it sends the request.
+- A `custom_headers` header set to `$incremental` follows the same rule: for
+  a Retry divisor sets it to the new Backend's sequence number, except when
+  your `OnRequest` changed it.
 - What else you change in `OnRequest` (headers, path, body) goes to every
   Backend the request tries, as you left it.
 - A Short-circuit from `OnRequest` still means no Backend is asked.

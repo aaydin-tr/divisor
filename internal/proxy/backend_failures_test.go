@@ -112,6 +112,20 @@ func TestADialThatTimesOutCountsAConnectFailureAndTheClientGets502(t *testing.T)
 	})
 }
 
+func TestADialFailingOnDivisorsOwnExhaustedResourcesIsNeitherRetriedNorClosesIdleConnections(t *testing.T) {
+	require.NotEmpty(t, localResourceExhaustionErrnos)
+	for _, errno := range localResourceExhaustionErrnos {
+		t.Run(errno.Error(), func(t *testing.T) {
+			exhausted := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("socket", errno)}
+			_, dialErr := boundDialByRequestTimeLeft(failingDial(exhausted))("backend.internal:80", time.Second)
+
+			reason := classifyBackendFailure(dialErr, false)
+			assert.Equal(t, types.OtherBackendFailure, reason)
+			assert.False(t, mayLeaveDeadPooledConnections(dialErr, reason))
+		})
+	}
+}
+
 func TestOnlyAFailedDialOrAClosedOrResetConnectionMayLeaveDeadPooledConnections(t *testing.T) {
 	_, refusedByThePinnedDialer := boundDialByRequestTimeLeft(newBackendDialer(0).DialTimeout)(refusedAddress(t), 0)
 	require.Error(t, refusedByThePinnedDialer)

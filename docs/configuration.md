@@ -237,8 +237,13 @@ turns it off, and changing that key needs a restart.
 - **At most two Retries per request**, each to an Alive Backend the request
   has not tried yet, so a request reaches at most three Backends.
 - **One time budget.** Every attempt shares the request's
-  `server.proxy_timeout`. A Retry gets only what is left, and with nothing
-  left the client gets `504` without another attempt.
+  `server.proxy_timeout`, counted from when divisor sends the request to the
+  first Backend, so the time a Middleware's `OnRequest` takes is not part of
+  it. A Retry gets only what is left, and with nothing left the client gets
+  `504` without another attempt.
+- **Divisor's own limits are not retried.** When divisor itself runs out of
+  open files, sockets or local ports while connecting, the request gets `502`
+  at once: another Backend would fail the same way.
 - **The answer when no attempt succeeds**: `502` when divisor could not
   connect to any Backend it tried, also when no untried Alive Backend was
   left (a single Backend, for one); `504` when `server.proxy_timeout` ran out.

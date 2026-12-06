@@ -474,6 +474,79 @@ func TestAHostSetByOnRequestSurvivesARetry(t *testing.T) {
 	}
 }
 
+const sequenceRewritingMiddleware = `
+package mw
+
+import "github.com/aaydin-tr/divisor/middleware"
+
+type SequenceRewriter struct{}
+
+func (m *SequenceRewriter) OnRequest(ctx *middleware.Context) error {
+	ctx.Request.Header.Set("X-Sequence", "set-by-middleware")
+	return nil
+}
+
+func (m *SequenceRewriter) OnResponse(ctx *middleware.Context, err error) error {
+	return nil
+}
+
+func New(config map[string]any) middleware.Middleware {
+	return &SequenceRewriter{}
+}
+`
+
+func TestAnIncrementalHeaderSetByOnRequestSurvivesARetry(t *testing.T) {
+	answering := newRecordingBackend(t)
+	cfg := balancerConfig(config.RoundRobinType, alwaysAlive, refusedAddress(t), answering.address())
+	cfg.CustomHeaders = map[string]string{"X-Sequence": "$incremental"}
+	middlewareExecutor, err := middleware.NewExecutor([]config.Middleware{{Name: "sequence-rewriter", Code: sequenceRewritingMiddleware}})
+	require.NoError(t, err)
+	balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
+	defer balancer.Shutdown() //nolint:errcheck
+
+	retriedOnce(t, balancer)
+
+	for _, request := range answering.servedRequests() {
+		assert.Equal(t, "set-by-middleware", request.sequence)
+	}
+}
+
+const slowOnRequestMiddleware = `
+package mw
+
+import (
+	"time"
+
+	"github.com/aaydin-tr/divisor/middleware"
+)
+
+type SlowOnRequest struct{}
+
+func (m *SlowOnRequest) OnRequest(ctx *middleware.Context) error {
+	time.Sleep(400 * time.Millisecond)
+	return nil
+}
+
+func (m *SlowOnRequest) OnResponse(ctx *middleware.Context, err error) error {
+	return nil
+}
+
+func New(config map[string]any) middleware.Middleware {
+	return &SlowOnRequest{}
+}
+`
+
+func TestTheProxyTimeoutBudgetStartsWhenTheFirstAttemptIsForwardedNotBeforeOnRequest(t *testing.T) {
+	answering := newRecordingBackend(t)
+	cfg := withProxyTimeout(balancerConfig(config.RoundRobinType, alwaysAlive, refusedAddress(t), answering.address()), 300*time.Millisecond)
+	middlewareExecutor, err := middleware.NewExecutor([]config.Middleware{{Name: "slow-on-request", Code: slowOnRequestMiddleware}})
+	require.NoError(t, err)
+	balancer := NewBalancer(cfg, middlewareExecutor, proxy.NewProxyClient)
+	defer balancer.Shutdown() //nolint:errcheck
+
+	retriedOnce(t, balancer)
+}
+
 func responseHeaderValues(ctx *fasthttp.RequestCtx, key string) []string {
 	var values []string
 	for _, value := range ctx.Response.Header.PeekAll(key) {

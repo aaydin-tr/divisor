@@ -109,8 +109,20 @@ func boundDialByRequestTimeLeft(dialTCP fasthttp.DialFuncWithTimeout) fasthttp.D
 		if requestTimeLeftBoundsDial && time.Since(dialStartedAt) >= dialTimeout {
 			return nil, &dialCutShortByRequestTimeLeftError{dialErr: err}
 		}
+		if isLocalResourceExhaustion(err) {
+			return nil, err
+		}
 		return nil, &connectionFailureError{dialErr: err}
 	}
+}
+
+func isLocalResourceExhaustion(err error) bool {
+	for _, errno := range localResourceExhaustionErrnos {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
 }
 
 // requestReachedAConnectionKey marks a request whose Attempt reached a connection: fasthttp asks RetryIfErr about a

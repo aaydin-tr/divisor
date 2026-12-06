@@ -63,7 +63,7 @@ One try of a client request at one Backend. A request usually has one Attempt; a
 _Avoid_: try, call, upstream request
 
 **Connection failure**:
-An Attempt that fails before a connection to the Backend exists: the Backend refuses it, resets it while it is being opened, or does not answer within the dial timeout (3s; a dial that the `proxy_timeout` budget cuts short first is a timeout, answered 504, not a Connection failure). No part of the request has reached the Backend, whatever its method. A Backend with no free connection is not a Connection failure, and neither is a failure on a connection that was already open, nor an Attempt whose request took a connection, on its first send or on a Repeat, whatever its last error.
+An Attempt that fails before a connection to the Backend exists: the Backend refuses it, resets it while it is being opened, or does not answer within the dial timeout (3s; a dial that the `proxy_timeout` budget cuts short first is a timeout, answered 504, not a Connection failure). No part of the request has reached the Backend, whatever its method. A Backend with no free connection is not a Connection failure, and neither is a failure on a connection that was already open, nor an Attempt whose request took a connection, on its first send or on a Repeat, whatever its last error, nor a dial that failed because divisor itself ran out of descriptors, buffers or local ports.
 _Avoid_: connect error, dial error, unreachable (the client-facing 502 covers more than this)
 
 **Retry**:

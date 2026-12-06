@@ -54,7 +54,7 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, firstBackend IPro
 
 	c.prepareClientRequest(req, clientIP)
 	// OnRequest runs on a prepared Attempt, so it sees that Backend as Host.
-	state.firstAttempt = prepareAttempt(firstBackend, req, res, startedAt)
+	state.firstAttempt = prepareAttempt(firstBackend, req, res)
 	lastAttempt := &state.firstAttempt
 	var failedAttempts []*Attempt
 	// The client request is answered here, a Streamed response at its headers: counted under the last Attempt's

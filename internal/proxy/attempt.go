@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"slices"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/aaydin-tr/divisor/core/types"
@@ -19,16 +21,16 @@ type Attempt struct {
 	response              *fasthttp.Response
 	startedAt             time.Time
 	outcome               AttemptOutcome
-	// retry is the Attempt's place among its client request's Retries, allocated on the failure path only: the
+	// retryLink is the Attempt's place among its client request's Retries, allocated on the failure path only: the
 	// first Attempt shares the Middleware context's allocation, which one pointer keeps in its size class.
-	retry *retryLink
+	retryLink *retryLink
 }
 
 type retryLink struct {
 	// failedAttempt is the Attempt this one Retries, nil for the first: the chain lists the failed Attempts in order.
 	failedAttempt *Attempt
-	// deadline is a Retry's share of the client request's proxy_timeout budget; zero for the first Attempt, which
-	// gets its Backend's whole proxy_timeout from when it is forwarded, as when nothing is Retried.
+	// deadline is a Retry's share of the proxy_timeout budget, which starts when the first Attempt is forwarded; zero
+	// for the first Attempt, which gets its Backend's whole proxy_timeout, as when nothing is Retried.
 	deadline time.Time
 	// retryBudgetSpent marks a failed Attempt whose Retry found nothing left of the budget: the client gets 504.
 	retryBudgetSpent bool
@@ -42,21 +44,21 @@ type AttemptOutcome struct {
 	stream *streamedBody
 }
 
-func prepareAttempt(backend IProxyClient, request *fasthttp.Request, response *fasthttp.Response, startedAt time.Time) Attempt {
+func prepareAttempt(backend IProxyClient, request *fasthttp.Request, response *fasthttp.Response) Attempt {
 	return Attempt{
 		backend:               backend,
 		requestSequenceNumber: backend.PrepareAttempt(request),
 		request:               request,
 		response:              response,
-		startedAt:             startedAt,
 	}
 }
 
-// Forward sends the Attempt's request to its Backend.
+// Forward sends the Attempt's request to its Backend; the Attempt, its Score and the budget start here.
 func (a *Attempt) Forward() {
+	a.startedAt = time.Now()
 	var deadline time.Time
-	if a.retry != nil {
-		deadline = a.retry.deadline
+	if a.retryLink != nil {
+		deadline = a.retryLink.deadline
 	}
 	a.outcome = a.backend.ForwardAttempt(a.request, a.response, a.startedAt, deadline)
 }
@@ -66,44 +68,46 @@ func (a *Attempt) Forward() {
 func (a *Attempt) RetryAt(backend IProxyClient, proxyTimeout time.Duration) *Attempt {
 	var deadline time.Time
 	if proxyTimeout > 0 {
-		deadline = a.clientRequestStartedAt().Add(proxyTimeout)
+		deadline = a.firstAttemptForwardedAt().Add(proxyTimeout)
 		if !time.Now().Before(deadline) {
-			if a.retry == nil {
-				a.retry = &retryLink{}
+			if a.retryLink == nil {
+				a.retryLink = &retryLink{}
 			}
-			a.retry.retryBudgetSpent = true
+			a.retryLink.retryBudgetSpent = true
 			return nil
 		}
 	}
 
-	// A Host other than the failed Backend's address is a Middleware's own, which the Retry keeps.
-	var hostSetByMiddleware []byte
-	keepsHost := !bytes.Equal(a.request.Host(), helper.S2B(a.backend.Address()))
-	if keepsHost {
-		hostSetByMiddleware = slices.Clone(a.request.Host())
+	return &Attempt{
+		backend:               backend,
+		requestSequenceNumber: backend.PrepareRetry(a.request, a.backend.Address(), a.requestSequenceNumber),
+		request:               a.request,
+		response:              a.response,
+		retryLink:             &retryLink{failedAttempt: a, deadline: deadline},
 	}
-	retry := prepareAttempt(backend, a.request, a.response, time.Now())
-	if keepsHost {
-		a.request.SetHostBytes(hostSetByMiddleware)
-	}
-	retry.retry = &retryLink{failedAttempt: a, deadline: deadline}
-	return &retry
 }
 
-// The first Attempt starts with its client request.
-func (a *Attempt) clientRequestStartedAt() time.Time {
+func (a *Attempt) firstAttemptForwardedAt() time.Time {
 	first := a
-	for first.retry != nil && first.retry.failedAttempt != nil {
-		first = first.retry.failedAttempt
+	for first.retriedAttempt() != nil {
+		first = first.retriedAttempt()
 	}
 	return first.startedAt
+}
+
+// retriedAttempt is the failed Attempt this one Retries, nil for the first.
+func (a *Attempt) retriedAttempt() *Attempt {
+	if a.retryLink == nil {
+		return nil
+	}
+	return a.retryLink.failedAttempt
 }
 
 // earlierFailedAttempts lists the Attempts a Retried, in Attempt order: each ended in a Connection failure.
 func (a *Attempt) earlierFailedAttempts() []*Attempt {
 	var failedAttempts []*Attempt
-	for attempt := a; attempt.retry != nil && attempt.retry.failedAttempt != nil; attempt = attempt.retry.failedAttempt {
-		failedAttempts = append(failedAttempts, attempt.retry.failedAttempt)
+	for failedAttempt := a.retriedAttempt(); failedAttempt != nil; failedAttempt = failedAttempt.retriedAttempt() {
+		failedAttempts = append(failedAttempts, failedAttempt)
 	}
 	slices.Reverse(failedAttempts)
 	return failedAttempts
@@ -111,7 +115,7 @@ func (a *Attempt) earlierFailedAttempts() []*Attempt {
 
 // clientRequestFailure is why, and with what error, the client request ends when a, a failed Attempt, is its last.
 func (a *Attempt) clientRequestFailure() (types.BackendFailureReason, error) {
-	if a.retry != nil && a.retry.retryBudgetSpent {
+	if a.retryLink != nil && a.retryLink.retryBudgetSpent {
 		return types.ProxyTimeoutExpired, fasthttp.ErrTimeout
 	}
 	return a.outcome.failureReason, a.failureError()
@@ -131,6 +135,29 @@ func (a *Attempt) failureError() error {
 func (a *Attempt) EndedInConnectionFailure() bool {
 	// The zero failureReason is ConnectionFailure: only a failed Attempt has one.
 	return a.outcome.err != nil && a.outcome.failureReason == types.ConnectionFailure
+}
+
+func (h *ProxyClient) PrepareAttempt(req *fasthttp.Request) uint64 {
+	requestSequenceNumber := atomic.AddUint64(h.totalRequestCount, 1)
+	req.SetHostBytes(h.addrB)
+	for _, header := range h.incrementalHeaders {
+		req.Header.Set(header, strconv.FormatUint(requestSequenceNumber, 10))
+	}
+	return requestSequenceNumber
+}
+
+func (h *ProxyClient) PrepareRetry(req *fasthttp.Request, failedBackendAddress string, failedRequestSequenceNumber uint64) uint64 {
+	requestSequenceNumber := atomic.AddUint64(h.totalRequestCount, 1)
+	if bytes.Equal(req.Host(), helper.S2B(failedBackendAddress)) {
+		req.SetHostBytes(h.addrB)
+	}
+	failedRequestSequence := strconv.FormatUint(failedRequestSequenceNumber, 10)
+	for _, header := range h.incrementalHeaders {
+		if bytes.Equal(req.Header.Peek(header), helper.S2B(failedRequestSequence)) {
+			req.Header.Set(header, strconv.FormatUint(requestSequenceNumber, 10))
+		}
+	}
+	return requestSequenceNumber
 }
 
 // ForwardAttempt scores the Backend before OnResponse runs: the Score is the Backend's, whatever a Middleware does
