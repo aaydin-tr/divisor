@@ -83,7 +83,7 @@ A TCP peer whose address is in `server.trusted_proxies`. Divisor passes on the F
 _Avoid_: upstream proxy, edge proxy, front proxy
 
 **Forwarding headers**:
-`X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`: the headers that tell a Backend how the client reached the first proxy. Divisor sets the first two and deletes the other two, and does neither to what a Trusted proxy sent. `X-Forwarded-For` is not one of them: it is a chain divisor always appends to.
+`X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and `X-Forwarded-Scheme`: the headers that tell a Backend how the client reached the first proxy. Divisor deletes every one a client sent, underscore spellings (`X_Forwarded_Proto`) included, then sets the first two, and does neither to what a Trusted proxy sent. `X-Forwarded-For` is not one of them: it is a chain divisor always appends to.
 _Avoid_: proxy headers, X-headers
 
 **Virtual node**:

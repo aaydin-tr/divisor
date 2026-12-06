@@ -232,8 +232,9 @@ logging:
 **What changed:** since 1.2.0, divisor sets `X-Forwarded-Proto` (`https`
 when it serves TLS, else `http`) and `X-Forwarded-Host` (the client's `Host`)
 on every request, and removes what the client sent for them and for
-`X-Forwarded-Port` and `Forwarded`. Earlier releases set none of them and
-passed all four through as they came. A proxy in front of divisor keeps its
+`X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and `X-Forwarded-Scheme`,
+underscore spellings (`X_Forwarded_Proto`) included. Earlier releases set none
+of them and passed all six through as they came. A proxy in front of divisor keeps its
 own values only when its address is in the new `server.trusted_proxies`
 list, which makes it a **trusted proxy**. The list is empty by default.
 
@@ -242,8 +243,9 @@ CDN that terminates TLS and sends `X-Forwarded-Proto: https`. Divisor's own
 listener is plain HTTP there, so it replaces that value with `http`, and an
 app that redirects plain HTTP to HTTPS (Rails `force_ssl`, Django
 `SECURE_SSL_REDIRECT`) answers every request with a redirect: the site stops
-loading. Also Backends that read `X-Forwarded-Host`, `X-Forwarded-Port` or
-`Forwarded` from a proxy in front of divisor.
+loading. Also Backends that read `X-Forwarded-Host`, `X-Forwarded-Port`,
+`Forwarded`, `X-Forwarded-Ssl` or `X-Forwarded-Scheme` from a proxy in front
+of divisor.
 
 **What to do:** list the proxy's addresses, as CIDRs or single addresses,
 before you upgrade:

@@ -64,6 +64,19 @@ func TestAnInvalidPeerIsNeverATrustedProxy(t *testing.T) {
 	assert.False(t, trustedProxies.Contains(netip.Addr{}))
 }
 
+func TestAnIPv4MappedEntryWiderThanTheMappedRangeFailsNamingItsIndex(t *testing.T) {
+	t.Parallel()
+
+	// ::ffff:0:0/80 would mask to ::/80: it matches ::1 and no IPv4 peer.
+	_, err := Parse([]string{"10.0.0.0/8", "::ffff:0:0/80"})
+	assert.ErrorIs(t, err, ErrIPv4MappedEntryWiderThanTheMappedRange)
+	assert.ErrorContains(t, err, "entry at index 1")
+	assert.ErrorContains(t, err, `"::ffff:0:0/80"`)
+
+	_, err = Parse([]string{"::ffff:0:0/96", "::ffff:10.0.0.0/104"})
+	assert.NoError(t, err, "the whole mapped range and narrower stay valid")
+}
+
 func TestAnEntryThatIsNotACIDROrAnAddressFailsNamingItsIndex(t *testing.T) {
 	t.Parallel()
 

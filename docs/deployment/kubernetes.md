@@ -143,7 +143,8 @@ config:
 ```
 
 Every address in the list may set the forwarding headers (`X-Forwarded-Proto`,
-`X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`), so a pod-network
+`X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and
+`X-Forwarded-Scheme`), so a pod-network
 range lets every pod in the cluster set them too. Keep the range as narrow as
 your setup allows, and never list the networks your clients come from.
 

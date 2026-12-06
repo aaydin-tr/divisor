@@ -554,8 +554,9 @@ headers and deleting the four on every request, not of the trust check.
   - A Trusted proxy that sends no `X-Forwarded-Proto` or `X-Forwarded-Host`
     gets divisor's own value for the missing one, each header on its own.
     What it did send passes through byte for byte.
-  - `X-Forwarded-Port` and `Forwarded`: never set, deleted unless the peer
-    is a Trusted proxy.
+  - `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and
+    `X-Forwarded-Scheme` (the last two read by Rack): never set, deleted
+    unless the peer is a Trusted proxy, underscore spellings included.
   - Under `host_header: client`, `OnRequest` sees the client's `Host` and
     the `Host` it sets reaches the Backend; ADR 0011's per-Attempt `Host`
     applies only under `backend`. Exposing the picked Backend to a

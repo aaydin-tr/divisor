@@ -225,8 +225,8 @@ func (c *ClientRequestHandler) isTrustedProxy(peer net.IP) bool {
 	return c.preparation.TrustedProxies.Contains(peerAddress)
 }
 
-// setForwardingHeaders sets X-Forwarded-Proto, and X-Forwarded-Host for a request with a Host, unless a Trusted
-// proxy sent them with a value; from any other peer every line of the four Forwarding headers goes first.
+// setForwardingHeaders first deletes every Forwarding header a peer that is not a Trusted proxy sent. It then sets
+// X-Forwarded-Proto, and X-Forwarded-Host when the request has a Host, each unless a Trusted proxy sent it with a value.
 func (c *ClientRequestHandler) setForwardingHeaders(req *fasthttp.Request, peerIsTrustedProxy bool) {
 	if !peerIsTrustedProxy {
 		for _, forwardingHeader := range forwardingHeaders {
@@ -286,11 +286,11 @@ func equalFoldReadingUnderscoreAsHyphen(headerName, canonicalName []byte) bool {
 	return true
 }
 
-func asciiLower(b byte) byte {
-	if 'A' <= b && b <= 'Z' {
-		return b + 'a' - 'A'
+func asciiLower(character byte) byte {
+	if 'A' <= character && character <= 'Z' {
+		return character + 'a' - 'A'
 	}
-	return b
+	return character
 }
 
 func sentWithAValue(header *fasthttp.RequestHeader, headerName []byte) bool {

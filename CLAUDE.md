@@ -207,11 +207,12 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` and always send the Backend address
 - Forwarding headers (`setForwardingHeaders`, after `appendForwardedFor`, before custom headers so those win):
   from a peer that is not a Trusted proxy, every line of `X-Forwarded-Proto`, `X-Forwarded-Host`,
-  `X-Forwarded-Port` and `Forwarded` (`forwardingHeaders`) is deleted, underscore spellings too
+  `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and `X-Forwarded-Scheme` (`forwardingHeaders`; Rack reads the last
+  two for the scheme) is deleted, underscore spellings too
   (`deleteForwardingHeadersSpelledWithUnderscores`: a CGI-style Backend reads `X_Forwarded_Proto` as the same), then `X-Forwarded-Proto` is set to the
   startup constant (`https` iff `config.Server.ServesTLS()`, never `ctx.IsTLS()`: the HTTP/2 adapter's ctx has no
   TLS conn) and `X-Forwarded-Host` to the client's Host header (skipped when empty). From a Trusted proxy
-  (`isTrustedProxy(ctx.RemoteIP())`, `pkg/trustedproxy`; an empty list returns before touching the address) all four
+  (`isTrustedProxy(ctx.RemoteIP())`, `pkg/trustedproxy`; an empty list returns before touching the address) all six
   pass byte for byte and divisor sets each of its two only when no line of it has a value (`sentWithAValue`). The Client IP stays the TCP
   peer (F7 changes that)
 - One Attempt at one Backend (`Attempt`, `attempt.go`, through `IProxyClient.PrepareAttempt`/`ForwardAttempt`):
@@ -283,7 +284,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 - Weighted round-robin with a single Backend stays `w-round-robin` (its unset `weight` defaults to 1), so a Reload can cross one Backend in either direction
 - Under w-round-robin, a Backend `weight` above 1000 once divided by the gcd of every configured weight is a startup error naming the Backend's index (that bounds its slots under any Alive subset); other Balancers ignore `weight`, so it is not bounded there
 - w-round-robin gives each Alive Backend weight/gcd slots (gcd over the Alive weights), so every Join/Leave rebuilds every Backend's slots
-- `server.host_header` (`client` | `backend`, default `client`, `HostHeaderClient`/`HostHeaderBackend`; any other value is `ErrInvalidHostHeader`) and `server.trusted_proxies` (list of CIDRs or bare IPv4/IPv6 addresses, default empty = trusts nobody), both restart-only (ADR 0013). `prepareServer` parses the list into `Server.TrustedProxyList` (`yaml:"-"`, `trustedproxy.Parse`; `PlanReload` compares the strings): a CIDR with host bits set is masked, an IPv4-mapped entry matches as the IPv4 range it names; an empty string, hostname, port, brackets, zone, range or surrounding whitespace is a startup error naming the entry's index (`trustedproxy.ErrInvalidEntry`). `Server.ServesTLS()` (cert_file and key_file both set) decides `X-Forwarded-Proto` once at startup. The Helm chart and the Kubernetes example set neither key
+- `server.host_header` (`client` | `backend`, default `client`, `HostHeaderClient`/`HostHeaderBackend`; any other value is `ErrInvalidHostHeader`) and `server.trusted_proxies` (list of CIDRs or bare IPv4/IPv6 addresses, default empty = trusts nobody), both restart-only (ADR 0013). `prepareServer` parses the list into `Server.TrustedProxyList` (`yaml:"-"`, `trustedproxy.Parse`; `PlanReload` compares the strings): a CIDR with host bits set is masked, an IPv4-mapped entry matches as the IPv4 range it names, one wider than `::ffff:0:0/96` is `trustedproxy.ErrIPv4MappedEntryWiderThanTheMappedRange`; an empty string, hostname, port, brackets, zone, range or surrounding whitespace is a startup error naming the entry's index (`trustedproxy.ErrInvalidEntry`). `Server.ServesTLS()` (cert_file and key_file both set) decides `X-Forwarded-Proto` once at startup. The Helm chart and the Kubernetes example set neither key
 - `PlanReload(running, newYAML)` is the pure Reload classifier (ADR 0006): it
   parses and prepares the new config, rejects it as invalid
   (`ErrReloadInvalidConfig`) or for changed restart-only keys

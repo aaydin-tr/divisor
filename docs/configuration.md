@@ -154,7 +154,8 @@ divisor's own listener is plain HTTP, so its value is `http`. It replaces the
 load balancer's `X-Forwarded-Proto: https` unless the load balancer is a
 **trusted proxy**: a proxy in front of divisor whose address is in
 `server.trusted_proxies`, and whose forwarding headers (`X-Forwarded-Proto`,
-`X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`) divisor passes on
+`X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and
+`X-Forwarded-Scheme`) divisor passes on
 instead of replacing. Without that, an app that redirects plain HTTP to HTTPS
 (Rails `force_ssl`, Django `SECURE_SSL_REDIRECT`) answers every request with a
 redirect to HTTPS, and the site never loads. See
@@ -166,7 +167,7 @@ its own address. `server.host_header: backend` brings the old `Host` back.
 | Key | Type | Default | Since | Reload | Description |
 | --- | --- | --- | --- | --- | --- |
 | `server.host_header` | string | `client` | 1.2.0 | no | The `Host` a Backend receives: `client` forwards the `Host` the client sent, its port included (on HTTP/2, the client's `:authority`); `backend` replaces it with the Backend's address, as divisor 1.0 and 1.1 did. A request that arrives without a `Host` (HTTP/1.0) gets the Backend's address under both. Health checks always send the Backend's address. Any other value is a startup error |
-| `server.trusted_proxies` | list of strings | `[]` (trusts nobody) | 1.2.0 | no | The trusted proxies: the addresses of the proxies in front of divisor, as CIDRs (`10.0.0.0/8`, `fd00::/8`) or bare IPv4/IPv6 addresses (one address). A request whose connection comes from one of them keeps the `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded` headers it carries; divisor sets `X-Forwarded-Proto` or `X-Forwarded-Host` only where it sent none with a value. From any other address divisor removes all four and sets its own two. An entry that does not parse is a startup error naming its index |
+| `server.trusted_proxies` | list of strings | `[]` (trusts nobody) | 1.2.0 | no | The trusted proxies: the addresses of the proxies in front of divisor, as CIDRs (`10.0.0.0/8`, `fd00::/8`) or bare IPv4/IPv6 addresses (one address). A request whose connection comes from one of them keeps the forwarding headers it carries (`X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl`, `X-Forwarded-Scheme`); divisor sets `X-Forwarded-Proto` or `X-Forwarded-Host` only where it sent none with a value. From any other address divisor removes all six and sets its own two. An entry that does not parse is a startup error naming its index |
 
 ### What a Backend receives
 
@@ -183,8 +184,11 @@ its own address. `server.host_header: backend` brings the old `Host` back.
 - **`X-Forwarded-Host`**: the client's `Host`, under both `host_header`
   values, so a Backend that receives its own address in `Host` can still
   learn the hostname. Not set on a request without a `Host`.
-- **`X-Forwarded-Port` and `Forwarded`**: never set by divisor.
-- **What the client sent for these four is removed**, every line of each,
+- **`X-Forwarded-Port`, `Forwarded`, `X-Forwarded-Ssl` and
+  `X-Forwarded-Scheme`**: never set by divisor. Ruby Rack (and so Rails) reads
+  `X-Forwarded-Ssl: on` and `X-Forwarded-Scheme` for the scheme, the first
+  even ahead of `X-Forwarded-Proto`.
+- **What the client sent for these six is removed**, every line of each,
   also when the client names them in its `Connection` header, and also when
   it spells them with underscores (`X_Forwarded_Proto`), which some Backends
   (CGI, PHP, Python WSGI, Ruby Rack) read as the same header. A client cannot
@@ -217,13 +221,16 @@ server:
 
 For a request whose connection comes from a trusted proxy:
 
-- `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port` and `Forwarded`
-  reach the Backend exactly as the proxy sent them, comma-separated chains
-  and repeated lines included.
+- `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded`,
+  `X-Forwarded-Ssl` and `X-Forwarded-Scheme` reach the Backend exactly as the
+  proxy sent them, comma-separated chains and repeated lines included.
 - Divisor sets its own `X-Forwarded-Proto` or `X-Forwarded-Host`, each on its
   own, only when the proxy sent no line of it with a value: none, or only
   empty ones, which divisor's value replaces. One line with a value keeps
-  every line the proxy sent.
+  every line the proxy sent. The other headers never count: a proxy that
+  sends only `Forwarded: proto=https` still gets `X-Forwarded-Proto: http`
+  beside it, so have it send `X-Forwarded-Proto` too, or have the app read
+  `Forwarded`.
 - Trust depends only on the address the connection comes from, never on a
   header, so a client cannot claim to be the proxy. An IPv4 address that
   arrives in IPv6 form (`::ffff:10.0.0.5`) matches an IPv4 entry.
@@ -234,6 +241,10 @@ address in brackets (`[::1]`), a zone (`fe80::1%eth0`), a range written as
 two addresses (`10.0.0.1-10.0.0.9`), or spaces around the entry fail startup
 with an error naming the entry's index:
 `server.trusted_proxies: entry at index 2 is neither a CIDR nor an IP address, got "10.0.0.0/33"`.
+An IPv4 range written in IPv6 form must stay inside `::ffff:0:0/96`
+(`::ffff:10.0.0.0/104` is `10.0.0.0/8`); a wider one, such as
+`::ffff:0:0/80`, fails startup too, since it would trust IPv6 addresses and
+no IPv4 one.
 The list is empty by default: divisor trusts nobody, which is right when
 clients connect to it directly.
 

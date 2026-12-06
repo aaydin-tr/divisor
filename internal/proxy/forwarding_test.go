@@ -239,11 +239,13 @@ func TestXForwardedHostIsTheClientsHostUnderEitherHostHeader(t *testing.T) {
 func TestClientSentForwardingHeadersNeverReachTheBackend(t *testing.T) {
 	sentByTheClient := map[string]http.Header{
 		"one line each": {
-			"X-Forwarded-Proto": {"https"},
-			"X-Forwarded-Host":  {"evil.example"},
-			"X-Forwarded-Port":  {"443"},
-			"Forwarded":         {"for=203.0.113.9;proto=https;host=evil.example"},
-			"X-Forwarded-For":   {"203.0.113.9"},
+			"X-Forwarded-Proto":  {"https"},
+			"X-Forwarded-Host":   {"evil.example"},
+			"X-Forwarded-Port":   {"443"},
+			"Forwarded":          {"for=203.0.113.9;proto=https;host=evil.example"},
+			"X-Forwarded-Ssl":    {"on"},
+			"X-Forwarded-Scheme": {"https"},
+			"X-Forwarded-For":    {"203.0.113.9"},
 		},
 		"repeated lines": {
 			"X-Forwarded-Proto": {"https", "https"},
@@ -253,10 +255,12 @@ func TestClientSentForwardingHeadersNeverReachTheBackend(t *testing.T) {
 			"X-Forwarded-For":   {"203.0.113.9"},
 		},
 		"spelled with underscores, which CGI-style Backends read as the same header": {
-			"X_Forwarded_Proto": {"https"},
-			"X-Forwarded_host":  {"evil.example"},
-			"x_FORWARDED-port":  {"443"},
-			"X-Forwarded-For":   {"203.0.113.9"},
+			"X_Forwarded_Proto":  {"https"},
+			"X-Forwarded_host":   {"evil.example"},
+			"x_FORWARDED-port":   {"443"},
+			"X_Forwarded_Ssl":    {"on"},
+			"x-forwarded_SCHEME": {"https"},
+			"X-Forwarded-For":    {"203.0.113.9"},
 		},
 	}
 	for name, clientHeaders := range sentByTheClient {
@@ -271,10 +275,12 @@ func TestClientSentForwardingHeadersNeverReachTheBackend(t *testing.T) {
 				assert.Equal(t, []string{"app.example"}, received.header.Values("X-Forwarded-Host"))
 				assert.Empty(t, received.header.Values("X-Forwarded-Port"))
 				assert.Empty(t, received.header.Values("Forwarded"))
+				assert.Empty(t, received.header.Values("X-Forwarded-Ssl"))
+				assert.Empty(t, received.header.Values("X-Forwarded-Scheme"))
 				assert.Equal(t, []string{"203.0.113.9, 127.0.0.1"}, received.header.Values("X-Forwarded-For"), "a client's chain is appended to, as before")
 				for receivedName := range received.header {
 					if strings.Contains(receivedName, "_") {
-						assert.NotContains(t, []string{"X-FORWARDED-PROTO", "X-FORWARDED-HOST", "X-FORWARDED-PORT"},
+						assert.NotContains(t, []string{"X-FORWARDED-PROTO", "X-FORWARDED-HOST", "X-FORWARDED-PORT", "X-FORWARDED-SSL", "X-FORWARDED-SCHEME"},
 							strings.ToUpper(strings.ReplaceAll(receivedName, "_", "-")), receivedName)
 					}
 				}
@@ -409,10 +415,12 @@ func trustingTheLoopbackClient(t *testing.T) ClientRequestPreparation {
 func TestATrustedProxysForwardingHeadersReachTheBackendByteForByte(t *testing.T) {
 	sentByTheTrustedProxy := map[string]http.Header{
 		"one line each, a comma-separated chain included": {
-			"X-Forwarded-Proto": {"https"},
-			"X-Forwarded-Host":  {"App.Example:8443"},
-			"X-Forwarded-Port":  {"8443"},
-			"Forwarded":         {`for=203.0.113.9;proto=https;host="App.Example:8443", for="[2001:db8::7]";proto=http`},
+			"X-Forwarded-Proto":  {"https"},
+			"X-Forwarded-Host":   {"App.Example:8443"},
+			"X-Forwarded-Port":   {"8443"},
+			"Forwarded":          {`for=203.0.113.9;proto=https;host="App.Example:8443", for="[2001:db8::7]";proto=http`},
+			"X-Forwarded-Ssl":    {"on"},
+			"X-Forwarded-Scheme": {"https"},
 		},
 		"repeated lines": {
 			"X-Forwarded-Proto": {"https", "http"},
