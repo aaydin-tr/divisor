@@ -57,6 +57,10 @@ make benchmark
 # Contender is not in the Equivalent setup. The "Benchmark smoke" PR check runs it
 make benchmark-smoke
 
+# Full benchmark of the current branch on GitHub (the Benchmark workflow, run from main's
+# tool; never publishes). Needs gh; refuses uncommitted changes or a branch not pushed as is
+make benchmark-ci
+
 # The benchmark module's own tests (its own Go module, like integration-test;
 # CI runs them with -race)
 go -C benchmark test -race ./...
@@ -172,15 +176,16 @@ branch) and `server.disable_retry` is off, `retryOnUntriedBackends` asks
 `PickUntried` with every Backend tried so far and runs a Retry
 (`Attempt.RetryAt`), at most `maxRetries` (2). nil from `PickUntried` ends it
 with the last failure (502, never 503). All Attempts share one
-`server.proxy_timeout` budget from the client request's start: the first
-Attempt keeps its Backend's whole `proxy_timeout` (`DoTimeout`), a Retry gets
-what is left (`DoDeadline`), and `RetryAt` returns nil with nothing left, so
-the client gets 504 without another Attempt. A Retry rewrites `Host` only while
-it still names the failed Backend (a Middleware's `Host` survives) and sets
-`$incremental` from its own Backend; each Retry links the Attempt it follows
-(`Attempt.retry.failedAttempt`, a `retryLink` allocated on the failure path so
-the first Attempt stays one pointer bigger), so the failed ones are listed in
-order.
+`server.proxy_timeout` budget from the first Attempt's forward
+(`Attempt.Forward` starts each Attempt's clock, its Score's too, so `OnRequest`
+is outside both): the first Attempt keeps its Backend's whole `proxy_timeout`
+(`DoTimeout`), a Retry gets what is left (`DoDeadline`), and `RetryAt` returns
+nil with nothing left, so the client gets 504 without another Attempt. A Retry
+(`IProxyClient.PrepareRetry`) rewrites `Host` and the `$incremental` headers
+only while they still hold the failed Attempt's values (a Middleware's own
+survive); each Retry links the Attempt it follows
+(`Attempt.retryLink.failedAttempt`, allocated on the failure path so the first
+Attempt stays one pointer bigger), so the failed ones are listed in order.
 
 ### Proxy Layer
 
@@ -196,9 +201,10 @@ order.
   Score, count a failure by reason. `ForwardAttempts` (`core`'s Attempt loop) runs them; the first Attempt
   shares the Middleware context's allocation (`clientRequestState`), so the success path allocates as before.
   `Attempt.EndedInConnectionFailure()` is the Retry's condition (`classifyBackendFailure`: the pinned dialer marks
-  its errors, `boundDialByRequestTimeLeft`). An Attempt that reached a connection is never a
-  Connection failure, whatever its last error: fasthttp's Repeat of an idempotent request on the same Backend may
-  end with a failed dial, so the pinned `RetryIfErr`
+  its errors, `boundDialByRequestTimeLeft`, all but divisor's own exhausted descriptors, buffers or local ports:
+  `localResourceExhaustionErrnos`, per OS, stay `other`, not Retried, no idle-connection close). An Attempt that
+  reached a connection is never a Connection failure, whatever its last error: fasthttp's Repeat of an idempotent
+  request on the same Backend may end with a failed dial, so the pinned `RetryIfErr`
   (`repeatIdempotentRequestNotingItReachedAConnection`, fasthttp's own rule; fasthttp calls it only after a send that
   took a connection) notes it on the request, and the failure path takes the note
   (`takeReachedAConnectionNote`): `other`, 502, not Retried, idle connections still closed. The proxy client pins `DialTimeout`, not `Dial` (fasthttp passes only
