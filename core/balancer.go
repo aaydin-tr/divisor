@@ -44,12 +44,13 @@ type LoadBalancer interface {
 const maxRetries = 2
 
 type loadBalancer struct {
-	pool            *pool.Pool
-	balancer        pool.Balancer
-	newBackendProxy func(*config.Backend) proxy.IProxyClient
-	clientRequests  *proxy.ClientRequestHandler
-	retryDisabled   bool
-	// proxyTimeout is the budget a client request's Attempts share; zero keeps none, as only unprepared configs have.
+	pool                 *pool.Pool
+	balancer             pool.Balancer
+	newBackendProxy      func(*config.Backend) proxy.IProxyClient
+	clientRequestHandler *proxy.ClientRequestHandler
+	retryDisabled        bool
+	// proxyTimeout is the budget a client request's Attempts share. PrepareConfig never leaves it zero; a test config
+	// that skips PrepareConfig does, and then a Retry gets no deadline.
 	proxyTimeout               time.Duration
 	noAliveBackendRequestCount atomic.Uint64
 }
@@ -69,9 +70,9 @@ func NewBalancer(cfg *config.Config, middlewareExecutor *middleware.Executor, pr
 		newBackendProxy: func(backendConfig *config.Backend) proxy.IProxyClient {
 			return proxyFunc(backendConfig, cfg.CustomHeaders)
 		},
-		clientRequests: proxy.NewClientRequestHandler(cfg.CustomHeaders, middlewareExecutor),
-		retryDisabled:  cfg.Server.DisableRetry,
-		proxyTimeout:   cfg.Server.ProxyTimeout,
+		clientRequestHandler: proxy.NewClientRequestHandler(cfg.CustomHeaders, middlewareExecutor),
+		retryDisabled:        cfg.Server.DisableRetry,
+		proxyTimeout:         cfg.Server.ProxyTimeout,
 	}
 	backends := make([]*pool.Backend, 0, len(cfg.Backends))
 	for i := range cfg.Backends {
@@ -128,7 +129,7 @@ func (l *loadBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
 			proxy.NoAliveBackends(ctx)
 			return
 		}
-		l.clientRequests.Serve(ctx, firstBackend.Proxy, func(firstAttempt *proxy.Attempt) *proxy.Attempt { //nolint:errcheck
+		l.clientRequestHandler.Serve(ctx, firstBackend.Proxy, func(firstAttempt *proxy.Attempt) *proxy.Attempt { //nolint:errcheck
 			firstAttempt.Forward()
 			if !firstAttempt.EndedInConnectionFailure() || l.retryDisabled {
 				return firstAttempt

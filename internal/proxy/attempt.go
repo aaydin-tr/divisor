@@ -36,7 +36,8 @@ type retryLink struct {
 	retryBudgetSpent bool
 }
 
-// AttemptOutcome is how an Attempt ended; the zero value is a response from the Backend.
+// AttemptOutcome is how an Attempt ended; with a nil err, a response from the Backend. failureReason means something
+// only beside an err: its zero value is ConnectionFailure.
 type AttemptOutcome struct {
 	err           error
 	failureReason types.BackendFailureReason

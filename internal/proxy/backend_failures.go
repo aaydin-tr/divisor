@@ -131,7 +131,7 @@ type requestReachedAConnectionKey struct{}
 
 // repeatIdempotentRequestNotingItReachedAConnection is fasthttp's own Repeat rule (its isIdempotent, the timeout
 // not reset), noting on the request that its Attempt reached a connection.
-func repeatIdempotentRequestNotingItReachedAConnection(req *fasthttp.Request, _ int, _ error) (resetTimeout, retry bool) {
+func repeatIdempotentRequestNotingItReachedAConnection(req *fasthttp.Request, _ int, _ error) (resetTimeout, repeat bool) {
 	req.SetUserValue(requestReachedAConnectionKey{}, true)
 	return false, req.Header.IsGet() || req.Header.IsHead() || req.Header.IsPut() || req.Header.IsQuery()
 }
