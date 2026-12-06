@@ -104,13 +104,29 @@ func (l *leastResponseTime) Pick(*fasthttp.RequestCtx) *pool.Backend {
 			return candidate
 		}
 	}
-	if len(aliveBackends) == 1 {
-		return aliveBackends[0]
+	return lowerLoadWeightedScoreOfTwoDrawn(aliveBackends)
+}
+
+// PickUntried is Pick's comparison over the untried Backends but the suspect ones: a request that already failed
+// claims no Trial request and skips a Backend whose Trial request is due or in flight.
+func (l *leastResponseTime) PickUntried(_ *fasthttp.RequestCtx, triedBackends []*pool.Backend) *pool.Backend {
+	untriedBackends := slices.DeleteFunc(l.UntriedAliveBackends(triedBackends), func(backend *pool.Backend) bool {
+		return backend.Proxy.ScoreExpired()
+	})
+	if len(untriedBackends) == 0 {
+		return nil
 	}
-	first, second := drawTwoDifferentBackends(aliveBackends)
+	return lowerLoadWeightedScoreOfTwoDrawn(untriedBackends)
+}
+
+func lowerLoadWeightedScoreOfTwoDrawn(candidates []*pool.Backend) *pool.Backend {
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	first, second := drawTwoDifferentBackends(candidates)
 	firstScore, secondScore := first.Proxy.RecentResponseTime(), second.Proxy.RecentResponseTime()
 	if firstScore == unmeasured || secondScore == unmeasured {
-		medianScore := medianMeasuredScore(aliveBackends)
+		medianScore := medianMeasuredScore(candidates)
 		firstScore, secondScore = scoreOrMedian(firstScore, medianScore), scoreOrMedian(secondScore, medianScore)
 	}
 	if loadWeightedScore(second, secondScore) < loadWeightedScore(first, firstScore) {
@@ -119,13 +135,13 @@ func (l *leastResponseTime) Pick(*fasthttp.RequestCtx) *pool.Backend {
 	return first
 }
 
-func drawTwoDifferentBackends(aliveBackends []*pool.Backend) (first, second *pool.Backend) {
-	firstIndex := rand.IntN(len(aliveBackends))      //nolint:gosec
-	secondIndex := rand.IntN(len(aliveBackends) - 1) //nolint:gosec
+func drawTwoDifferentBackends(candidates []*pool.Backend) (first, second *pool.Backend) {
+	firstIndex := rand.IntN(len(candidates))      //nolint:gosec
+	secondIndex := rand.IntN(len(candidates) - 1) //nolint:gosec
 	if secondIndex >= firstIndex {
 		secondIndex++
 	}
-	return aliveBackends[firstIndex], aliveBackends[secondIndex]
+	return candidates[firstIndex], candidates[secondIndex]
 }
 
 func scoreOrMedian(score, medianScore float64) float64 {
@@ -140,9 +156,9 @@ func loadWeightedScore(backend *pool.Backend, score float64) float64 {
 }
 
 // With nothing measured, every Backend competes alike and Pending requests decide.
-func medianMeasuredScore(aliveBackends []*pool.Backend) float64 {
-	measuredScores := make([]float64, 0, len(aliveBackends))
-	for _, backend := range aliveBackends {
+func medianMeasuredScore(candidates []*pool.Backend) float64 {
+	measuredScores := make([]float64, 0, len(candidates))
+	for _, backend := range candidates {
 		if score := backend.Proxy.RecentResponseTime(); score != unmeasured {
 			measuredScores = append(measuredScores, score)
 		}

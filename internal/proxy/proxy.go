@@ -7,7 +7,6 @@ import (
 	"math"
 	"net"
 	"net/url"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -16,16 +15,29 @@ import (
 	"github.com/aaydin-tr/divisor/pkg/config"
 	"github.com/aaydin-tr/divisor/pkg/helper"
 	"github.com/aaydin-tr/divisor/pkg/logger"
-	middlewarePkg "github.com/aaydin-tr/divisor/pkg/middleware"
-	"github.com/google/uuid"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
 )
 
-type ProxyFunc func(*config.Backend, map[string]string, *middlewarePkg.Executor) IProxyClient
+type ProxyFunc func(backend *config.Backend, customHeaders map[string]string) IProxyClient
 
+// IProxyClient is one Backend's side of serving: its Attempts (CONTEXT.md), its counts and its Score.
 type IProxyClient interface {
-	ReverseProxyHandler(ctx *fasthttp.RequestCtx) error
+	Address() string
+	// PrepareAttempt counts a request routed to the Backend and sets the request's Host and $incremental headers
+	// for it, returning the request's Request sequence number at the Backend.
+	PrepareAttempt(req *fasthttp.Request) (requestSequenceNumber uint64)
+	// PrepareRetry is PrepareAttempt for a Retry: it rewrites Host and $incremental headers only while they still
+	// hold the failed Attempt's values, so a Middleware's own survive.
+	PrepareRetry(req *fasthttp.Request, failedBackendAddress string, failedRequestSequenceNumber uint64) (requestSequenceNumber uint64)
+	// ForwardAttempt sends a prepared request to the Backend and records the Backend's Score. A zero deadline gives
+	// it the Backend's whole proxy_timeout from now.
+	ForwardAttempt(req *fasthttp.Request, res *fasthttp.Response, attemptStartedAt, deadline time.Time) AttemptOutcome
+	// HandBackTrialRequest lets the next Pick claim a Trial request the Backend never saw.
+	HandBackTrialRequest()
+	// RecordAnsweredRequest counts and observes one client request under the Backend with the status the client
+	// got (ADR 0014).
+	RecordAnsweredRequest(status int, duration time.Duration)
 	Stat() types.ProxyStat
 	Metrics() types.BackendMetrics
 	TotalRequestCount() uint64
@@ -35,6 +47,8 @@ type IProxyClient interface {
 	ResetRecentResponseTime()
 	ExpireRecentResponseTime()
 	ClaimTrialRequest() bool
+	// ScoreExpired reports a Trial request due or in flight: true until a sample replaces the expired Score.
+	ScoreExpired() bool
 	Close() error
 }
 
@@ -79,6 +93,9 @@ const (
 	trialRequestClaimed
 )
 
+// The custom_headers value that sends the Backend its Request sequence number.
+const requestSequenceNumberVariable = "$incremental"
+
 // $time is always UTC, RFC 3339 with millisecond precision.
 const timeHeaderLayout = "2006-01-02T15:04:05.000Z07:00"
 
@@ -96,8 +113,7 @@ type ProxyClient struct {
 	measuredRequestCount *uint64
 	recentResTime        *uint64
 	trialRequestState    atomic.Int32
-	customHeaders        map[string]string
-	middlewareExecutor   *middlewarePkg.Executor
+	incrementalHeaders   []string
 	Addr                 string
 	addrB                []byte
 	proxyTimeout         time.Duration
@@ -110,96 +126,11 @@ type ProxyClient struct {
 	failedAttemptCounts      backendFailureCounts
 }
 
-func (h *ProxyClient) ReverseProxyHandler(ctx *fasthttp.RequestCtx) error {
-	requestSequenceNumber := atomic.AddUint64(h.totalRequestCount, 1)
-	startedAt := time.Now()
-
-	req := &ctx.Request
-	res := &ctx.Response
-	clientIP := helper.S2B(ctx.RemoteIP().String())
-	mwCtx := middleware.NewContext(ctx)
-
-	shortCircuited := false
-	var accessLog *logger.AccessLogEntry
-	if logger.AccessLogEnabled() {
-		// Copied out of ctx now: a Middleware may rewrite them, and a Streamed
-		// response's line may be written after fasthttp has reused ctx.
-		accessLog = &logger.AccessLogEntry{
-			ClientIP:        helper.B2S(clientIP),
-			Method:          string(ctx.Method()),
-			Path:            string(ctx.URI().PathOriginal()),
-			Backend:         h.Addr,
-			RequestSequence: requestSequenceNumber,
-		}
+func (h *ProxyClient) doBeforeDeadlineOrWithinProxyTimeout(deadline time.Time, req *fasthttp.Request, res *fasthttp.Response) error {
+	if !deadline.IsZero() {
+		return h.proxy.DoDeadline(req, res, deadline)
 	}
-	// The client request is answered here, a Streamed response at its headers: counted, observed, and its Access log entry completed.
-	defer func() {
-		h.recordAnsweredRequest(res.StatusCode(), time.Since(startedAt))
-		if accessLog != nil {
-			completeAccessLogEntry(accessLog, res, shortCircuited, startedAt)
-		}
-	}()
-
-	h.preReq(req, clientIP, requestSequenceNumber)
-
-	if h.middlewareExecutor != nil {
-		if err := h.middlewareExecutor.RunOnRequest(mwCtx); err != nil {
-			h.handBackTrialRequest()
-			h.postRes(res)
-			if isShortCircuit(err) {
-				shortCircuited = true
-				return nil
-			}
-			middlewareError(res, err)
-			return err
-		}
-	}
-
-	// Scored before OnResponse: the Score is the Backend's, whatever a
-	// Middleware does with its response afterwards.
-	var stream *streamedBody
-	var serverErr error
-	if h.streaming {
-		stream, serverErr = h.forwardAllowingStream(req, res, startedAt)
-	} else {
-		serverErr = h.doWithProxyTimeout(req, res)
-		h.recordOutcome(serverErr, time.Since(startedAt))
-	}
-	var failureReason types.BackendFailureReason
-	if serverErr != nil {
-		failureReason = classifyBackendFailure(serverErr)
-		h.failedAttemptCounts.count(failureReason)
-		if failureReason == types.ProxyTimeoutExpired {
-			// OnResponse sees a mid-body read deadline as fasthttp reports one expiring on the headers.
-			serverErr = fasthttp.ErrTimeout
-		}
-		// fasthttp resets res only before an attempt: a failed one leaves the Backend's status and headers.
-		res.Reset()
-	}
-
-	if h.middlewareExecutor != nil {
-		if err := h.middlewareExecutor.RunOnResponse(mwCtx, serverErr); err != nil {
-			if stream != nil {
-				stream.endWith(streamEndReplacedByMiddleware, err) //nolint:errcheck
-			}
-			h.postRes(res)
-			if isShortCircuit(err) {
-				shortCircuited = true
-				return serverErr
-			}
-			middlewareError(res, err)
-			return err
-		}
-	}
-
-	h.postRes(res)
-	if serverErr != nil {
-		h.serverError(res, serverErr, failureReason)
-	}
-	if stream != nil {
-		stream.forwardTo(res)
-	}
-	return serverErr
+	return h.doWithProxyTimeout(req, res)
 }
 
 // fasthttp treats DoTimeout(0) as already expired, not "no deadline".
@@ -218,8 +149,7 @@ func (h *ProxyClient) recordOutcome(serverErr error, elapsed time.Duration) {
 	}
 }
 
-// recordAnsweredRequest counts and observes one client request under this Backend with the status the client got (ADR 0014).
-func (h *ProxyClient) recordAnsweredRequest(status int, duration time.Duration) {
+func (h *ProxyClient) RecordAnsweredRequest(status int, duration time.Duration) {
 	h.answeredRequestCounts.count(status)
 	h.answeredRequestDurations.observe(duration)
 }
@@ -291,26 +221,6 @@ func (h *ProxyClient) storeRecentResTime(micros float64) {
 	}
 }
 
-func (h *ProxyClient) preReq(req *fasthttp.Request, clientIP []byte, requestSequenceNumber uint64) {
-	// Nominated headers go first: a client nominating Host or X-Forwarded-For
-	// only deletes its own values, and divisor's are set below.
-	delConnectionNominated(&req.Header)
-	trailerKeys := copyTrailerKeys(req.Header.PeekTrailerKeys())
-	for _, h := range hopHeaders {
-		req.Header.DelBytes(h)
-	}
-	reannounceTrailers(req, trailerKeys)
-
-	req.URI().SetSchemeBytes(httpB)
-	req.SetHostBytes(h.addrB)
-	moveURICredentialsToAuthorization(req)
-	// Otherwise fasthttp writes application/octet-stream for a request the
-	// client sent without a Content-Type.
-	req.Header.SetNoDefaultContentType(true)
-	appendForwardedFor(req, clientIP)
-	h.setCustomHeaders(req, clientIP, requestSequenceNumber)
-}
-
 // Left in the URI, userinfo replaces the client's Authorization header when
 // fasthttp writes the request. Precedence and decoding follow net/http.Client.
 func moveURICredentialsToAuthorization(req *fasthttp.Request) {
@@ -358,7 +268,7 @@ func appendForwardedFor(req *fasthttp.Request, clientIP []byte) {
 	req.Header.SetBytesKV(XForwardedFor, chain)
 }
 
-func (h *ProxyClient) postRes(res *fasthttp.Response) {
+func removeResponseHopHeaders(res *fasthttp.Response) {
 	delConnectionNominated(&res.Header)
 	for _, h := range hopHeaders {
 		res.Header.DelBytes(h)
@@ -458,12 +368,14 @@ func ErrorHandler(ctx *fasthttp.RequestCtx, err error) {
 	}
 }
 
-// 504 means proxy_timeout expired on a hanging Backend; 502 covers everything
-// else. Dial timeouts stay 502: an unreachable Backend is Down, not hanging.
-// The underlying error names Backend addresses and dial details, so it is
-// logged, not sent.
-func (h *ProxyClient) serverError(res *fasthttp.Response, err error, failureReason types.BackendFailureReason) {
+// The error names Backend addresses and dial details, so it is logged, not sent.
+func logAttemptFailure(err error) {
 	zap.S().Infof("error when proxying the request: %s", err)
+}
+
+// 504 means proxy_timeout expired, on a hanging Backend or a dial it cut short; a dial's own 3s timeout stays 502:
+// an unreachable Backend is Down, not hanging.
+func serverError(res *fasthttp.Response, failureReason types.BackendFailureReason) {
 	status, message := fasthttp.StatusBadGateway, badGatewayMessage
 	if failureReason == types.ProxyTimeoutExpired {
 		status, message = fasthttp.StatusGatewayTimeout, gatewayTimeoutMessage
@@ -472,21 +384,6 @@ func (h *ProxyClient) serverError(res *fasthttp.Response, err error, failureReas
 	res.SetConnectionClose()
 	res.Header.Set("Content-Type", "application/json")
 	res.SetBodyString(message)
-}
-
-func (h *ProxyClient) setCustomHeaders(req *fasthttp.Request, clientIP []byte, requestSequenceNumber uint64) {
-	for k, v := range h.customHeaders {
-		switch v {
-		case "$remote_addr":
-			req.Header.SetBytesV(k, clientIP)
-		case "$time":
-			req.Header.Set(k, time.Now().UTC().Format(timeHeaderLayout))
-		case "$incremental":
-			req.Header.Set(k, strconv.FormatUint(requestSequenceNumber, 10))
-		case "$uuid":
-			req.Header.Set(k, uuid.New().String())
-		}
-	}
 }
 
 func (h *ProxyClient) Stat() types.ProxyStat {
@@ -561,9 +458,12 @@ func (h *ProxyClient) ClaimTrialRequest() bool {
 	return h.moveTrialRequest(trialRequestDue, trialRequestClaimed)
 }
 
-// handBackTrialRequest lets the next Pick claim a Trial request that an
-// OnRequest Middleware answered, since the Backend never measured it.
-func (h *ProxyClient) handBackTrialRequest() {
+func (h *ProxyClient) ScoreExpired() bool {
+	return h.trialRequestState.Load() != int32(noTrialRequest)
+}
+
+// HandBackTrialRequest is for a Trial request an OnRequest Middleware answered: the Backend never measured it.
+func (h *ProxyClient) HandBackTrialRequest() {
 	h.moveTrialRequest(trialRequestClaimed, trialRequestDue)
 }
 
@@ -577,6 +477,10 @@ func (h *ProxyClient) consumeScoreExpiry() bool {
 // sample asks too, and a failed CompareAndSwap still writes the cache line.
 func (h *ProxyClient) moveTrialRequest(from, to trialRequestState) bool {
 	return h.trialRequestState.Load() == int32(from) && h.trialRequestState.CompareAndSwap(int32(from), int32(to))
+}
+
+func (h *ProxyClient) Address() string {
+	return h.Addr
 }
 
 func (h *ProxyClient) Close() error {
@@ -593,31 +497,35 @@ func newBackendDialer(dnsCacheDuration time.Duration) *fasthttp.TCPDialer {
 	}
 }
 
-func layerBackendDial(dial fasthttp.DialFunc, streaming bool) fasthttp.DialFunc {
-	dial = markConnectionFailures(dial)
+func layerBackendDial(dialTCP fasthttp.DialFuncWithTimeout, streaming bool) fasthttp.DialFuncWithTimeout {
+	dial := boundDialByRequestTimeLeft(dialTCP)
 	if streaming {
 		dial = dialBackendConn(dial)
 	}
 	return dial
 }
 
-func NewProxyClient(backend *config.Backend, customHeaders map[string]string, middlewareExecutor *middlewarePkg.Executor) IProxyClient {
+func NewProxyClient(backend *config.Backend, customHeaders map[string]string) IProxyClient {
 	if backend == nil {
 		return nil
 	}
+	return NewProxyClientDialing(backend, customHeaders, newBackendDialer(backend.DNSCacheDuration).DialTimeout)
+}
 
+// NewProxyClientDialing is NewProxyClient opening the Backend's connections with dialTCP, which gives up on a dial
+// once the timeout it is passed runs out.
+func NewProxyClientDialing(backend *config.Backend, customHeaders map[string]string, dialTCP fasthttp.DialFuncWithTimeout) IProxyClient {
 	proxyClient := &fasthttp.HostClient{
 		Addr:                      backend.Url,
 		MaxConns:                  backend.MaxConnection,
 		MaxConnDuration:           backend.MaxConnDuration,
 		MaxIdleConnDuration:       backend.MaxIdleConnDuration,
 		MaxIdemponentCallAttempts: backend.MaxIdemponentCallAttempts,
+		RetryIfErr:                repeatIdempotentRequestNotingItReachedAConnection,
 		MaxConnWaitTimeout:        backend.MaxConnWaitTimeout,
 		NoDefaultUserAgentHeader:  true,
-		// Without a pinned dialer, fasthttp uses proxy_timeout as the
-		// per-dial bound, hanging on unreachable Backends instead of
-		// failing 502 within DefaultDialTimeout (3s).
-		Dial: layerBackendDial(newBackendDialer(backend.DNSCacheDuration).Dial, backend.Streaming),
+		// DialTimeout, not Dial: fasthttp passes only DialTimeout what is left of the request's timeout.
+		DialTimeout: layerBackendDial(dialTCP, backend.Streaming),
 	}
 
 	return &ProxyClient{
@@ -628,10 +536,19 @@ func NewProxyClient(backend *config.Backend, customHeaders map[string]string, mi
 		totalResTime:         new(uint64),
 		measuredRequestCount: new(uint64),
 		recentResTime:        new(uint64),
-		customHeaders:        customHeaders,
-		middlewareExecutor:   middlewareExecutor,
+		incrementalHeaders:   incrementalHeaderKeys(customHeaders),
 		proxyTimeout:         backend.ProxyTimeout,
 		streaming:            backend.Streaming,
 		streamIdleTimeout:    backend.StreamIdleTimeout,
 	}
+}
+
+func incrementalHeaderKeys(customHeaders map[string]string) []string {
+	var keys []string
+	for key, value := range customHeaders {
+		if value == requestSequenceNumberVariable {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }

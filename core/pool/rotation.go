@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/aaydin-tr/divisor/pkg/helper"
@@ -38,4 +39,17 @@ func (r *Rotation) AliveBackends() []*Backend {
 		return *p
 	}
 	return nil
+}
+
+// UntriedAliveBackends returns a new slice of the Alive Backends not in
+// triedBackends, compared by identity: two Backends may share an address.
+func (r *Rotation) UntriedAliveBackends(triedBackends []*Backend) []*Backend {
+	aliveBackends := r.AliveBackends()
+	untried := make([]*Backend, 0, len(aliveBackends))
+	for _, backend := range aliveBackends {
+		if !slices.Contains(triedBackends, backend) {
+			untried = append(untried, backend)
+		}
+	}
+	return untried
 }

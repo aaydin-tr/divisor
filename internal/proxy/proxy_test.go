@@ -102,11 +102,33 @@ func (m *mockMiddleware) getResponseCalls() int {
 	return m.responseCalls
 }
 
-// createTestProxyWithMiddlewares creates a ProxyClient with test middlewares injected
+// testProxy serves client requests as divisor does with its ProxyClient the only Backend: one Attempt each.
+type testProxy struct {
+	*ProxyClient
+	clientRequests *ClientRequestHandler
+}
+
+func newTestProxy(backend *config.Backend, customHeaders map[string]string, middlewareExecutor *middlewarePkg.Executor) *testProxy {
+	return &testProxy{
+		ProxyClient:    NewProxyClient(backend, customHeaders).(*ProxyClient),
+		clientRequests: NewClientRequestHandler(customHeaders, middlewareExecutor),
+	}
+}
+
+func (p *testProxy) serveClientRequest(ctx *fasthttp.RequestCtx) error {
+	return p.clientRequests.Serve(ctx, p.ProxyClient, forwardOneAttempt)
+}
+
+func forwardOneAttempt(attempt *Attempt) *Attempt {
+	attempt.Forward()
+	return attempt
+}
+
+// createTestProxyWithMiddlewares creates a testProxy with test middlewares injected
 // This helper directly creates a ProxyClient and injects the test executor
-func createTestProxyWithMiddlewares(backend config.Backend, customHeaders map[string]string, middlewares ...middleware.Middleware) *ProxyClient {
+func createTestProxyWithMiddlewares(backend config.Backend, customHeaders map[string]string, middlewares ...middleware.Middleware) *testProxy {
 	testExec := createTestExecutor(middlewares)
-	return NewProxyClient(&backend, customHeaders, testExec).(*ProxyClient)
+	return newTestProxy(&backend, customHeaders, testExec)
 }
 
 // createTestExecutor creates an executor with the given middlewares for testing
@@ -135,7 +157,7 @@ var protocolRegex = regexp.MustCompile(`(^https?://)`)
 func TestNewProxyClient(t *testing.T) {
 
 	customHeaders := make(map[string]string)
-	p := NewProxyClient(&backend, customHeaders, nil)
+	p := NewProxyClient(&backend, customHeaders)
 	assert.IsType(t, &ProxyClient{}, p)
 	assert.Equal(t, backend.Url, p.(*ProxyClient).Addr)
 }
@@ -146,7 +168,7 @@ func TestStat(t *testing.T) {
 	bServer := httptest.NewServer(&handler)
 	defer bServer.Close()
 	backend.Url = protocolRegex.ReplaceAllString(bServer.URL, "")
-	p := NewProxyClient(&backend, customHeaders, nil).(*ProxyClient)
+	p := newTestProxy(&backend, customHeaders, nil)
 
 	t.Run("with zero request", func(t *testing.T) {
 		stat := p.Stat()
@@ -158,7 +180,7 @@ func TestStat(t *testing.T) {
 
 	t.Run("with one request", func(t *testing.T) {
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 
 		stat := p.Stat()
 		assert.Equal(t, uint64(1), stat.TotalReqCount)
@@ -171,7 +193,7 @@ func TestStat(t *testing.T) {
 		for i := 0; i < 9; i++ {
 			ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 			ctx.Request.Header.Add("Wait", "true")
-			p.ReverseProxyHandler(&ctx)
+			p.serveClientRequest(&ctx)
 		}
 
 		stat := p.Stat()
@@ -192,12 +214,12 @@ func TestProxyTimeoutReturns504(t *testing.T) {
 		Url:          protocolRegex.ReplaceAllString(bServer.URL, ""),
 		ProxyTimeout: 50 * time.Millisecond,
 	}
-	p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+	p := newTestProxy(&b, nil, nil)
 
 	ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 	ctx.Request.Header.Add("Hang", "true")
 
-	err := p.ReverseProxyHandler(&ctx)
+	err := p.serveClientRequest(&ctx)
 	assert.ErrorIs(t, err, fasthttp.ErrTimeout)
 	assert.Equal(t, fasthttp.StatusGatewayTimeout, ctx.Response.StatusCode())
 }
@@ -222,7 +244,7 @@ func newBackendStallingAfterItsHeaders(t *testing.T) string {
 	})
 }
 
-func newProxyClientTimingOutOn(backendAddress string, streaming bool, middlewares ...middleware.Middleware) *ProxyClient {
+func newProxyClientTimingOutOn(backendAddress string, streaming bool, middlewares ...middleware.Middleware) *testProxy {
 	return createTestProxyWithMiddlewares(config.Backend{
 		Url:               backendAddress,
 		ProxyTimeout:      100 * time.Millisecond,
@@ -240,7 +262,7 @@ func onBothStreamingValues(t *testing.T, test func(t *testing.T, streaming bool)
 
 func TestGatewayTimeoutCarriesNoneOfTheFailedBackendsHeaders(t *testing.T) {
 	onBothStreamingValues(t, func(t *testing.T, streaming bool) {
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			proxyFrontend := startFrontend(t, newProxyClientTimingOutOn(newBackendStallingAfterItsHeaders(t), streaming))
 
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxyFrontend.url, nil)
@@ -279,7 +301,7 @@ func TestOnResponseSeesACleanResponseAfterABackendFailure(t *testing.T) {
 		proxyClient := newProxyClientTimingOutOn(newBackendStallingAfterItsHeaders(t), streaming, onResponseRecorder)
 		ctx := newTestRequestCtx()
 
-		assert.ErrorIs(t, proxyClient.ReverseProxyHandler(ctx), fasthttp.ErrTimeout)
+		assert.ErrorIs(t, proxyClient.serveClientRequest(ctx), fasthttp.ErrTimeout)
 		assert.Empty(t, failedBackendHeadersSeen)
 		assert.Empty(t, bodySeen)
 		assert.Equal(t, fasthttp.StatusGatewayTimeout, ctx.Response.StatusCode())
@@ -289,7 +311,7 @@ func TestOnResponseSeesACleanResponseAfterABackendFailure(t *testing.T) {
 
 func TestNonIdempotentRequestTimingOutMidBodyGets504(t *testing.T) {
 	onBothStreamingValues(t, func(t *testing.T, streaming bool) {
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			proxyFrontend := startFrontend(t, newProxyClientTimingOutOn(newBackendStallingAfterItsHeaders(t), streaming))
 
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxyFrontend.url, strings.NewReader("order=1"))
@@ -320,11 +342,11 @@ func TestTimeoutReachingTheBackendStays502(t *testing.T) {
 			onBothStreamingValues(t, func(t *testing.T, streaming bool) {
 				for _, method := range []string{fasthttp.MethodGet, fasthttp.MethodPost} {
 					proxyClient := newProxyClientTimingOutOn("backend.internal:80", streaming)
-					proxyClient.proxy.Dial = func(string) (net.Conn, error) { return nil, dialError }
+					proxyClient.proxy.DialTimeout = func(string, time.Duration) (net.Conn, error) { return nil, dialError }
 					ctx := newTestRequestCtx()
 					ctx.Request.Header.SetMethod(method)
 
-					err := proxyClient.ReverseProxyHandler(ctx)
+					err := proxyClient.serveClientRequest(ctx)
 
 					assert.NotErrorIs(t, err, fasthttp.ErrTimeout, method)
 					assert.Equal(t, fasthttp.StatusBadGateway, ctx.Response.StatusCode(), method)
@@ -336,32 +358,30 @@ func TestTimeoutReachingTheBackendStays502(t *testing.T) {
 }
 
 func TestServerErrorStatusMapping(t *testing.T) {
-	p := &ProxyClient{}
-
 	dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	res := fasthttp.AcquireResponse()
-	p.serverError(res, dialTimeout, classifyBackendFailure(dialTimeout))
+	serverError(res, classifyBackendFailure(dialTimeout, false))
 	assert.Equal(t, fasthttp.StatusBadGateway, res.StatusCode())
 	assert.JSONEq(t, `{"message":"bad gateway"}`, string(res.Body()))
 
 	res = fasthttp.AcquireResponse()
-	p.serverError(res, fasthttp.ErrTimeout, classifyBackendFailure(fasthttp.ErrTimeout))
+	serverError(res, classifyBackendFailure(fasthttp.ErrTimeout, false))
 	assert.Equal(t, fasthttp.StatusGatewayTimeout, res.StatusCode())
 	assert.JSONEq(t, `{"message":"gateway timeout"}`, string(res.Body()))
 }
 
-func TestReverseProxyHandler(t *testing.T) {
+func TestServeClientRequest(t *testing.T) {
 	customHeaders := make(map[string]string)
 	handler := mockServer{}
 	bServer := httptest.NewServer(&handler)
 	defer bServer.Close()
 	backend.Url = protocolRegex.ReplaceAllString(bServer.URL, "")
-	p := NewProxyClient(&backend, customHeaders, nil).(*ProxyClient)
+	p := newTestProxy(&backend, customHeaders, nil)
 
 	t.Run("should update totalRequestCount", func(t *testing.T) {
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 		assert.Equal(t, uint64(1), atomic.LoadUint64(p.totalRequestCount))
 	})
 
@@ -371,7 +391,7 @@ func TestReverseProxyHandler(t *testing.T) {
 			ctx.Request.Header.AddBytesKV(h, h)
 		}
 
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 		ctx.Request.Header.VisitAll(func(key, value []byte) {
 			assert.NotContains(t, hopHeaders, key)
 		})
@@ -381,7 +401,7 @@ func TestReverseProxyHandler(t *testing.T) {
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 		ctx.Request.Header.Add("After", "true")
 
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 		ctx.Response.Header.VisitAll(func(key, value []byte) {
 			assert.NotContains(t, hopHeaders, key)
 		})
@@ -389,17 +409,17 @@ func TestReverseProxyHandler(t *testing.T) {
 
 	t.Run("x-forwarded-for and host header should be added", func(t *testing.T) {
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 		assert.Equal(t, "0.0.0.0", string(ctx.Request.Header.PeekBytes(XForwardedFor)))
 		assert.Equal(t, backend.Url, string(ctx.Request.Header.Peek("Host")))
 
 	})
 
 	t.Run("with error", func(t *testing.T) {
-		pErr := NewProxyClient(&config.Backend{}, customHeaders, nil).(*ProxyClient)
+		pErr := newTestProxy(&config.Backend{}, customHeaders, nil)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 		ctx.Request.SetHost("test")
-		err := pErr.ReverseProxyHandler(&ctx)
+		err := pErr.serveClientRequest(&ctx)
 		assert.Error(t, err)
 		assert.Equal(t, fasthttp.StatusBadGateway, ctx.Response.StatusCode())
 		assert.JSONEq(t, `{"message":"bad gateway"}`, string(ctx.Response.Body()))
@@ -412,9 +432,9 @@ func TestReverseProxyHandler(t *testing.T) {
 		customHeaders["X-Incremental"] = "$incremental"
 		customHeaders["X-Uuid"] = "$uuid"
 
-		pHeader := NewProxyClient(&backend, customHeaders, nil).(*ProxyClient)
+		pHeader := newTestProxy(&backend, customHeaders, nil)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-		pHeader.ReverseProxyHandler(&ctx)
+		pHeader.serveClientRequest(&ctx)
 
 		_, err := uuid.Parse(string(ctx.Request.Header.Peek("X-Uuid")))
 		assert.Nil(t, err)
@@ -432,7 +452,7 @@ func TestReverseProxyHandler(t *testing.T) {
 	t.Run("x-forwarded-for appends the peer to a client-sent chain", func(t *testing.T) {
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 		ctx.Request.Header.Set("X-Forwarded-For", "203.0.113.9, 198.51.100.2")
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 		assert.Equal(t, "203.0.113.9, 198.51.100.2, 0.0.0.0", string(ctx.Request.Header.PeekBytes(XForwardedFor)))
 	})
 
@@ -441,14 +461,14 @@ func TestReverseProxyHandler(t *testing.T) {
 		ctx.Request.Header.Add("X-Forwarded-For", "203.0.113.9")
 		ctx.Request.Header.Add("X-Forwarded-For", "")
 		ctx.Request.Header.Add("X-Forwarded-For", "198.51.100.2")
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 		assert.Equal(t, "203.0.113.9, 198.51.100.2, 0.0.0.0", string(ctx.Request.Header.PeekBytes(XForwardedFor)))
 		assert.Len(t, ctx.Request.Header.PeekAll("X-Forwarded-For"), 1)
 	})
 
 	t.Run("default http", func(t *testing.T) {
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-		p.ReverseProxyHandler(&ctx)
+		p.serveClientRequest(&ctx)
 		assert.Equal(t, "http", string(ctx.Request.URI().Scheme()))
 	})
 }
@@ -460,7 +480,7 @@ func TestPendingRequests(t *testing.T) {
 	bServer := httptest.NewServer(&handler)
 	defer bServer.Close()
 	backend.Url = protocolRegex.ReplaceAllString(bServer.URL, "")
-	p := NewProxyClient(&backend, customHeaders, nil).(*ProxyClient)
+	p := newTestProxy(&backend, customHeaders, nil)
 
 	assert.Equal(t, 0, p.PendingRequests())
 	concurrency := 10
@@ -468,7 +488,7 @@ func TestPendingRequests(t *testing.T) {
 		go func() {
 			ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 			ctx.Request.Header.Add("Pending", "true")
-			p.ReverseProxyHandler(&ctx)
+			p.serveClientRequest(&ctx)
 		}()
 	}
 
@@ -486,11 +506,11 @@ func TestClose(t *testing.T) {
 	bServer := httptest.NewServer(&handler)
 	defer bServer.Close()
 	backend.Url = protocolRegex.ReplaceAllString(bServer.URL, "")
-	p := NewProxyClient(&backend, customHeaders, nil).(*ProxyClient)
+	p := newTestProxy(&backend, customHeaders, nil)
 
 	// Make a request to establish connection
 	ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-	err := p.ReverseProxyHandler(&ctx)
+	err := p.serveClientRequest(&ctx)
 	assert.NoError(t, err)
 
 	// Verify connection is established
@@ -521,7 +541,7 @@ func TestClose(t *testing.T) {
 
 	// Verify that the proxy client still functions after Close()
 	ctx2 := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-	err = p.ReverseProxyHandler(&ctx2)
+	err = p.serveClientRequest(&ctx2)
 	assert.NoError(t, err, "Proxy should still work after Close()")
 
 	// Test multiple Close calls (should be idempotent)
@@ -547,7 +567,7 @@ func TestMiddlewareOnRequestSuccess(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, mw.getRequestCalls())
 		assert.Equal(t, "test-value", string(ctx.Request.Header.Peek("X-Test-Header")))
@@ -567,7 +587,7 @@ func TestMiddlewareOnRequestSuccess(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.True(t, requestExecuted)
 		assert.Equal(t, 1, mw.getRequestCalls())
@@ -592,7 +612,7 @@ func TestMiddlewareOnResponseSuccess(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, mw.getResponseCalls())
 		assert.Equal(t, "response-value", string(ctx.Response.Header.Peek("X-Response-Header")))
@@ -612,7 +632,7 @@ func TestMiddlewareOnResponseSuccess(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.True(t, responseExecuted)
 		assert.Equal(t, 1, mw.getResponseCalls())
@@ -633,7 +653,7 @@ func TestMiddlewareOnResponseSuccess(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, mw.getRequestCalls())
 		assert.Equal(t, 1, mw.getResponseCalls())
@@ -660,7 +680,7 @@ func TestMiddlewareOnRequestError(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.Error(t, err)
 		assert.Equal(t, expectedErr, err)
 		assert.Equal(t, 1, mw.getRequestCalls())
@@ -680,7 +700,7 @@ func TestMiddlewareOnRequestError(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.Error(t, err)
 		assert.Equal(t, 1, mw.getRequestCalls())
 		assert.Equal(t, 0, mw.getResponseCalls())
@@ -698,7 +718,7 @@ func TestMiddlewareOnRequestError(t *testing.T) {
 		p := createTestProxyWithMiddlewares(invalidBackend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.Error(t, err)
 		assert.Equal(t, "blocked by middleware", err.Error())
 		// Verify we got middleware error, not connection error
@@ -721,7 +741,7 @@ func TestMiddlewareOnRequestError(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw1, mw2)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.Error(t, err)
 		assert.Equal(t, 1, mw1.getRequestCalls())
 		assert.Equal(t, 0, mw2.getRequestCalls())
@@ -767,7 +787,7 @@ func TestMiddlewareExecutionOrder(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw1, mw2, mw3)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 
 		mu.Lock()
@@ -807,7 +827,7 @@ func TestMiddlewareExecutionOrder(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw1, mw2, mw3)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 
 		mu.Lock()
@@ -851,7 +871,7 @@ func TestMiddlewareExecutionOrder(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw1, mw2)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 
 		mu.Lock()
@@ -885,7 +905,7 @@ func TestMiddlewareExecutionOrder(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw1, mw2, mw3)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, "mw1-mw2-mw3", string(ctx.Request.Header.Peek("X-Chain")))
 	})
@@ -899,16 +919,16 @@ func TestMiddlewareEdgeCases(t *testing.T) {
 	backend.Url = protocolRegex.ReplaceAllString(bServer.URL, "")
 
 	t.Run("should work normally with nil middlewareExecutor", func(t *testing.T) {
-		p := NewProxyClient(&backend, customHeaders, nil).(*ProxyClient)
+		p := newTestProxy(&backend, customHeaders, nil)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 	})
 
 	t.Run("should not panic with nil middlewareExecutor on concurrent requests", func(t *testing.T) {
-		p := NewProxyClient(&backend, customHeaders, nil).(*ProxyClient)
+		p := newTestProxy(&backend, customHeaders, nil)
 		var wg sync.WaitGroup
 		concurrency := 10
 
@@ -917,7 +937,7 @@ func TestMiddlewareEdgeCases(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-				err := p.ReverseProxyHandler(&ctx)
+				err := p.serveClientRequest(&ctx)
 				assert.NoError(t, err)
 			}()
 		}
@@ -949,7 +969,7 @@ func TestMiddlewareEdgeCases(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-				err := p.ReverseProxyHandler(&ctx)
+				err := p.serveClientRequest(&ctx)
 				if err == nil {
 					atomic.AddInt64(&successCount, 1)
 					assert.Equal(t, "true", string(ctx.Response.Header.Peek("X-Processed")))
@@ -983,7 +1003,7 @@ func TestMiddlewareEdgeCases(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-				err := p.ReverseProxyHandler(&ctx)
+				err := p.serveClientRequest(&ctx)
 				assert.NoError(t, err)
 
 				requestID := string(ctx.Request.Header.Peek("X-Request-ID"))
@@ -1006,7 +1026,7 @@ func TestMiddlewareEdgeCases(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, mw.getRequestCalls())
 		assert.Equal(t, 1, mw.getResponseCalls())
@@ -1028,7 +1048,7 @@ func TestMiddlewareEdgeCases(t *testing.T) {
 		p := createTestProxyWithMiddlewares(invalidBackend, customHeaders, mw)
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 
-		err := p.ReverseProxyHandler(&ctx)
+		err := p.serveClientRequest(&ctx)
 		assert.Error(t, err)
 		assert.Equal(t, 1, mw.getRequestCalls())
 		assert.Equal(t, 1, mw.getResponseCalls()) // OnResponse should be called with the error
@@ -1063,7 +1083,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		err := p.ReverseProxyHandler(ctx)
+		err := p.serveClientRequest(ctx)
 		assert.Error(t, err, "the handler still reports the Backend failure")
 		assert.NotErrorIs(t, err, middleware.ErrShortCircuit)
 		assert.Error(t, receivedError)
@@ -1087,7 +1107,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		p.ReverseProxyHandler(ctx) //nolint:errcheck
+		p.serveClientRequest(ctx) //nolint:errcheck
 		assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 		assert.Equal(t, "cached page", string(ctx.Response.Body()))
 	})
@@ -1104,7 +1124,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		p.ReverseProxyHandler(ctx) //nolint:errcheck
+		p.serveClientRequest(ctx) //nolint:errcheck
 		assert.Equal(t, fasthttp.StatusServiceUnavailable, ctx.Response.StatusCode())
 		assert.Equal(t, "fallback", string(ctx.Response.Body()))
 	})
@@ -1129,7 +1149,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw1, mw2)
 		ctx := newTestRequestCtx()
 
-		p.ReverseProxyHandler(ctx) //nolint:errcheck
+		p.serveClientRequest(ctx) //nolint:errcheck
 		assert.Equal(t, 0, mw1.getResponseCalls())
 		assert.Equal(t, 1, mw2.getResponseCalls())
 		assert.Equal(t, "handled by mw2", string(ctx.Response.Body()))
@@ -1151,7 +1171,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		err := p.ReverseProxyHandler(ctx)
+		err := p.serveClientRequest(ctx)
 		assert.NoError(t, err, "no Backend was asked, nothing failed")
 		assert.Equal(t, fasthttp.StatusForbidden, ctx.Response.StatusCode())
 		assert.Equal(t, "blocked", string(ctx.Response.Body()))
@@ -1169,7 +1189,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		assert.NoError(t, p.ReverseProxyHandler(ctx))
+		assert.NoError(t, p.serveClientRequest(ctx))
 		assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 		assert.Equal(t, "served from cache", string(ctx.Response.Body()))
 	})
@@ -1187,7 +1207,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		err := p.ReverseProxyHandler(ctx)
+		err := p.serveClientRequest(ctx)
 		assert.Error(t, err)
 		assert.Error(t, observed)
 		assert.Equal(t, fasthttp.StatusBadGateway, ctx.Response.StatusCode())
@@ -1210,7 +1230,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mws...)
 		ctx := newTestRequestCtx()
 
-		p.ReverseProxyHandler(ctx) //nolint:errcheck
+		p.serveClientRequest(ctx) //nolint:errcheck
 		assert.Equal(t, [3]bool{true, true, true}, saw)
 		assert.Equal(t, fasthttp.StatusBadGateway, ctx.Response.StatusCode())
 	})
@@ -1228,7 +1248,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		assert.NoError(t, p.ReverseProxyHandler(ctx))
+		assert.NoError(t, p.serveClientRequest(ctx))
 		assert.NoError(t, received)
 		assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 		assert.Equal(t, "true", string(ctx.Response.Header.Peek("X-Success-Handler")))
@@ -1245,7 +1265,7 @@ func TestMiddlewareShortCircuit(t *testing.T) {
 		p := createTestProxyWithMiddlewares(backend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		assert.NoError(t, p.ReverseProxyHandler(ctx))
+		assert.NoError(t, p.serveClientRequest(ctx))
 		assert.Equal(t, "rewritten", string(ctx.Response.Body()))
 		assert.Equal(t, uint64(1), atomic.LoadUint64(p.measuredRequestCount))
 		assert.Greater(t, p.RecentResponseTime(), 0.0)
@@ -1270,7 +1290,7 @@ func TestMiddlewareErrorReachesClient(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		err := p.ReverseProxyHandler(ctx)
+		err := p.serveClientRequest(ctx)
 		assert.Error(t, err)
 		assert.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
 		assert.Equal(t, "application/json", string(ctx.Response.Header.Peek("Content-Type")))
@@ -1290,7 +1310,7 @@ func TestMiddlewareErrorReachesClient(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		assert.Error(t, p.ReverseProxyHandler(ctx))
+		assert.Error(t, p.serveClientRequest(ctx))
 		assert.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
 		assert.Empty(t, ctx.Response.Header.Peek("X-Crafted"))
 		assert.JSONEq(t, `{"message":"internal server error"}`, string(ctx.Response.Body()))
@@ -1306,7 +1326,7 @@ func TestMiddlewareErrorReachesClient(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		err := p.ReverseProxyHandler(ctx)
+		err := p.serveClientRequest(ctx)
 		assert.Error(t, err)
 		assert.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
 		assert.JSONEq(t, `{"message":"internal server error"}`, string(ctx.Response.Body()))
@@ -1323,7 +1343,7 @@ func TestMiddlewareErrorReachesClient(t *testing.T) {
 		ctx := newTestRequestCtx()
 		ctx.Request.Header.Set("Stamp", "1")
 
-		err := p.ReverseProxyHandler(ctx)
+		err := p.serveClientRequest(ctx)
 		assert.Error(t, err)
 		assert.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
 		assert.Empty(t, ctx.Response.Header.Peek("X-Backend-Stamp"), "Backend headers must not leak past a failed middleware")
@@ -1341,7 +1361,7 @@ func TestMiddlewareErrorReachesClient(t *testing.T) {
 		p := createTestProxyWithMiddlewares(unreachableBackend, customHeaders, mw)
 		ctx := newTestRequestCtx()
 
-		assert.Error(t, p.ReverseProxyHandler(ctx))
+		assert.Error(t, p.serveClientRequest(ctx))
 		assert.NotContains(t, string(ctx.Response.Body()), "10.0.0.7")
 		errorLines := observed.FilterLevelExact(zapcore.ErrorLevel).FilterMessageSnippet("10.0.0.7:6379: connection refused").All()
 		assert.Len(t, errorLines, 1, "the Middleware's error must be logged once at error level")
@@ -1354,10 +1374,10 @@ func TestResponseTimeSubMillisecond(t *testing.T) {
 	defer bServer.Close()
 
 	b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-	p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+	p := newTestProxy(&b, nil, nil)
 
 	ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-	assert.NoError(t, p.ReverseProxyHandler(&ctx))
+	assert.NoError(t, p.serveClientRequest(&ctx))
 
 	// A localhost backend answers in well under a millisecond; whole-millisecond
 	// accounting rounded that to zero and made every backend look equally fast.
@@ -1366,7 +1386,7 @@ func TestResponseTimeSubMillisecond(t *testing.T) {
 }
 
 func TestRecentResponseTimeDecays(t *testing.T) {
-	p := NewProxyClient(&config.Backend{Url: "localhost:8080"}, nil, nil).(*ProxyClient)
+	p := newTestProxy(&config.Backend{Url: "localhost:8080"}, nil, nil)
 
 	assert.Equal(t, float64(0), p.RecentResponseTime())
 
@@ -1383,10 +1403,10 @@ func TestRecentResponseTimeDecays(t *testing.T) {
 }
 
 func TestFailedRequestPenalizesRecentResponseTime(t *testing.T) {
-	p := NewProxyClient(&config.Backend{Url: "invalid-host:99999"}, nil, nil).(*ProxyClient)
+	p := newTestProxy(&config.Backend{Url: "invalid-host:99999"}, nil, nil)
 
 	ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-	assert.Error(t, p.ReverseProxyHandler(&ctx))
+	assert.Error(t, p.serveClientRequest(&ctx))
 
 	// A refused connection fails in microseconds; scored by elapsed time the
 	// failing backend would rank as the fastest in the pool.
@@ -1396,7 +1416,7 @@ func TestFailedRequestPenalizesRecentResponseTime(t *testing.T) {
 }
 
 func TestFailurePenaltyOutweighsHealthyHistory(t *testing.T) {
-	p := NewProxyClient(&config.Backend{Url: "localhost:8080"}, nil, nil).(*ProxyClient)
+	p := newTestProxy(&config.Backend{Url: "localhost:8080"}, nil, nil)
 
 	p.recordResponseTime(time.Millisecond)
 	p.recordFailure(500 * time.Microsecond)
@@ -1407,7 +1427,7 @@ func TestFailurePenaltyOutweighsHealthyHistory(t *testing.T) {
 }
 
 func TestResetRecentResponseTime(t *testing.T) {
-	p := NewProxyClient(&config.Backend{Url: "localhost:8080"}, nil, nil).(*ProxyClient)
+	p := newTestProxy(&config.Backend{Url: "localhost:8080"}, nil, nil)
 
 	p.recordFailure(time.Millisecond)
 	assert.Greater(t, p.RecentResponseTime(), float64(0))
@@ -1426,7 +1446,7 @@ func TestResetRecentResponseTime(t *testing.T) {
 }
 
 func TestExpiredResponseTimeGrantsOneTrialRequest(t *testing.T) {
-	p := NewProxyClient(&config.Backend{Url: "localhost:8080"}, nil, nil).(*ProxyClient)
+	p := newTestProxy(&config.Backend{Url: "localhost:8080"}, nil, nil)
 	assert.False(t, p.ClaimTrialRequest(), "a score that never expired grants no trial request")
 
 	p.ExpireRecentResponseTime()
@@ -1437,7 +1457,7 @@ func TestExpiredResponseTimeGrantsOneTrialRequest(t *testing.T) {
 // A Backend can hang on its Trial request past three Probe rounds when
 // proxy_timeout is longer than them.
 func TestExpiringAClaimedTrialRequestSendsNoSecondOne(t *testing.T) {
-	p := NewProxyClient(&config.Backend{Url: "localhost:8080"}, nil, nil).(*ProxyClient)
+	p := newTestProxy(&config.Backend{Url: "localhost:8080"}, nil, nil)
 	p.ExpireRecentResponseTime()
 	assert.True(t, p.ClaimTrialRequest())
 
@@ -1449,8 +1469,26 @@ func TestExpiringAClaimedTrialRequestSendsNoSecondOne(t *testing.T) {
 	assert.True(t, p.ClaimTrialRequest(), "once its sample arrived, the Score can expire again")
 }
 
+func TestAnExpiredScoreLastsUntilASampleReplacesIt(t *testing.T) {
+	p := newTestProxy(&config.Backend{Url: "localhost:8080"}, nil, nil)
+	p.recordResponseTime(time.Millisecond)
+	assert.False(t, p.ScoreExpired())
+
+	p.ExpireRecentResponseTime()
+	assert.True(t, p.ScoreExpired(), "its Trial request is due")
+	assert.True(t, p.ClaimTrialRequest())
+	assert.True(t, p.ScoreExpired(), "its Trial request is in flight")
+
+	p.recordFailure(time.Millisecond)
+	assert.False(t, p.ScoreExpired(), "a failed Trial request replaced the Score too")
+
+	p.ExpireRecentResponseTime()
+	p.ResetRecentResponseTime()
+	assert.False(t, p.ScoreExpired(), "a Backend that Joins starts unmeasured, not expired")
+}
+
 func TestTrialRequestSampleReplacesExpiredResponseTime(t *testing.T) {
-	p := NewProxyClient(&config.Backend{Url: "localhost:8080"}, nil, nil).(*ProxyClient)
+	p := newTestProxy(&config.Backend{Url: "localhost:8080"}, nil, nil)
 	p.recordResponseTime(time.Millisecond)
 	p.recordFailure(time.Millisecond)
 
@@ -1475,7 +1513,7 @@ func TestTrialRequestAnsweredByMiddlewareIsHandedBack(t *testing.T) {
 			p.ExpireRecentResponseTime()
 			assert.True(t, p.ClaimTrialRequest())
 
-			p.ReverseProxyHandler(newTestRequestCtx()) //nolint:errcheck
+			p.serveClientRequest(newTestRequestCtx()) //nolint:errcheck
 			assert.True(t, p.ClaimTrialRequest(), "the Backend never saw the Trial request, so the next Pick takes it")
 		})
 	}
@@ -1485,16 +1523,16 @@ func TestAvgResponseTimeExcludesFailures(t *testing.T) {
 	handler := mockServer{}
 	bServer := httptest.NewServer(&handler)
 	b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-	p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+	p := newTestProxy(&b, nil, nil)
 
 	ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-	assert.NoError(t, p.ReverseProxyHandler(&ctx))
+	assert.NoError(t, p.serveClientRequest(&ctx))
 	avg := p.AvgResponseTime()
 	assert.Greater(t, avg, float64(0))
 
 	bServer.Close()
 	ctx = fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-	assert.Error(t, p.ReverseProxyHandler(&ctx))
+	assert.Error(t, p.serveClientRequest(&ctx))
 
 	// A failure adds to neither numerator nor denominator: the lifetime
 	// average covers successful requests only.
@@ -1511,7 +1549,7 @@ func TestConnectionNominatedHeadersStripped(t *testing.T) {
 		defer bServer.Close()
 
 		b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-		p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+		p := newTestProxy(&b, nil, nil)
 
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 		ctx.Request.Header.Set("Connection", "X-Secret, x-also-secret ,close")
@@ -1519,7 +1557,7 @@ func TestConnectionNominatedHeadersStripped(t *testing.T) {
 		ctx.Request.Header.Set("X-Also-Secret", "too")
 		ctx.Request.Header.Set("X-Stays", "yes")
 
-		assert.NoError(t, p.ReverseProxyHandler(&ctx))
+		assert.NoError(t, p.serveClientRequest(&ctx))
 		assert.Empty(t, seen.Get("X-Secret"))
 		assert.Empty(t, seen.Get("X-Also-Secret"))
 		assert.Empty(t, seen.Get("Connection"))
@@ -1536,14 +1574,14 @@ func TestConnectionNominatedHeadersStripped(t *testing.T) {
 		defer bServer.Close()
 
 		b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-		p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+		p := newTestProxy(&b, nil, nil)
 
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 		ctx.Request.SetHost("spoofed.example")
 		ctx.Request.Header.Set("Connection", "Host, X-Forwarded-For")
 		ctx.Request.Header.Set("X-Forwarded-For", "1.2.3.4")
 
-		assert.NoError(t, p.ReverseProxyHandler(&ctx))
+		assert.NoError(t, p.serveClientRequest(&ctx))
 		assert.Equal(t, b.Url, seenHost)
 		assert.Equal(t, "0.0.0.0", seen.Get("X-Forwarded-For"))
 	})
@@ -1557,14 +1595,14 @@ func TestConnectionNominatedHeadersStripped(t *testing.T) {
 		defer bServer.Close()
 
 		b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-		p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+		p := newTestProxy(&b, nil, nil)
 
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
 		ctx.Request.Header.Set("Connection", "Content-Length")
 		ctx.Request.SetBodyStream(strings.NewReader("payload"), len("payload"))
 
-		assert.NoError(t, p.ReverseProxyHandler(&ctx))
+		assert.NoError(t, p.serveClientRequest(&ctx))
 		assert.Equal(t, "payload", seenBody)
 	})
 
@@ -1577,10 +1615,10 @@ func TestConnectionNominatedHeadersStripped(t *testing.T) {
 		defer bServer.Close()
 
 		b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-		p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+		p := newTestProxy(&b, nil, nil)
 
 		ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-		assert.NoError(t, p.ReverseProxyHandler(&ctx))
+		assert.NoError(t, p.serveClientRequest(&ctx))
 		assert.Empty(t, ctx.Response.Header.Peek("X-Internal-Debug"))
 		assert.Empty(t, ctx.Response.Header.Peek("Connection"))
 		assert.Equal(t, "1", string(ctx.Response.Header.Peek("X-Resp-Stays")))
@@ -1609,7 +1647,7 @@ func TestIncrementalHeaderUniquePerRequest(t *testing.T) {
 	defer bServer.Close()
 
 	b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-	p := NewProxyClient(&b, map[string]string{"X-Incremental": "$incremental"}, nil).(*ProxyClient)
+	p := newTestProxy(&b, map[string]string{"X-Incremental": "$incremental"}, nil)
 
 	const requestCount = 1000
 	sequenceNumbers := make([]uint64, requestCount)
@@ -1619,7 +1657,7 @@ func TestIncrementalHeaderUniquePerRequest(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
-			_ = p.ReverseProxyHandler(&ctx)
+			_ = p.serveClientRequest(&ctx)
 			sequenceNumber, err := strconv.ParseUint(string(ctx.Request.Header.Peek("X-Incremental")), 10, 64)
 			assert.NoError(t, err)
 			sequenceNumbers[i] = sequenceNumber

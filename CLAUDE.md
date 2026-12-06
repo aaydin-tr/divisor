@@ -57,6 +57,10 @@ make benchmark
 # Contender is not in the Equivalent setup. The "Benchmark smoke" PR check runs it
 make benchmark-smoke
 
+# Full benchmark of the current branch on GitHub (the Benchmark workflow, run from main's
+# tool; never publishes). Needs gh; refuses uncommitted changes or a branch not pushed as is
+make benchmark-ci
+
 # The benchmark module's own tests (its own Go module, like integration-test;
 # CI runs them with -race)
 go -C benchmark test -race ./...
@@ -131,7 +135,17 @@ helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor -f values.yaml
   pool.Balancer`; `pool.Balancer` is `Join(*Backend)` / `Leave(*Backend)`,
   called by the Pool (single writer) on liveness transitions and Reloads, and
   `Pick(ctx)`, which runs on request goroutines and returns nil when nothing
-  is Alive. round-robin, random, least-connection and least-response-time
+  is Alive. `PickUntried(ctx, triedBackends)` is the Retry's pick: by the
+  Balancer's own rule among the Alive Backends not in `triedBackends`
+  (identity, never address), nil when none is left; the success path never
+  calls it. round-robin, random and least-connection Pick as usual over the
+  untried (`Rotation.UntriedAliveBackends`); w-round-robin takes turns over the
+  untried Backends' slots only; ip-hash takes the ring's next untried owner
+  (`ConsistentHash.OwnerOfSkipping`: where that Client IP lands once the tried
+  ones Leave); least-response-time compares two untried Backends (the median
+  taken over them), never claims a Trial request and skips a suspect Backend
+  (`IProxyClient.ScoreExpired()`: its Trial request due or in flight), nil when
+  only suspect ones are left. round-robin, random, least-connection and least-response-time
   embed `pool.Rotation` (copy-on-write Alive slice); w-round-robin keeps its
   own copy-on-write slot slice, rebuilt on every Join/Leave; ip-hash (a `pool.RingBalancer`) places each Backend on the ring
   (`pkg/consistent`, generic over the position's owner) by its address and
@@ -154,15 +168,56 @@ unknown, starts the loop and returns a `core.LoadBalancer`
 Pool plus the balancer as the rest of the process sees them. Zero Alive Backends at boot is a served state (a warning
 is logged, requests get 503, Backends Rejoin via Probes), so divisor can
 start before its Backends. `Serve` answers 503 (`proxy.NoAliveBackends`)
-when `Pick` returns nil.
+when `Pick` returns nil, else hands the request and the picked Backend's proxy
+client to `proxy.ClientRequestHandler.Serve` with the Attempt loop (ADR 0011),
+which returns the last Attempt: forward the first; only when it ended in a
+Connection failure (`EndedInConnectionFailure`, the success path's one extra
+branch) and `server.disable_retry` is off, `retryOnUntriedBackends` asks
+`PickUntried` with every Backend tried so far and runs a Retry
+(`Attempt.RetryAt`), at most `maxRetries` (2). nil from `PickUntried` ends it
+with the last failure (502, never 503). All Attempts share one
+`server.proxy_timeout` budget from the first Attempt's forward
+(`Attempt.Forward` starts each Attempt's clock, its Score's too, so `OnRequest`
+is outside both): the first Attempt keeps its Backend's whole `proxy_timeout`
+(`DoTimeout`), a Retry gets what is left (`DoDeadline`), and `RetryAt` returns
+nil with nothing left, so the client gets 504 without another Attempt. A Retry
+(`IProxyClient.PrepareRetry`) rewrites `Host` and the `$incremental` headers
+only while they still hold the failed Attempt's values (a Middleware's own
+survive); each Retry links the Attempt it follows
+(`Attempt.retryLink.failedAttempt`, allocated on the failure path so the first
+Attempt stays one pointer bigger), so the failed ones are listed in order.
 
 ### Proxy Layer
 
-`internal/proxy` handles the actual HTTP proxying:
+`internal/proxy` handles the actual HTTP proxying, split in two:
+- The client request, once (`ClientRequestHandler`, `client_request.go`; one per process, built by `core.NewBalancer`
+  from `custom_headers` and the Middleware executor; belongs to no Backend): the Access log entry, the once-only
+  preparation (`prepareClientRequest`: hop-by-hop and Connection-nominated headers, trailers, URI credentials,
+  `X-Forwarded-For`, `$remote_addr`/`$time`/`$uuid`), `OnRequest` (after the first Attempt is prepared, so it sees
+  that Backend as `Host`; a Short-circuit or error hands back its Trial request), `OnResponse`, the 502/504/500
+  answer, the Streamed response hand-over, and the answered-request metrics under the last Attempt's Backend
+- One Attempt at one Backend (`Attempt`, `attempt.go`, through `IProxyClient.PrepareAttempt`/`ForwardAttempt`):
+  count the request and consume its Request sequence number, set `Host` and `$incremental`, forward, record the
+  Score, count a failure by reason. `ForwardAttempts` (`core`'s Attempt loop) runs them; the first Attempt
+  shares the Middleware context's allocation (`clientRequestState`), so the success path allocates as before.
+  `Attempt.EndedInConnectionFailure()` is the Retry's condition (`classifyBackendFailure`: the pinned dialer marks
+  its errors, `boundDialByRequestTimeLeft`, all but divisor's own exhausted descriptors, buffers or local ports:
+  `localResourceExhaustionErrnos`, per OS, stay `other`, not Retried, no idle-connection close). An Attempt that
+  reached a connection is never a Connection failure, whatever its last error: fasthttp's Repeat of an idempotent
+  request on the same Backend may end with a failed dial, so the pinned `RetryIfErr`
+  (`repeatIdempotentRequestNotingItReachedAConnection`, fasthttp's own rule; fasthttp calls it only after a send that
+  took a connection) notes it on the request, and the failure path takes the note
+  (`takeReachedAConnectionNote`): `other`, 502, not Retried, idle connections still closed. The proxy client pins `DialTimeout`, not `Dial` (fasthttp passes only
+  `DialTimeout` what is left of the request's timeout), so each dial ends by min(3s `DefaultDialTimeout`, the
+  Attempt's share of the `proxy_timeout` budget): a dial the budget cut short is a timeout (504, never Retried), a
+  dial that timed out on its own 3s a Connection failure. Tests inject a black-holed dial through
+  `proxy.NewProxyClientDialing` (`core/dial_bound_test.go`). A Connection failure, or a connection the Backend closed
+  (`fasthttp.ErrConnectionClosed`) or reset (errno, `connection_reset_*.go`), closes that Backend's idle pooled
+  connections (`HostClient.CloseIdleConnections`, never those in use; ADR 0011); a timeout closes nothing
 - `ProxyClient` wraps `fasthttp.HostClient` for each backend
 - Removes hop-by-hop headers (Connection, Keep-Alive, etc.)
 - Sets `X-Forwarded-For` header with client IP
-- Forwards headers as the client sent them: no default `Content-Type` or `User-Agent`; URI userinfo becomes `Authorization: Basic` in `preReq` (a client Authorization header wins)
+- Forwards headers as the client sent them: no default `Content-Type` or `User-Agent`; URI userinfo becomes `Authorization: Basic` in `prepareClientRequest` (a client Authorization header wins)
 - Supports custom headers with special variables: `$remote_addr`, `$time`, `$uuid`, `$incremental`
 - Tracks metrics: total requests, average response time, last use time, Pending requests (an open stream counts until it ends) for `/stats`;
   for `/metrics` (ADR 0014), fixed arrays of atomics read by `ProxyClient.Metrics()`: status-code counts
@@ -181,11 +236,11 @@ when `Pick` returns nil.
   Trial request state (`noTrialRequest` → `trialRequestDue` on `ExpireRecentResponseTime`, which
   leaves a due or claimed one alone → `trialRequestClaimed` on `ClaimTrialRequest`): the next sample replaces the Score instead of
   averaging in (`consumeScoreExpiry`), and an `OnRequest` Middleware answering the claimed
-  request hands it back (`handBackTrialRequest`)
+  request hands it back (`HandBackTrialRequest`)
 - Streamed responses (`server.streaming`, ADR 0007) live in `streaming.go`:
   `forwardAllowingStream` applies the streaming rule; a `streamedBody` is
   attached to the response and pumped by the server after
-  `ReverseProxyHandler` returns, re-arming the idle deadline before every
+  `ClientRequestHandler.Serve` returns, re-arming the idle deadline before every
   Read through the dialer-wrapped `backendConn`, and the client write
   deadline after it (`boundClientWrites`: fasthttp `ctx.SetWriteDeadline`,
   net/http `ResponseController.SetWriteDeadline`, never past
@@ -225,9 +280,14 @@ when `Pick` returns nil.
   before the config parses and re-initializes it (plus the access logger)
   from the validated config after `PrepareConfig`. The access logger lives in
   `pkg/logger/access.go`; `internal/proxy` emits at request completion
-  (`ReverseProxyHandler` and the `NoAliveBackends` 503 path; a Streamed
+  (`ClientRequestHandler.Serve` and the `NoAliveBackends` 503 path; a Streamed
   response's line at stream end, `streamedBody.logAccessAtEnd`), gated by
-  `logger.AccessLogEnabled()`
+  `logger.AccessLogEnabled()`. One line per client request: `backend` and
+  `request_seq` are the last Attempt's, `failed_backends` (`AccessLogEntry.FailedBackends`,
+  omitted when empty, so a line without a Retry is unchanged) the earlier ones in Attempt order
+  (`Attempt.earlierFailedAttempts`). The Application log gets one Info line per failed Attempt
+  (`logAttemptFailure`), the last one included, written in Attempt order once the last Attempt
+  returns and before `OnResponse`, whatever `OnResponse` then does
 
 ### Monitoring
 
@@ -378,7 +438,7 @@ var balancers = map[string]func(*config.Config) pool.Balancer{
     // ...
 }
 ```
-A new balancer is one package implementing `Join`/`Leave`/`Pick` plus a map entry; it never touches liveness.
+A new balancer is one package implementing `Join`/`Leave`/`Pick`/`PickUntried` plus a map entry; it never touches liveness.
 
 ### Backend Health Checking
 The Pool owns it: one Probe loop per process, stopped by closing a channel and drained on `Shutdown`. A Down Backend stays registered (and in `Stats()`) and Rejoins when a Probe succeeds, its pooled connections closed first (it may have restarted while Down).
@@ -391,11 +451,11 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
 
 ## Testing Notes
 
-- Tests use the test doubles in `mocks/mocks.go`: `MockProxy` (counts the requests it served, as `TotalRequestCount`/`Stat` report them), `MockBalancer`, `NewBackends(n)`, `RecordingBalancer` (records Join/Leave), `ProbeTable` (per-Backend Probe answers), `RequestFrom(ip)`
-- `core/pool/pool_test.go` drives the Pool through `NewPool` + `ProbeAllBackends` with a `RecordingBalancer` (the real ip-hash Balancer where ring placement after a Reload is the point); each balancer package has a selection-only `*_test.go` that feeds `Join`/`Leave` and asserts `Pick`; `core/balancer_test.go` covers `NewBalancer`, `Serve` (forward vs 503) and `Pick` racing a Probe round for every balancer
+- Tests use the test doubles in `mocks/mocks.go`: `MockProxy` (counts the requests routed to it in `PrepareAttempt`, as `TotalRequestCount`/`Stat` report them; every Attempt it forwards succeeds), `MockBalancer`, `NewBackends(n)`, `RecordingBalancer` (records Join/Leave), `ProbeTable` (per-Backend Probe answers), `RequestFrom(ip)`
+- `core/pool/pool_test.go` drives the Pool through `NewPool` + `ProbeAllBackends` with a `RecordingBalancer` (the real ip-hash Balancer where ring placement after a Reload is the point); each balancer package has a selection-only `*_test.go` that feeds `Join`/`Leave` and asserts `Pick`; `core/balancer_test.go` covers `NewBalancer`, `Serve` (forward vs 503) and `Pick` and `PickUntried` racing a Probe round for every balancer
 - Config validation tested in `pkg/config/config_test.go`; the Reload classifier in `pkg/config/reload_test.go` (YAML tables through `PlanReload`)
 - `internal/reload/reload_test.go` drives the Reloader against a temp config file with a recording Target and an observed zap logger; `watch_test.go` drives the config file watch through real file edits (in place, bursts, a ConfigMap `..data` swap — skipped where symlinks need privileges, e.g. Windows) with a short quiet period and a channel Target
-- Proxy behavior tested in `internal/proxy/proxy_test.go`; Streamed responses in `streaming_test.go` and `access_log_test.go`, each test run on every listener stack (`onEveryListenerStack`: fasthttp, net/http HTTP/2, net/http HTTP/1.1) against `httptest` Backends that emit delayed frames (or flood a client that stops reading), asserting what reaches the client and what the Backend sees
+- Proxy behavior tested in `internal/proxy/proxy_test.go` through `testProxy` (a `ProxyClient` served by a `ClientRequestHandler` as the only Backend, one Attempt per request: `serveClientRequest`); `core/serve_test.go` drives `core.NewBalancer` + the real proxy client with recording `httptest` Backends, and `core/retry_test.go` the Retry through it (refused Backends are closed listeners, `refusedAddress`; a slowly refused Backend is `slowlyRefusedAt`, a black-holed one `blackHolingAt` in `dial_bound_test.go`; every listener stack and `server.streaming` value via `onEveryListenerStackAndStreamingValue` from `dead_connections_test.go`); Streamed responses in `streaming_test.go` and `access_log_test.go`, each test run on every listener stack (`onEveryListenerStack`: fasthttp, net/http HTTP/2, net/http HTTP/1.1) against `httptest` Backends that emit delayed frames (or flood a client that stops reading), asserting what reaches the client and what the Backend sees
 - `/metrics` is tested as requests in, scraped text out: `internal/monitoring/scraped_divisor_test.go`'s `startScrapedDivisor` runs `core.NewBalancer` + the real proxy client on a listener stack (`onEveryListenerStack`) with the Monitoring server, and tests assert parsed series (`requests_total_test.go`, `request_duration_test.go`, `backend_failures_total_test.go`, `prometheus_test.go`)
 - `internal/server/graceful_shutdown_test.go` guards the Graceful shutdown guarantee through the real proxy path (`core.NewBalancer` + `proxy.NewProxyClient` in front of an `httptest` Backend that records the requests it served): keep-alive POST clients and a few shutdowns on every listener stack (fasthttp plain and over TLS; net/http with HTTP/1.1 and HTTP/2 clients), and no served request may go unanswered; the same for pipelining clients on the fasthttp stacks. Statistical, not deterministic: red on fasthttp v1.77.0 (before its idle-claim fix) on nearly every run
 - The benchmark module (`benchmark/`, its own Go module) runs its unit tests with `-race` and its own golangci-lint step in the Test and Linter workflows. The "Benchmark smoke" PR check (`.github/workflows/benchmark-smoke.yml`, wired into `pr.yml` like the Release dry-run: a detect job runs it only when `benchmark/`, `.github/workflows/benchmark*.yml`, or the release image inputs it rebuilds — `Dockerfile`, `main.go`, `.goreleaser.yaml` — changed) builds the PR's divisor and runs `release-benchmark --smoke`: every Contender must be ready, answer only 2xx, spread evenly over the 4 Benchmark backends, forward `X-Forwarded-For` and keep its Backend connections alive (`benchmark/equivalentsetup`), else the job fails naming the Contender and the check
@@ -433,7 +493,12 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
   the Access log line at stream end; response batching — `responsebatching*_test.go`
   runs each scenario on a one-CPU divisor (`ScenarioSpec.CPULimit: 1` adds `GOMAXPROCS=1`:
   Go rounds a quota under 2 up to 2) with batching on and off, under the loads in `load_test.go`;
-  keep-alive and pipelining also run on two CPUs, and keep-alive on three, where it never batches.)
+  keep-alive and pipelining also run on two CPUs, and keep-alive on three, where it never batches;
+  the Retry — `retry_test.go` kills one of three Echo backends under mixed GET and POST load
+  on HTTP/1.1 and HTTP/2: until the Probe marks it Down only a request that took a dead pooled
+  connection fails (a 502, GETs and POSTs together within `maxFailedRequestsAfterAKill`), and no request is served
+  twice (the Echo backend's `/counters/all`); with `ScenarioSpec.DisableRetry` the killed
+  Backend's third gets 502, and `TestUnreachableBackendGets502` kills every Backend.)
 
 ## Agent skills
 

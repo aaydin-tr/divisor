@@ -163,9 +163,9 @@ func TestAllBackendsDownAtBootServes503ThenRejoins(t *testing.T) {
 
 func TestUnreachableBackendGets502(t *testing.T) {
 	t.Parallel()
-	// SPEC (1.0, grilling Q13): while a dead backend is still in rotation
-	// (long Probe interval), requests routed to it must surface 502 Bad
-	// Gateway.
+	// SPEC (1.0, grilling Q13): while dead Backends are still in rotation
+	// (long Probe interval), a request no Backend accepts a connection for
+	// must surface 502 Bad Gateway, also after a Retry on another Backend.
 	s := startScenario(t, ScenarioSpec{
 		Name:              "fo502",
 		Type:              "round-robin",
@@ -175,24 +175,17 @@ func TestUnreachableBackendGets502(t *testing.T) {
 		},
 	})
 
+	s.KillBackend(t, "a")
 	s.KillBackend(t, "b")
 
-	sawFailure := false
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 6; i++ {
 		res, err := s.Request(http.MethodGet, fmt.Sprintf("/dead?n=%d", i), nil, nil)
 		if err != nil {
 			t.Fatalf("request %d failed at transport level: %v", i, err)
 		}
-		if res.StatusCode == http.StatusOK {
-			continue
-		}
-		sawFailure = true
 		if res.StatusCode != http.StatusBadGateway {
-			t.Fatalf("request %d to the Down Backend got %d, want 502 Bad Gateway (1.0 spec)", i, res.StatusCode)
+			t.Fatalf("request %d with every Backend unreachable got %d, want 502 Bad Gateway (1.0 spec)", i, res.StatusCode)
 		}
-	}
-	if !sawFailure {
-		t.Fatalf("no request was routed to the dead backend; round-robin should have alternated onto it")
 	}
 }
 

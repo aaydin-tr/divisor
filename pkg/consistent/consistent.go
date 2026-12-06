@@ -114,3 +114,20 @@ func (c *ConsistentHash[Owner]) OwnerOf(hash uint32) (Owner, bool) {
 	}
 	return ring.placementsAt[ring.positions[i]][0].owner, true
 }
+
+// OwnerOfSkipping returns the owner OwnerOf would give once every skipped
+// owner's nodes were removed; false when no other owner is left.
+func (c *ConsistentHash[Owner]) OwnerOfSkipping(hash uint32, skippedOwners []Owner) (Owner, bool) {
+	ring := c.ring.Load()
+	start, _ := slices.BinarySearch(ring.positions, hash)
+	for step := range len(ring.positions) {
+		position := ring.positions[(start+step)%len(ring.positions)]
+		for _, placed := range ring.placementsAt[position] {
+			if !slices.Contains(skippedOwners, placed.owner) {
+				return placed.owner, true
+			}
+		}
+	}
+	var noOwner Owner
+	return noOwner, false
+}

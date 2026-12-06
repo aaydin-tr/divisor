@@ -11,7 +11,7 @@ BINARY := $(BUILD_DIR)/$(BINARY_NAME)$(BINARY_EXT)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build run install generate fmt fmt-check vet lint test benchmark benchmark-smoke tidy check clean release release-check tag
+.PHONY: help build run install generate fmt fmt-check vet lint test benchmark benchmark-smoke benchmark-ci tidy check clean release release-check tag
 
 help: ## Show available targets
 	@printf "%s\n" \
@@ -30,6 +30,7 @@ help: ## Show available targets
 		"  test             Run all tests verbosely" \
 		"  benchmark        Run the Release benchmark on this checkout (Docker; never publishes)" \
 		"  benchmark-smoke  Run the PR check's short smoke run of the Release benchmark (Docker)" \
+		"  benchmark-ci     Run the Benchmark workflow on GitHub for the current branch (never publishes)" \
 		"  tidy             Tidy Go module dependencies" \
 		"  check            Run formatting, vet, lint, and tests" \
 		"  clean            Remove build artifacts" \
@@ -69,6 +70,20 @@ benchmark: ## Run the Release benchmark on this checkout; results in benchmark/r
 
 benchmark-smoke: ## Run the smoke run the PR check runs: fails when a Contender is not in the Equivalent setup
 	$(GO) -C benchmark run ./cmd/release-benchmark --checkout .. --results results --smoke
+
+# The workflow checks the branch out from origin, so what is measured is the pushed commit.
+benchmark-ci: ## Run the Benchmark workflow on GitHub for the current branch, never publishing
+	@refuse() { printf 'make benchmark-ci: %s\n' "$$1" >&2; exit 1; }; \
+	current_branch=$$(git symbolic-ref --quiet --short HEAD) || refuse "HEAD is detached: check out the branch to benchmark"; \
+	[ -z "$$(git status --porcelain --untracked-files=no)" ] \
+		|| { git status --short --untracked-files=no >&2; refuse "the changes listed above are not committed, so the run would not measure them"; }; \
+	git fetch --quiet origin "$$current_branch" || refuse "$$current_branch is not on origin: push it first"; \
+	[ "$$(git rev-parse HEAD)" = "$$(git rev-parse FETCH_HEAD)" ] \
+		|| refuse "$$current_branch differs from origin/$$current_branch: push or pull until they match"; \
+	gh workflow run benchmark.yml --ref main -f ref="$$current_branch" -f publish=false \
+		|| refuse "could not start the Benchmark workflow"; \
+	printf 'Started the Benchmark workflow on %s (%s); follow it with: gh run watch\n' \
+		"$$current_branch" "$$(git log -1 --format='%h %s')"
 
 tidy: ## Tidy Go module dependencies
 	$(GO) mod tidy

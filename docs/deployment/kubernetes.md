@@ -148,9 +148,16 @@ clients to stop reusing their connections: each HTTP/1.1 response written
 during shutdown carries `Connection: close`, and an HTTP/2 client gets a
 `GOAWAY`. A client can still see a request fail, for example one sent on a
 keep-alive connection that divisor closes at that moment. A request that fails
-because divisor is shutting down never reached a Backend. A client can't tell
-this failure from a crashed pod, though, so retry a failed request only if
-repeating it is safe.
+because divisor is shutting down never reached a Backend.
+
+Your Backends' pods come and go too. When divisor cannot connect to a Backend
+pod that was deleted or crashed, it sends the request to another Alive Backend
+itself (a [Retry](../configuration.md#retry)), so a Backend rollout costs
+clients no errors for that, only time. What still fails is a request divisor
+had already sent to a Backend pod that stopped with it: that pod may have
+acted on it, so divisor answers `502` instead of sending it again. A client
+can't tell that `502` from a failure during divisor's own shutdown, so retry a
+failed request only if repeating it is safe.
 
 ## CPU and memory
 
@@ -218,8 +225,11 @@ on Kubernetes the ConfigMap edit is the Reload trigger.
 Divisor reuses a resolved Backend IP for `server.dns_cache_duration` (default
 `60s`), both for traffic and for Probes. Pod IPs change whenever a pod is
 replaced: with the default, divisor could keep dialing the old pod's IP for up
-to a minute after `app-0` comes back with a new one. Both the chart and the
-example set `5s`, so a replaced pod is reached within seconds. See
+to a minute after `app-0` comes back with a new one. The old IP usually no
+longer answers at all, so each request routed there waits up to 3 seconds for
+a connection before divisor Retries it on another Backend, until a Probe marks
+`app-0` Down. Both the chart and the example set `5s`, so a replaced pod is
+reached within seconds. See
 [Configuration](../configuration.md#server-settings).
 
 ## Monitoring and logs

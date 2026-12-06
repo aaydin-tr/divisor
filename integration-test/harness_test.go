@@ -111,6 +111,9 @@ type ScenarioSpec struct {
 	DisableResponseBatching bool
 	// DisableKeepalive renders server.disable_keepalive: true.
 	DisableKeepalive bool
+	// DisableRetry renders server.disable_retry: true, so a request whose
+	// Backend refuses the connection gets 502 instead of another Backend.
+	DisableRetry bool
 	// DNSCacheDuration renders server.dns_cache_duration: how long divisor
 	// reuses a Backend's resolved IP, for Probes and proxying alike.
 	DNSCacheDuration time.Duration
@@ -160,6 +163,24 @@ func (e *Echo) Counter(t *testing.T, key string) uint64 {
 		t.Fatalf("decode counter %q of %s: %v", key, e.ID, err)
 	}
 	return out.Count
+}
+
+// AllCounters returns every counter of the Echo backend by key, as Counter
+// reads one.
+func (e *Echo) AllCounters(t *testing.T) map[string]uint64 {
+	t.Helper()
+	resp, err := ctlClient.Get(e.url("/counters/all"))
+	if err != nil {
+		t.Fatalf("read the counters of %s: %v", e.ID, err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Counts map[string]uint64 `json:"counts"`
+	}
+	if err := decodeJSON(resp.Body, &out); err != nil {
+		t.Fatalf("decode the counters of %s: %v", e.ID, err)
+	}
+	return out.Counts
 }
 
 type Scenario struct {
@@ -459,6 +480,9 @@ func renderConfig(t *testing.T, s *Scenario) (string, string) {
 	}
 	if s.Spec.DisableKeepalive {
 		server["disable_keepalive"] = true
+	}
+	if s.Spec.DisableRetry {
+		server["disable_retry"] = true
 	}
 	if s.Spec.DNSCacheDuration > 0 {
 		server["dns_cache_duration"] = s.Spec.DNSCacheDuration.String()

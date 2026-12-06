@@ -3,38 +3,57 @@ package mocks
 import (
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/aaydin-tr/divisor/core/pool"
 	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/internal/proxy"
 	"github.com/aaydin-tr/divisor/pkg/config"
-	"github.com/aaydin-tr/divisor/pkg/middleware"
 	"github.com/valyala/fasthttp"
 )
 
 // MockProxy satisfies proxy.IProxyClient with values a test sets directly
-// (Pending, ResTime in ms); Stat counts the requests it served.
+// (Pending, ResTime in ms); Stat counts the requests routed to it, and every
+// Attempt it forwards gets a response.
 type MockProxy struct {
-	Addr               string
-	ResTime            float64
-	Pending            int
-	IsCalled           bool
-	CloseCalled        bool
-	middlewareExecutor *middleware.Executor
+	Addr        string
+	ResTime     float64
+	Pending     int
+	IsCalled    bool
+	CloseCalled bool
 	// Guards ResTime in the methods: the Probe loop resets it while
 	// selection reads it, and the real ProxyClient is atomic there.
 	resTimeMu       sync.Mutex
 	requestCount    atomic.Uint64
 	trialRequestDue atomic.Bool
+	// scoreExpired lasts from ExpireRecentResponseTime until an Attempt forwarded here samples the Score.
+	scoreExpired atomic.Bool
 }
 
-func (m *MockProxy) ReverseProxyHandler(ctx *fasthttp.RequestCtx) error {
-	m.IsCalled = true
-	m.requestCount.Add(1)
-	return nil
+func (m *MockProxy) Address() string { return m.Addr }
+
+func (m *MockProxy) PrepareAttempt(*fasthttp.Request) uint64 {
+	return m.requestCount.Add(1)
 }
+
+func (m *MockProxy) PrepareRetry(*fasthttp.Request, string, uint64) uint64 {
+	return m.requestCount.Add(1)
+}
+
+func (m *MockProxy) ForwardAttempt(*fasthttp.Request, *fasthttp.Response, time.Time, time.Time) proxy.AttemptOutcome {
+	m.IsCalled = true
+	m.scoreExpired.Store(false)
+	return proxy.AttemptOutcome{}
+}
+
+func (m *MockProxy) HandBackTrialRequest() {
+	m.trialRequestDue.Store(true)
+}
+
+func (m *MockProxy) RecordAnsweredRequest(int, time.Duration) {}
 
 func (m *MockProxy) Stat() types.ProxyStat {
 	return types.ProxyStat{
@@ -71,10 +90,16 @@ func (m *MockProxy) ResetRecentResponseTime() {
 	m.ResTime = 0
 	m.resTimeMu.Unlock()
 	m.trialRequestDue.Store(false)
+	m.scoreExpired.Store(false)
 }
 
 func (m *MockProxy) ExpireRecentResponseTime() {
 	m.trialRequestDue.Store(true)
+	m.scoreExpired.Store(true)
+}
+
+func (m *MockProxy) ScoreExpired() bool {
+	return m.scoreExpired.Load()
 }
 
 func (m *MockProxy) ClaimTrialRequest() bool {
@@ -86,8 +111,8 @@ func (m *MockProxy) Close() error {
 	return nil
 }
 
-func CreateNewMockProxy(b *config.Backend, h map[string]string, middlewareExecutor *middleware.Executor) proxy.IProxyClient {
-	return &MockProxy{Addr: b.Url, IsCalled: false, middlewareExecutor: middlewareExecutor}
+func CreateNewMockProxy(b *config.Backend, _ map[string]string) proxy.IProxyClient {
+	return &MockProxy{Addr: b.Url}
 }
 
 // MockBalancer satisfies types.IBalancer with a no-op handler, for tests that
@@ -168,6 +193,17 @@ func (r *RecordingBalancer) Pick(*fasthttp.RequestCtx) *pool.Backend {
 		return nil
 	}
 	return r.aliveBackends[0]
+}
+
+func (r *RecordingBalancer) PickUntried(_ *fasthttp.RequestCtx, triedBackends []*pool.Backend) *pool.Backend {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, alive := range r.aliveBackends {
+		if !slices.Contains(triedBackends, alive) {
+			return alive
+		}
+	}
+	return nil
 }
 
 // Snapshot returns copies of the Join and Leave calls seen so far.

@@ -118,29 +118,34 @@ more entries, including `file` Middlewares and a disabled one.
 
 ### `OnRequest(ctx)`
 
-Runs before the Backend is asked. The Backend is already picked, and
-`ctx.Request` is the request as divisor will forward it: hop-by-hop headers
-removed, `Host` set to the Backend's address, the Client IP appended to
-`X-Forwarded-For`, `custom_headers` applied. The request body is complete
+Runs once per request, before the Backend is asked. The Backend is already
+picked, and `ctx.Request` is the request as divisor will forward it:
+hop-by-hop headers removed, `Host` set to the Backend's address, the Client
+IP appended to `X-Forwarded-For`, `custom_headers` applied. The request body is complete
 (`ctx.Request.Body()`): requests are buffered, never streamed. Header names
 are normalized, so `ctx.Request.Header.Peek("X-Api-Key")` matches whatever
 case the client sent. Whatever you change is what the Backend receives.
 
+The Backend whose address `OnRequest` sees in `Host` may not be the one that
+answers: see [Retries](#retries).
+
 ### `OnResponse(ctx, err)`
 
-Runs after the attempt to get the Backend's response, whether it succeeded or
-not.
+Runs once per request, after the last attempt to get a Backend's response,
+whether it succeeded or not.
 
 - `err == nil`: `ctx.Response` holds the Backend's response, whatever its
   status: a Backend's own `500` is a response, not a failure. The body is
   complete and exactly as the Backend sent it (still compressed if it set
   `Content-Encoding`; `ctx.Response.BodyUncompressed()` decodes it). A
   [Streamed response](#streamed-responses) is the exception.
-- `err != nil`: the Backend gave no complete response (refused, reset, timed
-  out under `server.proxy_timeout`). Whatever it sent before failing (status,
-  headers, part of a body) is discarded before any `OnResponse` hook runs:
-  `ctx.Response` starts empty, so none of the failed Backend's headers
-  (`Set-Cookie`, `Cache-Control`, ...) reach the client. If every hook returns
+- `err != nil`: divisor got no complete response: the last Backend tried
+  failed (refused, reset, timed out under `server.proxy_timeout`). A request
+  that a [Retry](#retries) got answered arrives with `err == nil`. Whatever
+  the Backend sent before failing (status, headers, part of a body) is
+  discarded before any `OnResponse` hook runs: `ctx.Response` starts empty,
+  so none of the failed Backend's headers (`Set-Cookie`, `Cache-Control`,
+  ...) reach the client. If every hook returns
   `nil`, divisor then answers `502 {"message":"bad gateway"}`, or
   `504 {"message":"gateway timeout"}` for a timeout: it sets the status, body
   and `Content-Type`, and keeps the other headers your Middleware added. To
@@ -237,14 +242,42 @@ func (f *Fallback) OnResponse(ctx *middleware.Context, err error) error {
   Short-circuits.
 - Hop-by-hop headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`, ...)
   are removed from a Short-circuit response as from any other.
-- A Short-circuited request still counts against the picked Backend: its
-  request count and sequence number (`$incremental`)
-  advance. Its Access log line names that Backend and carries
+- A Short-circuited request still counts against the Backend it was going
+  to: its request count and sequence number (`$incremental`) advance. From
+  `OnRequest` that is the picked Backend; from `OnResponse`, the Backend of
+  the last attempt. Its Access log line names that Backend and carries
   `"short_circuit": true`.
 
 Why a sentinel and not a method on `ctx`: the return value alone then decides
 what happens (`nil` continues, the sentinel sends your response, any other
 error is a `500`), with no flag to check besides it.
+
+## Retries
+
+When divisor cannot open a connection to the picked Backend, it sends the
+request to another Alive Backend: a [Retry](configuration.md#retry), at most
+twice per request. Your hooks see one request, however many Backends it
+tries:
+
+- `OnRequest` and `OnResponse` each run once. `OnRequest` runs before the
+  first attempt and is not run again for a Retry, so an auth check or a rate
+  limiter counts the request once. `OnResponse` runs after the last attempt
+  and sees an error only when that one failed too.
+- `OnRequest` sees the first picked Backend's address in `Host`, which may not
+  be the Backend that answers. Divisor sets `Host` to each new Backend's
+  address for a Retry, except when your `OnRequest` changed `Host`: a `Host`
+  you set is what every Backend receives. Set it with
+  `ctx.Request.SetHost("...")`; `ctx.Request.Header.SetHost` does not reach
+  the Backend, Retry or not, because divisor writes the request's own host
+  over that header when it sends the request.
+- A `custom_headers` header set to `$incremental` follows the same rule: for
+  a Retry divisor sets it to the new Backend's sequence number, except when
+  your `OnRequest` changed it.
+- What else you change in `OnRequest` (headers, path, body) goes to every
+  Backend the request tries, as you left it.
+- A Short-circuit from `OnRequest` still means no Backend is asked.
+
+No hook is told which Backend an attempt goes to.
 
 ## Rules every Middleware must follow
 
@@ -306,9 +339,12 @@ Backends to declare a length, or streaming off.
 3. `OnRequest` hooks run in config order. A Short-circuit sends the
    Middleware's response; any other error answers `500`. Either way the
    Backend is never asked and no `OnResponse` runs.
-4. The request is forwarded to the Backend; its response, or the failure, is
-   captured (a Streamed response at its status and headers). On a failure,
-   whatever the Backend sent is discarded.
+4. The request is forwarded to the Backend. If divisor cannot connect to it,
+   it Retries the request on another Alive Backend the request has not tried,
+   at most twice and within `server.proxy_timeout`; `OnRequest` does not run
+   again. The last attempt's response, or its failure, is captured (a
+   Streamed response at its status and headers). On a failure, whatever the
+   Backend sent is discarded.
 5. `OnResponse` hooks run in reverse config order with the Backend failure as
    `err` (`nil` on success). A Short-circuit sends the Middleware's response;
    any other error answers `500`.
@@ -327,7 +363,12 @@ flowchart TD
     OnReq -->|other error| E500a([500 middleware error])
     OnReq -->|all nil| Proxy[Forward to the Backend]
 
-    Proxy --> OnRes{OnResponse hooks<br/>reverse config order}
+    Proxy --> Connected{Connected to<br/>the Backend?}
+    Connected -->|Yes| OnRes{OnResponse hooks<br/>reverse config order}
+    Connected -->|No| Untried{Retry: an untried Alive Backend,<br/>time left, under 2 Retries?}
+    Untried -->|Yes| Retry[Forward to that Backend]
+    Retry --> Connected
+    Untried -->|No| OnRes
 
     OnRes -->|ErrShortCircuit| SendRes([Send the Middleware's response<br/>Backend's response or failure replaced])
     OnRes -->|other error| E500b([500 middleware error<br/>Backend's response discarded])

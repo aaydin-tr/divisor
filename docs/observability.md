@@ -39,6 +39,12 @@ Lines worth alerting on:
 | `Reload rejected, divisor keeps serving the running config` | `error` | A Reload was refused; its `error` field names why (see [Reload](configuration.md#reload)) |
 | `Graceful shutdown timeout reached, forcing shutdown` | `warn` | Shutdown hit `server.graceful_shutdown_timeout`; divisor exits `1` |
 
+When a Backend gives no response, divisor logs `error when proxying the
+request: ` and the error at `info` level, once for every attempt that failed:
+a request [Retried](configuration.md#retry) on another Backend has a line
+for each Backend that failed, whatever answer the client then got, a
+Middleware's included.
+
 At `debug` level divisor also logs every Streamed response's end
 (`Streamed response ended`, with its `backend`, `cause` and
 `forwarded_bytes`).
@@ -53,6 +59,7 @@ stream. Off, it costs the request path one disabled-check.
 ```json
 {"time":"2026-10-29T16:44:56.444Z","client_ip":"172.20.0.1","method":"GET","path":"/hello","status":200,"backend":"whoami-1:80","request_seq":2,"duration_ms":0.597997,"bytes_out":198}
 {"time":"2026-10-29T16:45:12.020Z","client_ip":"172.20.0.1","method":"GET","path":"/admin","status":403,"backend":"whoami-2:80","request_seq":7,"duration_ms":0.031,"bytes_out":21,"short_circuit":true}
+{"time":"2026-10-29T16:45:30.718Z","client_ip":"172.20.0.1","method":"POST","path":"/orders","status":201,"backend":"whoami-1:80","request_seq":9,"failed_backends":["whoami-2:80"],"duration_ms":1.204,"bytes_out":198}
 {"time":"2026-10-29T16:45:47.134Z","client_ip":"172.20.0.1","method":"GET","path":"/down","status":503,"duration_ms":0,"bytes_out":35}
 ```
 
@@ -75,10 +82,11 @@ oversized header (`431`) or a read timeout (`408`).
 | `client_ip` | string | always | The Client IP: the TCP peer that opened the connection. A client-sent `X-Forwarded-For` is ignored; behind another proxy this is that proxy |
 | `method` | string | always | The method as the client sent it; a Middleware rewrite is not logged |
 | `path` | string | always | The path exactly as the client sent it, without the query string: no percent-decoding or normalizing (`/a//b/../c%20d?q=1` logs `/a//b/../c%20d`); a Middleware rewrite is not logged |
-| `status` | number | always | The status divisor sent: the Backend's, `502` for a Backend that failed or was unreachable, `504` when `server.proxy_timeout` expired, `500` when a Middleware returned an error, a Short-circuit's own status, or `503` with no Alive Backend. A Streamed response cut short keeps the status it started with |
-| `backend` | string | omitted only on the `503` no-Alive-Backend line | The Backend address that served the request, or that a Middleware short-circuited (a Short-circuit from `OnRequest` still names the Backend that was picked) |
-| `request_seq` | number | with `backend` | The Request sequence number: the request's position among all requests routed to that Backend since start, the value its `$incremental` custom header carries. A short-circuited request consumes one too |
-| `duration_ms` | number | always | Milliseconds from the request reaching divisor's proxy to the response being ready, Middlewares included; for a Streamed response, until the stream ended. `0` on the `503` no-Alive-Backend line |
+| `status` | number | always | The status divisor sent: the Backend's, `502` for a Backend that failed or that divisor could not connect to (after any [Retry](configuration.md#retry)), `504` when `server.proxy_timeout` expired, `500` when a Middleware returned an error, a Short-circuit's own status, or `503` with no Alive Backend. A Streamed response cut short keeps the status it started with |
+| `backend` | string | omitted only on the `503` no-Alive-Backend line | The address of the Backend the request's last attempt went to: the one that served it, the last one that failed, or the one a Middleware short-circuited (a Short-circuit from `OnRequest` names the Backend that was picked). The Backends tried before it are in `failed_backends` |
+| `request_seq` | number | with `backend` | The Request sequence number of the last attempt: its position among all requests routed to the Backend in `backend` since start, the value its `$incremental` custom header carries. A short-circuited request consumes one too, and so does each failed attempt at its own Backend |
+| `failed_backends` | array of strings | only when the request was [Retried](configuration.md#retry) | The addresses of the Backends divisor could not connect to before the one in `backend`, in the order it tried them: one or two. A line without it was not Retried |
+| `duration_ms` | number | always | Milliseconds from the request reaching divisor's proxy to the response being ready, Middlewares and every attempt included; for a Streamed response, until the stream ended. `0` on the `503` no-Alive-Backend line |
 | `bytes_out` | number | always | Response body bytes, headers excluded; for a Streamed response, the bytes forwarded to the client before it ended. A body a Middleware sets as a stream logs `0` |
 | `short_circuit` | bool | only when a Middleware answered | Always `true`: a Middleware [Short-circuited](middleware.md#short-circuiting) the request, from `OnRequest` or `OnResponse` |
 
@@ -127,7 +135,7 @@ probes.
 | Field | Meaning |
 | --- | --- |
 | `addr` | The Backend address |
-| `total_req_count` | Requests routed to the Backend since start, failed and short-circuited ones included (its latest `request_seq`). It counts every try at the Backend, where `divisor_requests_total` counts each client request once, so the two can differ |
+| `total_req_count` | Requests routed to the Backend since start, failed and short-circuited ones included (its latest `request_seq`). It counts every attempt at the Backend, a [Retried](configuration.md#retry) request's failed attempt included, where `divisor_requests_total` counts each client request once, under the Backend of its last attempt, so the two can differ |
 | `avg_res_time` | Lifetime average response time of the Backend's successful requests, in milliseconds; a Streamed response counts its time to the first response byte |
 | `last_use_time` | The last time divisor used a connection to the Backend |
 | `conns_count` | Open connections from divisor to the Backend, busy and idle |
@@ -150,9 +158,9 @@ a request is in the very next scrape:
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `divisor_requests_total` | `address`, `index`, `code` | Counter of the requests divisor answered, by the Backend picked and the status the client got (see [Request counts](#request-counts)) |
-| `divisor_request_duration_seconds` | `address`, `index` | Histogram of how long divisor took to answer those requests, in seconds, by the Backend picked (see [Request latency](#request-latency)) |
-| `divisor_backend_failures_total` | `address`, `index`, `reason` | Counter of the times a Backend gave no response, by why: `connect`, `timeout`, `no_free_connection` or `other` (see [Backend failures](#backend-failures)) |
+| `divisor_requests_total` | `address`, `index`, `code` | Counter of the requests divisor answered, by the Backend of the last attempt and the status the client got (see [Request counts](#request-counts)) |
+| `divisor_request_duration_seconds` | `address`, `index` | Histogram of how long divisor took to answer those requests, in seconds, by the Backend of the last attempt (see [Request latency](#request-latency)) |
+| `divisor_backend_failures_total` | `address`, `index`, `reason` | Counter of the attempts at a Backend that got no response, by why: `connect`, `timeout`, `no_free_connection` or `other` (see [Backend failures](#backend-failures)) |
 | `divisor_backend_alive` | `address`, `index` | Gauge: `1` while the Backend is Alive, `0` while it is Down |
 | `divisor_backend_connections` | `address`, `index` | Gauge of the open connections from divisor to the Backend, busy and idle |
 | `divisor_client_connections` | | Gauge of the open client connections on the HTTP/1.1 listener. Absent with `server.http_version: http2`, where divisor does not count them, rather than a misleading `0` |
@@ -190,14 +198,20 @@ A minimal scrape config is
 that line's `status` as `code` and its `backend` as `address` and `index`
 (whether the Access log is on or not):
 
+- A request counts once, however many Backends it tried: a request
+  [Retried](configuration.md#retry) after a Connection failure counts under
+  the Backend of its last attempt, the one that answered it or failed last,
+  as its Access log line names it. The failed attempts are in
+  [Backend failures](#backend-failures).
 - `code` is the exact status the client got, after every Middleware: a
-  Backend's own status, divisor's `502` (the Backend failed or was
-  unreachable) or `504` (`server.proxy_timeout` expired), a Middleware's
+  Backend's own status, divisor's `502` (the Backend failed, or divisor could
+  not connect to any Backend it tried) or `504` (`server.proxy_timeout` expired), a Middleware's
   status when it answered the request itself (a Short-circuit), or `500` when
   a Middleware returned an error. A status outside 100–599, which only a
   Middleware can set, counts as `code="other"`.
-- A request a Middleware answered or failed on counts under the Backend that
-  was picked for it, as its Access log line names it.
+- A request a Middleware answered or failed on counts under the Backend its
+  Access log line names: the picked one for `OnRequest`, the last attempt's
+  for `OnResponse`.
 - The `503` divisor answers when no Backend is Alive counts with `address=""`
   and `index=""`. A Backend's own `503` carries that Backend's labels, so
   `{code="503", address=""}` means exactly "no Alive Backend". This series is
@@ -232,7 +246,9 @@ every request `divisor_requests_total` counts under a Backend, so a Backend's
 
 - The duration runs from divisor starting on the request until it has the
   response it will send: what the client waited for divisor and the Backend
-  together, Middlewares included. It is the Access log's `duration`, except
+  together, Middlewares and every attempt included. A Retried request lands
+  in the histogram of the Backend that answered it, with the time its failed
+  attempts took. It is the Access log's `duration`, except
   for a Streamed response, whose duration ends when its headers arrive, so an
   hour-long stream does not drown the histogram.
 - Failed requests are observed too: a `504` lands at about
@@ -241,9 +257,14 @@ every request `divisor_requests_total` counts under a Backend, so a Backend's
   0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60.
 - Every Backend's histogram is there with all buckets at `0` from startup.
 
-Read latency next to the error rate above: while a Backend is down, divisor
-answers its requests with fast `502`s, which pull the low percentiles down and
-make the latency look better just as the errors rise.
+Read latency next to the error rate above. While a Backend is down and
+before a Probe notices, divisor Retries the requests it cannot connect to it
+on other Backends: a refused connection adds almost nothing, but a Backend
+whose address no longer answers adds up to 3 seconds to each, which shows in
+the high percentiles of the Backends that answered them. With the Retry off
+(`server.disable_retry`), or no other Backend Alive, those requests get fast
+`502`s instead, which pull the low percentiles down and make the latency look
+better just as the errors rise.
 
 ```promql
 # p99 latency per Backend address over the last 5 minutes, in seconds
@@ -257,15 +278,15 @@ sum by (address) (rate(divisor_request_duration_seconds_sum[5m]))
 
 ### Backend failures
 
-`divisor_backend_failures_total` counts the times divisor sent a request to a
-Backend and got no response from it, by `reason`:
+`divisor_backend_failures_total` counts the attempts divisor made at a
+Backend that got no response from it, by `reason`:
 
 | `reason` | Meaning | The client got |
 | --- | --- | --- |
-| `connect` | Divisor could not open a connection: the Backend refused it, reset it while it was being opened, or did not answer within the dial timeout (3s). No part of the request reached the Backend | `502` |
-| `timeout` | `server.proxy_timeout` expired before the Backend's response was in: exactly the `504`s divisor answered | `504` |
+| `connect` | A Connection failure: divisor could not open a connection, because the Backend refused it, reset it while it was being opened, or did not accept it within 3 seconds. No part of the request reached the Backend | The answer of a [Retry](configuration.md#retry) on another Backend; `502` when no Backend it tried could be connected to, none was left to try, or the Retry is off; `504` when `server.proxy_timeout` ran out before a Retry |
+| `timeout` | `server.proxy_timeout` expired before the Backend's response was in, connecting included | `504` |
 | `no_free_connection` | All the Backend's `backends[].max_conn` connections stayed busy for `backends[].max_conn_timeout` (when `server.proxy_timeout` expires first, it is a `timeout`): raise `max_conn` or add capacity | `502` |
-| `other` | Every other failure, such as a connection closed or reset before the response, or a malformed response | `502` |
+| `other` | Every other failure, such as divisor itself running out of open files, sockets or local ports while connecting, a connection closed or reset before the response (a Backend stopping with a request on it, also when divisor then could not connect to it to send a `GET` again, a Repeat), or a malformed response | `502` |
 
 - A Backend that answers, even with a `5xx`, is not a failure: that answer is
   in `divisor_requests_total` under its own `code`.
@@ -278,9 +299,11 @@ Backend and got no response from it, by `reason`:
 
 The two counters answer different questions. `divisor_requests_total` counts
 client requests, by the answer the client got; `divisor_backend_failures_total`
-counts tries at one Backend, by what went wrong there. Today every request is
-tried at one Backend only, so a `connect` failure also shows as a `502` in
-`divisor_requests_total`, unless a Middleware answered instead.
+counts attempts at one Backend, by what went wrong there. A request Retried
+after a `connect` failure counts that failure at the Backend it could not
+connect to, and once in `divisor_requests_total` under the Backend that
+answered it, with that Backend's status. So `connect` failures without as
+many `502`s are requests the Retry saved.
 
 ```promql
 # Failures per second per Backend address, by reason

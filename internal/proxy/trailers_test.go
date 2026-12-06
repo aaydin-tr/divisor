@@ -25,7 +25,7 @@ func TestRequestTrailersReachBackendAsTrailers(t *testing.T) {
 	defer bServer.Close()
 
 	b := config.Backend{Url: protocolRegex.ReplaceAllString(bServer.URL, "")}
-	p := NewProxyClient(&b, nil, nil).(*ProxyClient)
+	p := newTestProxy(&b, nil, nil)
 
 	ctx := fasthttp.RequestCtx{Request: *fasthttp.AcquireRequest(), Response: *fasthttp.AcquireResponse()}
 	ctx.Request.Header.SetMethod(fasthttp.MethodPost)
@@ -33,7 +33,7 @@ func TestRequestTrailersReachBackendAsTrailers(t *testing.T) {
 	require.NoError(t, ctx.Request.Header.AddTrailer("X-Checksum"))
 	ctx.Request.Header.Set("X-Checksum", "abc123")
 
-	assert.NoError(t, p.ReverseProxyHandler(&ctx))
+	assert.NoError(t, p.serveClientRequest(&ctx))
 	assert.Equal(t, "hello", seenBody)
 	assert.Equal(t, "abc123", seenTrailer, "a client trailer stays a trailer at the Backend")
 	assert.Empty(t, seenAsHeader, "a trailer must not be promoted to a header")

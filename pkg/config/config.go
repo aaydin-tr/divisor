@@ -199,7 +199,9 @@ type Server struct {
 	DNSCacheDuration        time.Duration `yaml:"dns_cache_duration"`
 	DisableKeepalive        bool          `yaml:"disable_keepalive"`
 	DisableResponseBatching bool          `yaml:"disable_response_batching"`
-	HTTP2                   HTTP2Config   `yaml:"http2"`
+	// One Attempt per client request: no Retry after a Connection failure (ADR 0011).
+	DisableRetry bool        `yaml:"disable_retry"`
+	HTTP2        HTTP2Config `yaml:"http2"`
 	// Opt-in for 1.0 (ADR 0007); see CONTEXT.md, Streamed response.
 	Streaming         bool          `yaml:"streaming"`
 	StreamIdleTimeout time.Duration `yaml:"stream_idle_timeout"`

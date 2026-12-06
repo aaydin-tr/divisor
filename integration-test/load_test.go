@@ -1,6 +1,8 @@
 package integration
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,12 +48,20 @@ func withIdentifyingQuery(pathAndQuery, requestID string) string {
 	return pathAndQuery + separator + identifyingQuery(requestID)
 }
 
-// requestShape gives the identified request at requestIndex of a client its
-// path, query and extra headers.
-type requestShape func(requestID string, requestIndex int) (pathAndQuery string, header http.Header)
+// shapedRequest is an identified request's method (empty is GET), path, query,
+// extra headers and body.
+type shapedRequest struct {
+	method       string
+	pathAndQuery string
+	header       http.Header
+	body         []byte
+}
+
+// requestShape shapes the identified request at requestIndex of a client.
+type requestShape func(requestID string, requestIndex int) shapedRequest
 
 func sameEchoRequest(pathAndQuery string) requestShape {
-	return func(string, int) (string, http.Header) { return pathAndQuery, nil }
+	return func(string, int) shapedRequest { return shapedRequest{pathAndQuery: pathAndQuery} }
 }
 
 // requestOutcome is what one client saw for one identified request.
@@ -59,6 +69,7 @@ type requestOutcome struct {
 	clientIndex  int
 	requestIndex int
 	requestID    string
+	method       string
 	sentAt       time.Time
 	latency      time.Duration
 	// status is 0 when no complete answer arrived: err says why.
@@ -102,15 +113,22 @@ func newSingleConnectionClient(s *Scenario) *http.Client {
 }
 
 func sendIdentifiedRequest(client *http.Client, s *Scenario, requestID string, clientIndex, requestIndex int, shape requestShape) requestOutcome {
-	outcome := requestOutcome{clientIndex: clientIndex, requestIndex: requestIndex, requestID: requestID}
-	pathAndQuery, header := shape(requestID, requestIndex)
-	req, err := http.NewRequest(http.MethodGet, s.BaseURL+withIdentifyingQuery(pathAndQuery, requestID), http.NoBody)
+	shaped := shape(requestID, requestIndex)
+	if shaped.method == "" {
+		shaped.method = http.MethodGet
+	}
+	outcome := requestOutcome{clientIndex: clientIndex, requestIndex: requestIndex, requestID: requestID, method: shaped.method}
+	var requestBody io.Reader = http.NoBody
+	if shaped.body != nil {
+		requestBody = bytes.NewReader(shaped.body)
+	}
+	req, err := http.NewRequest(shaped.method, s.BaseURL+withIdentifyingQuery(shaped.pathAndQuery, requestID), requestBody)
 	if err != nil {
 		outcome.err = err
 		return outcome
 	}
 	req.Header.Set(requestIDHeader, requestID)
-	for name, values := range header {
+	for name, values := range shaped.header {
 		for _, value := range values {
 			req.Header.Add(name, value)
 		}
@@ -148,6 +166,10 @@ func sendIdentifiedRequest(client *http.Client, s *Scenario, requestID string, c
 	if echoed := echo.Header(requestIDHeader); echoed != requestID || outcome.answerRequestID != requestID {
 		outcome.err = fmt.Errorf("got the answer to another request: the Echo backend echoed %q, the answer's header says %q",
 			echoed, outcome.answerRequestID)
+		return outcome
+	}
+	if echoedBody, err := base64.StdEncoding.DecodeString(echo.BodyB64); err != nil || !bytes.Equal(echoedBody, shaped.body) {
+		outcome.err = fmt.Errorf("the Echo backend received the body %q, want %q", echoedBody, shaped.body)
 	}
 	return outcome
 }

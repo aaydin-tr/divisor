@@ -58,7 +58,7 @@ stats row.
 | `backends[].max_conn_timeout` | duration | `30s` | 0.1.0 | yes | How long a request waits for a free connection when all `max_conn` are busy. `0` or negative means the default |
 | `backends[].max_conn_duration` | duration | `10s` | 0.1.0 | yes | A connection to the Backend is closed once it has been open this long. `0` or negative means the default |
 | `backends[].max_idle_conn_duration` | duration | `10s` | 0.1.0 | yes | An idle connection to the Backend is closed after this long. `0` or negative means the default |
-| `backends[].max_idemponent_call_attempts` | int | `5` | 0.1.0 | yes | Attempts, the first included, for an idempotent request whose connection fails. The key is spelled `idemponent`. `0` or negative means the default |
+| `backends[].max_idemponent_call_attempts` | int | `5` | 0.1.0 | yes | How many times divisor sends an idempotent request (`GET`, `HEAD`, `PUT`) to this same Backend, the first send included, when its connection fails once the request is on it. These sends again, Repeats, never go to another Backend: that is the [Retry](#retry), for a request divisor could not connect to its Backend at all. The key is spelled `idemponent`. `0` or negative means the default |
 
 A Reload compares entries as a whole: an entry left as it was keeps its
 Backend, while a changed entry is a new Backend.
@@ -109,6 +109,7 @@ no effect under `http_version: http2`.
 | `server.tcp_keepalive_period` | duration | Go's `15s` | 0.3.0 | no | TCP keep-alive period for accepted client connections, on both paths. `0` or negative keeps Go's default |
 | `server.disable_keepalive` | bool | `false` | 0.3.0 | no | Close each client connection after its first response |
 | `server.disable_response_batching` | bool | `false` | 1.1.0 | no | Turn off response batching. Divisor batches only when Go runs it on 2 CPUs or fewer (`GOMAXPROCS` of 2 or less): on a machine or CPU set (`docker run --cpuset-cpus`) with 2 CPUs or fewer, under a CPU limit of 2 or less such as Kubernetes `limits.cpu: 1` (Go rounds a limit under 2 up to 2), or with the environment variable `GOMAXPROCS` set to 2 or less. It then lets the other ready requests run before it writes each response, so the responses go out together: measured to raise the requests per second it serves and lower latency under load, whether one client holds many connections or many clients hold one each, with no measured cost for a single client. On 3 CPUs or more divisor never batches, so this key changes nothing there. HTTP/1.1 path only |
+| `server.disable_retry` | bool | `false` | 1.2.0 | no | `true` turns off the [Retry](#retry): a request whose Backend divisor cannot connect to gets `502` at once instead of going to another Alive Backend. Changing it needs a restart |
 | `server.max_conns_per_ip` | int | unlimited | 1.0.0 | no | Max concurrent connections per Client IP. HTTP/1.1 path only. `0` or negative means unlimited |
 | `server.max_requests_per_conn` | int | unlimited | 1.0.0 | no | Max requests served on one keep-alive connection before it is closed. HTTP/1.1 path only. `0` or negative means unlimited |
 | `server.read_buffer_size` | int | `4096` | 1.0.0 | no | Per-connection read buffer in bytes; it bounds the request header size, so raise it for large cookies or JWTs. HTTP/1.1 path only. `0` or negative means the default |
@@ -122,7 +123,7 @@ no effect under `http_version: http2`.
 | `server.read_timeout` | duration | unlimited | 0.3.0 | no | Time allowed to read a request body once its headers are in. For an HTTP/1.1 client under `http_version: http2` it bounds the whole request instead, headers included, from where `read_header_timeout` starts. The default leaves it unlimited, so slow large uploads keep working. `0` means unlimited |
 | `server.write_timeout` | duration | unlimited | 0.3.0 | no | Time allowed to write a response. A non-zero value also caps a whole [Streamed response](#streamed-responses). `0` means unlimited |
 | `server.idle_timeout` | duration | `120s` | 0.3.0 | no | How long a keep-alive connection waits for its next request before divisor closes it. An HTTP/2 connection waits whenever no request is in progress on it, and a request is in progress only once all its headers are in, so this also bounds an HTTP/2 client that sends its headers slowly. `0` means the default; negative is a startup error |
-| `server.proxy_timeout` | duration | `60s` | 1.0.0 | no | Bound on each attempt at a Backend (dial and full round trip); expiry answers `504`. For a Streamed response it bounds the time to the status and headers. `0` or negative means the default: there is no unlimited setting, so a hung Backend cannot hold a connection forever |
+| `server.proxy_timeout` | duration | `60s` | 1.0.0 | no | Bound on the time a request spends at its Backends (connecting and the full round trip); expiry answers `504`. One bound covers every attempt: a [Retry](#retry) gets only what is left of it, so a request never outlasts it by being Retried. Connecting to a Backend also ends after 3 seconds, which counts as a failed connection (`502`, or a Retry); a connection attempt this bound cuts short answers `504`. For a Streamed response it bounds the time to the status and headers. `0` or negative means the default: there is no unlimited setting, so a hung Backend cannot hold a connection forever |
 | `server.max_request_body_size` | int | `4194304` (4 MiB) | 1.0.0 | no | Max request body in bytes; a larger body is answered `413` and never reaches a Backend. `0` or negative means the default |
 | `server.graceful_shutdown_timeout` | duration | `30s` | 1.0.0 | no | Budget for draining in-flight requests on `SIGINT`/`SIGTERM`; hitting it makes divisor exit with status 1. `0` means the default; negative is a startup error |
 | `server.dns_cache_duration` | duration | `60s` | 1.0.0 | no | How long a resolved Backend IP is reused, by the proxy and by Probes, before resolving again. Set a few seconds when Backend IPs churn, e.g. Kubernetes pods. `0` means the default; negative is a startup error |
@@ -221,6 +222,74 @@ Writing out a default explicitly is no change. A Backend entry left as it was
 keeps its liveness and stats, even if it moved in the list. A rejected edit
 changes nothing rather than applying only its reloadable part, so divisor never
 runs a mix of the old and the new file.
+
+## Retry
+
+When divisor cannot open a connection to the Backend it picked for a request,
+it sends the request to another Alive Backend instead of answering `502`: a
+**Retry**. Divisor cannot connect when the Backend refuses the connection,
+resets it while it is being opened, or does not accept it within 3 seconds:
+a **Connection failure**. Nothing of the request has reached that Backend
+then, so a Retry can never run a request twice, and it applies to every
+method, `POST` included. It is on by default; `server.disable_retry: true`
+turns it off, and changing that key needs a restart.
+
+- **At most two Retries per request**, each to an Alive Backend the request
+  has not tried yet, so a request reaches at most three Backends.
+- **One time budget.** Every attempt shares the request's
+  `server.proxy_timeout`, counted from when divisor sends the request to the
+  first Backend, so the time a Middleware's `OnRequest` takes is not part of
+  it. A Retry gets only what is left, and with nothing left the client gets
+  `504` without another attempt.
+- **Divisor's own limits are not retried.** When divisor itself runs out of
+  open files, sockets or local ports while connecting, the request gets `502`
+  at once: another Backend would fail the same way.
+- **The answer when no attempt succeeds**: `502` when divisor could not
+  connect to any Backend it tried, also when no untried Alive Backend was
+  left (a single Backend, for one); `504` when `server.proxy_timeout` ran out.
+  `503` still means that no Backend was Alive to begin with.
+- **The Balancer still chooses**, among the Alive Backends the request has not
+  tried. `round-robin`, `random` and `least-connection` pick as usual;
+  `w-round-robin` by the weights of the untried Backends; `ip-hash` sends the
+  client to the Backend its address maps to once the failed Backend is Down,
+  so it lands where it will stay. `least-response-time` skips a Backend it is
+  about to measure again after a failure (the one request it sends there,
+  see [Choosing the right algorithm](../examples/README.md#choosing-the-right-algorithm)),
+  and answers `502` when only such Backends are left.
+- **Nothing else goes to another Backend.** Once a request was sent on a
+  connection, divisor cannot know whether the Backend acted on it, so a
+  failure after that (a connection closed or reset before the response, a
+  timeout) is answered `502` or `504`, whatever the method. A Backend whose
+  `backends[].max_conn` connections are all busy is overloaded, not down, so
+  its requests stay with it too.
+- **A Backend that stops.** Divisor keeps connections to its Backends open
+  between requests. When a Backend stops, a request already sent on one of
+  them gets `502`, whatever its method: divisor sends a `GET` again only to
+  that same Backend, which is gone (a Repeat,
+  `backends[].max_idemponent_call_attempts`).
+  The first such failure makes divisor close that Backend's idle connections,
+  so the requests after it open a new connection, fail to connect and are
+  Retried. In a test that stopped one of three Backends under a steady load
+  of `GET`s and `POST`s from 16 clients, 1 to 10 requests per stopped Backend
+  got `502` this way, typically 3, out of several hundred; each within
+  milliseconds.
+- **What a Retry costs**: under a millisecond when the Backend refuses the
+  connection; up to 3 seconds when its address no longer answers at all (a
+  deleted pod, a stopped container on a Docker network, a machine that is
+  off), for every request routed to it until a Probe marks it Down.
+- **Liveness is the Probe's.** A failed attempt never marks a Backend Down.
+- **Once per request**: Middlewares run once (see
+  [Middleware](middleware.md#retries)), the Client IP is appended to
+  `X-Forwarded-For` once, and the [custom headers](#custom-headers) `$remote_addr`,
+  `$time` and `$uuid` keep one value. `Host` is set to the address of the
+  Backend each attempt goes to, unless a Middleware set its own, and
+  `$incremental` to that Backend's Request sequence number.
+- **Counting**: every attempt counts in its Backend's request count and
+  consumes a Request sequence number there, so a Backend that failed counts a
+  request it never served. The Access log still has one line per request, and
+  names the Backends that failed in `failed_backends`; the metrics count each
+  failed attempt at its Backend and each request once. See
+  [Observability](observability.md).
 
 ## Streamed responses
 

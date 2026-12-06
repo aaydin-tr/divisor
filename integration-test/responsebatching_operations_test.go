@@ -247,11 +247,11 @@ func TestOneCPUMiddlewareAnswersUnderLoad(t *testing.T) {
 		Backends:    []BackendSpec{{ID: "a"}, {ID: "b"}},
 		Middlewares: []MiddlewareSpec{{Name: "api-key", Code: apiKeyMW, Config: map[string]any{"key": apiKey}}},
 	}, func(t *testing.T, s *Scenario) {
-		withAPIKeyEveryOtherRequest := func(_ string, requestIndex int) (string, http.Header) {
+		withAPIKeyEveryOtherRequest := func(_ string, requestIndex int) shapedRequest {
 			if requestIndex%2 == 0 {
-				return "/guarded", http.Header{"X-Api-Key": {apiKey}}
+				return shapedRequest{pathAndQuery: "/guarded", header: http.Header{"X-Api-Key": {apiKey}}}
 			}
-			return "/guarded", nil
+			return shapedRequest{pathAndQuery: "/guarded"}
 		}
 		outcomes := runConcurrentClients(s, 48, 30, withAPIKeyEveryOtherRequest)
 		logLoadSummary(t, outcomes)
@@ -284,8 +284,8 @@ func TestOneCPUAccessLogUnderLoad(t *testing.T) {
 	}, func(t *testing.T, s *Scenario) {
 		statuses := []int{http.StatusOK, http.StatusNotFound, http.StatusInternalServerError}
 		// The path names the request, since the Access log logs the path without its query.
-		loggedPathWithStatus := func(requestID string, requestIndex int) (string, http.Header) {
-			return "/logged/" + requestID + "?status=" + strconv.Itoa(statuses[requestIndex%len(statuses)]), nil
+		loggedPathWithStatus := func(requestID string, requestIndex int) shapedRequest {
+			return shapedRequest{pathAndQuery: "/logged/" + requestID + "?status=" + strconv.Itoa(statuses[requestIndex%len(statuses)])}
 		}
 		outcomes := runConcurrentClients(s, 32, 25, loggedPathWithStatus)
 		logLoadSummary(t, outcomes)

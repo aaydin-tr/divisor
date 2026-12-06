@@ -53,16 +53,16 @@ var listenerStacks = []struct {
 // noWriteTimeout is server.write_timeout's default: writes are unbounded.
 const noWriteTimeout = 0
 
-func onEveryListenerStack(t *testing.T, test func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend)) {
+func onEveryListenerStack(t *testing.T, test func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend)) {
 	t.Helper()
 	onEveryListenerStackWithWriteTimeout(t, noWriteTimeout, test)
 }
 
-func onEveryListenerStackWithWriteTimeout(t *testing.T, writeTimeout time.Duration, test func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend)) {
+func onEveryListenerStackWithWriteTimeout(t *testing.T, writeTimeout time.Duration, test func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend)) {
 	t.Helper()
 	for _, stack := range listenerStacks {
 		t.Run(stack.name, func(t *testing.T) {
-			test(t, func(t *testing.T, p *ProxyClient) frontend {
+			test(t, func(t *testing.T, p *testProxy) frontend {
 				return stack.startFrontendServing(t, reverseProxyThrough(p), writeTimeout)
 			})
 		})
@@ -92,7 +92,7 @@ func newBackend(t *testing.T, handler http.HandlerFunc) string {
 	return protocolRegex.ReplaceAllString(server.URL, "")
 }
 
-func newStreamingProxyClient(backendAddr string, middlewares ...middleware.Middleware) *ProxyClient {
+func newStreamingProxyClient(backendAddr string, middlewares ...middleware.Middleware) *testProxy {
 	return createTestProxyWithMiddlewares(config.Backend{
 		Url:               backendAddr,
 		ProxyTimeout:      time.Second,
@@ -102,7 +102,7 @@ func newStreamingProxyClient(backendAddr string, middlewares ...middleware.Middl
 }
 
 // newFasthttpFrontend serves p like divisor's HTTP/1.1 listener.
-func newFasthttpFrontend(t *testing.T, p *ProxyClient, writeTimeout time.Duration) frontend {
+func newFasthttpFrontend(t *testing.T, p *testProxy, writeTimeout time.Duration) frontend {
 	t.Helper()
 	return newFasthttpFrontendServing(t, reverseProxyThrough(p), writeTimeout)
 }
@@ -225,7 +225,7 @@ func TestStreamedResponseReachesClientBeforeBackendFinishes(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+			onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 				releaseSecondFrame := make(chan struct{})
 				backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 					for name, value := range tc.header {
@@ -254,7 +254,7 @@ func TestStreamedResponseReachesClientBeforeBackendFinishes(t *testing.T) {
 // An EventSource opens on the headers; a Backend may send its first event
 // much later.
 func TestStreamedResponseHeadersArriveBeforeTheFirstFrame(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		releaseFirstFrame := make(chan struct{})
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -288,7 +288,7 @@ func TestBufferedResponseArrivesOnlyWhenComplete(t *testing.T) {
 		{"event stream with streaming off", false, map[string]string{"Content-Type": "text/event-stream"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+			onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 				releaseSecondFrame := make(chan struct{})
 				backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 					for name, value := range tc.header {
@@ -334,7 +334,7 @@ func TestBufferedResponseArrivesOnlyWhenComplete(t *testing.T) {
 }
 
 func TestStreamingBackendSilentBeforeFirstByteGets504(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			waitFor(r, nil)
 		})
@@ -348,7 +348,7 @@ func TestStreamingBackendSilentBeforeFirstByteGets504(t *testing.T) {
 
 func TestStreamOutlivesProxyTimeoutWhileDataFlows(t *testing.T) {
 	const frameCount = 6
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			for i := range frameCount {
@@ -371,7 +371,7 @@ func TestStreamOutlivesProxyTimeoutWhileDataFlows(t *testing.T) {
 }
 
 func TestSilentStreamEndsAtIdleTimeout(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendSawStreamClosed := make(chan struct{})
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -420,7 +420,7 @@ func newFloodingBackend(t *testing.T) (string, <-chan struct{}) {
 // A client that stays connected but stops reading blocks divisor's writes once
 // the buffers between them fill; stream_idle_timeout bounds that wait too.
 func TestStreamOfAClientThatStopsReadingEndsAtIdleTimeout(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		observed := observeDebugLog(t)
 		backendAddr, backendStreamClosed := newFloodingBackend(t)
 		p := newStreamingProxyClient(backendAddr)
@@ -462,7 +462,7 @@ func openStreamWithin(t *testing.T, f frontend) (*http.Response, context.CancelF
 }
 
 func TestClientDisconnectAbortsBackendStream(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendAddr, backendStreamClosed := newOpenEventStreamBackend(t)
 		p := newStreamingProxyClient(backendAddr)
 
@@ -478,7 +478,7 @@ func TestClientDisconnectAbortsBackendStream(t *testing.T) {
 // Only a stream is aborted: a buffered request keeps ADR 0003's position, run
 // to the Backend's answer (bounded by proxy_timeout) even once its client left.
 func TestClientDisconnectLeavesBufferedRequestRunning(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		requestArrived := make(chan struct{})
 		releaseResponse := make(chan struct{})
 		backendSawCancellation := make(chan bool, 1)
@@ -537,7 +537,7 @@ func requireStreamEndLogged(t *testing.T, observed *observer.ObservedLogs, backe
 
 func TestStreamEndIsLoggedWithItsCause(t *testing.T) {
 	t.Run("backend closed", func(t *testing.T) {
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			observed := observeDebugLog(t)
 			backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -552,7 +552,7 @@ func TestStreamEndIsLoggedWithItsCause(t *testing.T) {
 	})
 
 	t.Run("idle timeout", func(t *testing.T) {
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			observed := observeDebugLog(t)
 			backendAddr, _ := newOpenEventStreamBackend(t)
 			p := newStreamingProxyClient(backendAddr)
@@ -566,7 +566,7 @@ func TestStreamEndIsLoggedWithItsCause(t *testing.T) {
 	})
 
 	t.Run("client disconnected", func(t *testing.T) {
-		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+		onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 			observed := observeDebugLog(t)
 			backendAddr, _ := newOpenEventStreamBackend(t)
 
@@ -582,7 +582,7 @@ func TestStreamEndIsLoggedWithItsCause(t *testing.T) {
 // reports it by ending r.Context(), as it does for a client that went away.
 func TestStreamCutByWriteTimeoutIsNotLoggedAsClientDisconnect(t *testing.T) {
 	const writeTimeout = 300 * time.Millisecond
-	onEveryListenerStackWithWriteTimeout(t, writeTimeout, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStackWithWriteTimeout(t, writeTimeout, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		observed := observeDebugLog(t)
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -677,7 +677,7 @@ func requireClosedWithin(t *testing.T, closed <-chan struct{}, what string) {
 }
 
 func TestOnResponseSeesStreamedStatusAndHeadersButNoBody(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendAddr, _ := newOpenEventStreamBackend(t)
 		bodyLenSeen := make(chan int, 1)
 		mw := &mockMiddleware{onResponseFunc: func(ctx *middleware.Context, err error) error {
@@ -697,7 +697,7 @@ func TestOnResponseSeesStreamedStatusAndHeadersButNoBody(t *testing.T) {
 }
 
 func TestOnResponseShortCircuitReplacesStream(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendAddr, backendStreamClosed := newOpenEventStreamBackend(t)
 		mw := &mockMiddleware{onResponseFunc: func(ctx *middleware.Context, err error) error {
 			ctx.Response.SetStatusCode(http.StatusTeapot)
@@ -716,7 +716,7 @@ func TestOnResponseShortCircuitReplacesStream(t *testing.T) {
 }
 
 func TestOnResponseFailureOnStreamAnswers500(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendAddr, backendStreamClosed := newOpenEventStreamBackend(t)
 		mw := &mockMiddleware{onResponseFunc: func(ctx *middleware.Context, err error) error {
 			return errors.New("broken middleware")
@@ -734,7 +734,7 @@ func TestOnResponseFailureOnStreamAnswers500(t *testing.T) {
 func TestStreamIsScoredByTimeToFirstByte(t *testing.T) {
 	const timeToFirstByte = 100 * time.Millisecond
 	const streamDuration = 600 * time.Millisecond
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(timeToFirstByte)
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -755,7 +755,7 @@ func TestStreamIsScoredByTimeToFirstByte(t *testing.T) {
 }
 
 func TestOpenStreamCountsAsPendingUntilItCloses(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *ProxyClient) frontend) {
+	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
 		releaseStreamEnd := make(chan struct{})
 		backendAddr := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")

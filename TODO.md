@@ -64,7 +64,7 @@ Spec: `.scratch/logging/spec.md` — tickets in `.scratch/logging/issues/`.
   `request_seq` (both omitted on the zero-Alive 503 path), `duration_ms`,
   `bytes_out`, `short_circuit: true` when a Middleware answered. Emitted at
   request completion in `internal/proxy` (`ReverseProxyHandler` +
-  `NoAliveBackends`), gated by `logger.AccessLogEnabled()`. Hot-path cost
+  `NoAliveBackends`; since the Retry, `ClientRequestHandler.Serve`), gated by `logger.AccessLogEnabled()`. Hot-path cost
   A/B-measured like H5 (results in the spec's Comments): 3.3 ns/request when
   off, ~1 µs emit when on. Ticket: `02-access-log.md` (done). Integration:
   `TestAccessLogOneJSONLinePerRequestOnStdout`.

@@ -67,3 +67,10 @@ func (h *ipHash) Pick(ctx *fasthttp.RequestCtx) *pool.Backend {
 	backend, _ := h.ring.OwnerOf(h.hashFunc(helper.S2B(ctx.RemoteIP().String())))
 	return backend
 }
+
+// PickUntried walks the ring on to the next untried owner: the Backend this
+// Client IP maps to once the tried ones are Down and Leave.
+func (h *ipHash) PickUntried(ctx *fasthttp.RequestCtx, triedBackends []*pool.Backend) *pool.Backend {
+	backend, _ := h.ring.OwnerOfSkipping(h.hashFunc(helper.S2B(ctx.RemoteIP().String())), triedBackends)
+	return backend
+}

@@ -23,3 +23,11 @@ func (r *random) Pick(*fasthttp.RequestCtx) *pool.Backend {
 	}
 	return aliveBackends[rand.IntN(len(aliveBackends))] //nolint:gosec
 }
+
+func (r *random) PickUntried(_ *fasthttp.RequestCtx, triedBackends []*pool.Backend) *pool.Backend {
+	untriedBackends := r.UntriedAliveBackends(triedBackends)
+	if len(untriedBackends) == 0 {
+		return nil
+	}
+	return untriedBackends[rand.IntN(len(untriedBackends))] //nolint:gosec
+}

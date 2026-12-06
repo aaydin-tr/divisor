@@ -15,6 +15,7 @@
 //	POST /health?ok=bool   -> toggle health state
 //	GET  /counters?key=K   -> {"count": N} attempts seen for fail_key K, or
 //	                          streams closed early for client_gone_key K
+//	GET  /counters/all     -> {"counts": {"K": N, ...}} every counter at once
 //	GET  /stream           -> text/event-stream, length-less: frames=N frames
 //	                          "data: <i>\n\n" (default 3), each flushed, one
 //	                          every interval=<dur> (default 1s);
@@ -106,6 +107,16 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleCounters(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]uint64{"count": s.count(r.URL.Query().Get("key"))})
+}
+
+func (s *server) handleAllCounters(w http.ResponseWriter, _ *http.Request) {
+	counts := map[string]uint64{}
+	s.counters.Range(func(key, count any) bool {
+		counts[key.(string)] = atomic.LoadUint64(count.(*uint64))
+		return true
+	})
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]map[string]uint64{"counts": counts})
 }
 
 func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -276,6 +287,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/counters", s.handleCounters)
+	mux.HandleFunc("/counters/all", s.handleAllCounters)
 	mux.HandleFunc("/stream", s.handleStream)
 	mux.HandleFunc("/bytes", s.handleBytes)
 	mux.HandleFunc("/", s.handleEcho)

@@ -7,6 +7,7 @@ import (
 	"github.com/aaydin-tr/divisor/mocks"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // joinWithScores Joins the Backends, then gives each the score in
@@ -21,7 +22,7 @@ func joinWithScores(lrt pool.Balancer, backends []*pool.Backend, scores ...float
 // serve forwards a request to the Backend Pick chose, as core's Serve does.
 func serve(lrt pool.Balancer) *pool.Backend {
 	picked := lrt.Pick(nil)
-	picked.Proxy.ReverseProxyHandler(nil) //nolint:errcheck
+	picked.Proxy.PrepareAttempt(nil)
 	return picked
 }
 
@@ -208,7 +209,7 @@ func TestLeastResponseTimeCountsOnlyProbeRoundsThatCarriedRequests(t *testing.T)
 	lrt := New(nil).(pool.ProbeRoundBalancer)
 	joinWithScores(lrt, backends, 5, 3, 1)
 	requestToTheFastestThenQuietRounds := func() {
-		fastest.Proxy.ReverseProxyHandler(nil) //nolint:errcheck
+		fastest.Proxy.PrepareAttempt(nil)
 		for range 4 {
 			lrt.ProbeRoundStarted()
 		}
@@ -239,4 +240,115 @@ func TestLeastResponseTimeDoesNotCountProbeRoundsOfABackendThatLeft(t *testing.T
 	}
 
 	assert.False(t, down.Proxy.ClaimTrialRequest(), "a Backend out of the rotation keeps no Probe-round tally")
+}
+
+func pickUntriedWhileEveryRequestFinishesFirst(lrt pool.Balancer, triedBackends []*pool.Backend, requestCount int) map[*pool.Backend]int {
+	requestCountByBackend := map[*pool.Backend]int{}
+	for range requestCount {
+		requestCountByBackend[lrt.PickUntried(nil, triedBackends)]++
+	}
+	return requestCountByBackend
+}
+
+func TestLeastResponseTimePickUntriedComparesTwoUntriedBackends(t *testing.T) {
+	t.Run("the tried Backend's lower Score does not count", func(t *testing.T) {
+		backends := mocks.NewBackends(3)
+		tried, faster := backends[0], backends[2]
+		lrt := New(nil)
+		joinWithScores(lrt, backends, 1, 5, 3)
+
+		assert.Equal(t, map[*pool.Backend]int{faster: 10}, pickUntriedWhileEveryRequestFinishesFirst(lrt, []*pool.Backend{tried}, 10))
+	})
+
+	t.Run("a lower Score loses to its Pending requests", func(t *testing.T) {
+		backends := mocks.NewBackends(3)
+		tried, busyFaster, idleSlower := backends[0], backends[1], backends[2]
+		lrt := New(nil)
+		joinWithScores(lrt, backends, 1, 1, 3)
+		mocks.MockProxyOf(busyFaster).Pending = 3
+
+		assert.Equal(t, map[*pool.Backend]int{idleSlower: 10}, pickUntriedWhileEveryRequestFinishesFirst(lrt, []*pool.Backend{tried}, 10))
+	})
+
+	t.Run("the one untried Backend left takes the request", func(t *testing.T) {
+		backends := mocks.NewBackends(3)
+		lrt := New(nil)
+		joinWithScores(lrt, backends, 1, 1, 10_000)
+
+		assert.Same(t, backends[2], lrt.PickUntried(nil, backends[:2]))
+	})
+
+	t.Run("nil once every Alive Backend is tried or nothing is Alive", func(t *testing.T) {
+		backends := mocks.NewBackends(2)
+		lrt := New(nil)
+		assert.Nil(t, lrt.PickUntried(nil, nil))
+		joinWithScores(lrt, backends, 1, 2)
+		assert.Nil(t, lrt.PickUntried(nil, backends))
+	})
+
+	t.Run("a Backend sharing the tried one's address is still untried", func(t *testing.T) {
+		tried, sameAddress := mocks.NewBackend("localhost:8080"), mocks.NewBackend("localhost:8080")
+		lrt := New(nil)
+		joinWithScores(lrt, []*pool.Backend{tried, sameAddress}, 1, 10_000)
+
+		assert.Same(t, sameAddress, lrt.PickUntried(nil, []*pool.Backend{tried}))
+	})
+}
+
+// A tried Backend's failure penalty must not push an unmeasured one out of the comparison.
+func TestLeastResponseTimePickUntriedScoresAnUnmeasuredBackendAsTheUntriedMedian(t *testing.T) {
+	backends := mocks.NewBackends(3)
+	failed, measured, unmeasuredBackend := backends[0], backends[1], backends[2]
+	lrt := New(nil)
+	joinWithScores(lrt, backends, 10_000, 5)
+
+	requestCountByBackend := pickUntriedWhileEveryRequestFinishesFirst(lrt, []*pool.Backend{failed}, 100)
+
+	assert.Positive(t, requestCountByBackend[unmeasuredBackend], "5 × 1 against 5 × 1: the median of every Alive Score, 5002.5, would lose every draw")
+	assert.Positive(t, requestCountByBackend[measured])
+}
+
+func TestLeastResponseTimePickUntriedNeverClaimsATrialRequest(t *testing.T) {
+	backends := mocks.NewBackends(3)
+	tried, measured, expired := backends[0], backends[1], backends[2]
+	lrt := New(nil)
+	joinWithScores(lrt, backends, 1, 5, 10_000)
+	expired.Proxy.ExpireRecentResponseTime()
+
+	assert.Equal(t, map[*pool.Backend]int{measured: 10}, pickUntriedWhileEveryRequestFinishesFirst(lrt, []*pool.Backend{tried}, 10))
+	assert.True(t, expired.Proxy.ClaimTrialRequest(), "the Trial request is still due for the next Pick")
+}
+
+// A Backend whose Trial request is due or in flight is suspect: a request that already failed once skips it.
+func TestLeastResponseTimePickUntriedSkipsABackendWhoseScoreExpired(t *testing.T) {
+	t.Run("its Trial request due, even when its stale Score is the best", func(t *testing.T) {
+		backends := mocks.NewBackends(3)
+		tried, measured, suspect := backends[0], backends[1], backends[2]
+		lrt := New(nil)
+		joinWithScores(lrt, backends, 1, 10_000, 1)
+		suspect.Proxy.ExpireRecentResponseTime()
+
+		assert.Equal(t, map[*pool.Backend]int{measured: 10}, pickUntriedWhileEveryRequestFinishesFirst(lrt, []*pool.Backend{tried}, 10))
+	})
+
+	t.Run("its Trial request in flight", func(t *testing.T) {
+		backends := mocks.NewBackends(3)
+		tried, measured, suspect := backends[0], backends[1], backends[2]
+		lrt := New(nil)
+		joinWithScores(lrt, backends, 1, 10_000, 1)
+		suspect.Proxy.ExpireRecentResponseTime()
+		require.True(t, suspect.Proxy.ClaimTrialRequest())
+
+		assert.Equal(t, map[*pool.Backend]int{measured: 10}, pickUntriedWhileEveryRequestFinishesFirst(lrt, []*pool.Backend{tried}, 10))
+	})
+
+	t.Run("nil when only suspect Backends are left", func(t *testing.T) {
+		backends := mocks.NewBackends(2)
+		tried, suspect := backends[0], backends[1]
+		lrt := New(nil)
+		joinWithScores(lrt, backends, 1, 1)
+		suspect.Proxy.ExpireRecentResponseTime()
+
+		assert.Nil(t, lrt.PickUntried(nil, []*pool.Backend{tried}))
+	})
 }

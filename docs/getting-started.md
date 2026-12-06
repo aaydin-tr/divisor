@@ -139,16 +139,34 @@ Now stop a Backend:
 docker stop whoami-2
 ```
 
-Until the next Probe notices, divisor keeps sending `whoami-2` its share of
-requests, every other one here, and each of them gets a `502`: divisor does
-not retry a failed request on another Backend. That lasts until the next
-Probe round reaches `whoami-2`: at most `health_checker_time`, how often
-divisor Probes each Backend, plus `health_checker_timeout`, the bound on one
-Probe, so at most 10 seconds with the defaults (`5s` each). A round Probes
-every Backend at the same time and acts on the results once the slowest Probe
-has answered, so the 10 seconds hold however many Backends are down. Then
-divisor logs `Backend is Down, leaving rotation` and every request goes to
-`whoami-1`. Start it again:
+Run the `curl` loop again: `whoami-1` answers the requests. Until
+a Probe notices, divisor keeps sending `whoami-2` its share of requests,
+every other one here, but it can no longer open a connection to `whoami-2`.
+Nothing of such a request has reached `whoami-2`, so instead of answering
+`502` divisor sends it to another Alive Backend: a **Retry**. It is on by
+default and safe for every method, `POST` included. A Retry costs time, not
+an error: almost nothing when the stopped Backend's address refuses the
+connection, as `localhost:9002` does, and up to 3 seconds, how long divisor
+waits for a connection, when the address no longer answers at all, as a
+stopped container's address on a Docker network does. So with divisor in
+Docker, some of these requests take 3 seconds.
+
+That lasts until the next Probe round reaches `whoami-2`: at most
+`health_checker_time`, how often divisor Probes each Backend, plus
+`health_checker_timeout`, the bound on one Probe, so at most 10 seconds with
+the defaults (`5s` each). A round Probes every Backend at the same time and
+acts on the results once the slowest Probe has answered, so the 10 seconds
+hold however many Backends are down. Then divisor logs `Backend is Down,
+leaving rotation` and sends `whoami-2` nothing more.
+
+A Retry cannot save a request divisor had already sent to `whoami-2` when it
+stopped. Divisor keeps connections to its Backends open between requests,
+and a request sent on one that `whoami-2` closed as it stopped gets a `502`:
+divisor cannot know whether `whoami-2` acted on it, so it does not send it
+again. In a test that stopped one of three Backends under a steady load of
+`GET`s and `POST`s from 16 clients, that was 1 to 10 requests per stopped
+Backend, typically 3, out of several hundred. [Retry](configuration.md#retry) has
+the details, and the switch that turns it off. Start `whoami-2` again:
 
 ```bash
 docker start whoami-2

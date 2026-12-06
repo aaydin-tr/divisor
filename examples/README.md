@@ -89,7 +89,10 @@ Read these limits before choosing `ip-hash` or `least-response-time`:
   Backend gets almost no requests until divisor sends it one request to
   measure it again. That happens once requests have gone only to other
   Backends for three full Probe rounds, one every `health_checker_time`: 15
-  to 20 seconds with the default `5s`.
+  to 20 seconds with the default `5s`. A request divisor
+  [Retries](../docs/configuration.md#retry) because it could not connect to
+  its first Backend never goes to a Backend waiting for that one request:
+  when only such Backends are left, it gets `502`.
 
 ### Common Patterns
 
