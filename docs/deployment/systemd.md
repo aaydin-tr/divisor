@@ -73,7 +73,8 @@ A Reload applies an edited config without a restart: only `backends`,
 `health_checker_time` and `health_checker_timeout` may change. Divisor watches
 its config file and Reloads about a second after an edit, so saving
 `/etc/divisor/config.yaml` is enough. `systemctl reload divisor` sends
-`SIGHUP`, which Reloads too.
+`SIGHUP`, which Reloads too and, with TLS on, also re-reads the certificate
+(see [TLS certificate renewal](#tls-certificate-renewal)).
 
 An edit that touches any other key, or that does not validate, is rejected as a
 whole: divisor keeps serving the running config and logs which keys need a
@@ -89,6 +90,61 @@ journalctl -u divisor | grep Reload
 
 Each Reload logs `Reload applied` with the added and removed Backends, or
 `Reload rejected, divisor keeps serving the running config` with the reason.
+
+## TLS certificate renewal
+
+With TLS on, divisor serves a renewed certificate without a restart, a
+Certificate reload: it re-reads `server.cert_file` and `server.key_file` on
+`systemctl reload divisor`, and checks them by itself once a minute, so a
+renewal is picked up within about a minute even without the reload.
+Connections already open are not interrupted. The rules are in
+[Configuration](../configuration.md#certificate-reload).
+
+certbot runs a deploy hook after each successful renewal. certbot's own
+directories are readable by root only, so the hook copies the renewed pair
+where the `divisor` user can read it, then runs `systemctl reload divisor` to
+serve it at once. Create the directory and point divisor's config at it:
+
+```bash
+sudo install -d -m 0750 -g divisor /etc/divisor/tls
+```
+
+```yaml
+server:
+  cert_file: /etc/divisor/tls/fullchain.pem
+  key_file: /etc/divisor/tls/privkey.pem
+```
+
+Save the hook as `/etc/letsencrypt/renewal-hooks/deploy/divisor` and make it
+executable (`sudo chmod 0755` it):
+
+```sh
+#!/bin/sh
+set -e
+install -m 0644 "$RENEWED_LINEAGE/fullchain.pem" /etc/divisor/tls/fullchain.pem
+install -m 0640 -g divisor "$RENEWED_LINEAGE/privkey.pem" /etc/divisor/tls/privkey.pem
+systemctl reload divisor
+```
+
+certbot sets `RENEWED_LINEAGE` to the renewed certificate's
+`/etc/letsencrypt/live/<name>` directory and runs the hook for every
+certificate it renews; with more than one on the host, check it first. For the
+first certificate, run the two `install` lines by hand, with that directory in
+place of `$RENEWED_LINEAGE`, before starting divisor.
+
+The hook writes one file after the other. If divisor's minute check runs
+between the two, it logs `Certificate reload rejected, divisor keeps serving
+the running certificate` once and keeps the old certificate; the
+`systemctl reload` right after serves the complete pair. Each
+`systemctl reload` logs the outcome:
+
+```bash
+journalctl -u divisor | grep 'Certificate reload'
+```
+
+`Certificate reload applied` carries the new certificate's expiry in
+`not_after`; `Certificate reload found no change` means the files were the
+ones already served.
 
 ## Logs
 

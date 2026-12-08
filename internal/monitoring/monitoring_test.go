@@ -69,7 +69,7 @@ func TestStartServesStatsAndShutdownClosesTheListener(t *testing.T) {
 	balancer := fixedStatsAndMetrics{}
 	read := func() (systemStats, error) { return systemStats{Cpu: CPUStats{TotalPercent: 1}}, nil }
 
-	s, err := start(fixedConnections(2), balancer, anyFreePort, read)
+	s, err := start(fixedConnections(2), balancer, nil, anyFreePort, read)
 	require.NoError(t, err)
 	addr := s.Address()
 
@@ -106,7 +106,7 @@ func probeStatus(t *testing.T, addr, path string) int {
 }
 
 func TestProbeEndpointTransitionsAcrossLifecycle(t *testing.T) {
-	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, nil, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
 	require.NoError(t, err)
 	addr := s.Address()
 
@@ -136,7 +136,7 @@ func (b *flippableStatsAndMetrics) Stats() []types.ProxyStat {
 func TestBackendLivenessGatesNeitherProbeEndpoint(t *testing.T) {
 	balancer := &flippableStatsAndMetrics{}
 	balancer.backendAlive.Store(true)
-	s, err := start(fixedConnections(0), balancer, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), balancer, nil, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
 	require.NoError(t, err)
 	addr := s.Address()
 	defer func() {
@@ -153,7 +153,7 @@ func TestBackendLivenessGatesNeitherProbeEndpoint(t *testing.T) {
 }
 
 func TestStartReportsBindFailure(t *testing.T) {
-	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, "256.0.0.1:1", func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, nil, "256.0.0.1:1", func() (systemStats, error) { return systemStats{}, nil })
 	require.Error(t, err)
 	assert.Nil(t, s)
 }

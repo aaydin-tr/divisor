@@ -1,8 +1,12 @@
 package config
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/aaydin-tr/divisor/internal/testcert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -398,8 +402,9 @@ func TestPlanReloadRejectsInvalidConfig(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name string
-		next string
+		name    string
+		next    string
+		because error
 	}{
 		{name: "empty file", next: ""},
 		{name: "unparseable YAML", next: "port: 8000\nbackends: [\n"},
@@ -410,6 +415,9 @@ func TestPlanReloadRejectsInvalidConfig(t *testing.T) {
 		{name: "health_check_path without a leading slash", next: "port: 8000\nbackends:\n  - url: a:8080\n    health_check_path: health\n"},
 		{name: "a Trusted proxy entry that does not parse", next: "port: 8000\nserver:\n  trusted_proxies: [10.0.0.300]\nbackends:\n  - url: a:8080\n"},
 		{name: "weight above the bound", next: "port: 8000\ntype: w-round-robin\nbackends:\n  - url: a:8080\n    weight: 1\n  - url: b:8080\n    weight: 1001\n"},
+		{name: "cert_file without key_file", next: "port: 8000\nserver:\n  cert_file: /etc/divisor/cert.pem\nbackends:\n  - url: a:8080\n", because: ErrCertFileWithoutKeyFile},
+		{name: "key_file without cert_file", next: "port: 8000\nserver:\n  key_file: /etc/divisor/key.pem\nbackends:\n  - url: a:8080\n", because: ErrKeyFileWithoutCertFile},
+		{name: "HTTP/2 without TLS", next: "port: 8000\nserver:\n  http_version: http2\nbackends:\n  - url: a:8080\n", because: ErrHttp2WithoutTls},
 	}
 
 	for _, tt := range tests {
@@ -420,6 +428,110 @@ func TestPlanReloadRejectsInvalidConfig(t *testing.T) {
 
 			assert.Nil(t, plan)
 			assert.ErrorIs(t, err, ErrReloadInvalidConfig)
+			if tt.because != nil {
+				assert.ErrorIs(t, err, tt.because)
+			}
+		})
+	}
+}
+
+// tlsConfigYAML is a config serving TLS from certPath and keyPath in front of backendURLs.
+func tlsConfigYAML(certPath, keyPath string, backendURLs ...string) string {
+	configYAML := fmt.Sprintf("port: 8000\nserver:\n  cert_file: '%s'\n  key_file: '%s'\nbackends:\n",
+		filepath.ToSlash(certPath), filepath.ToSlash(keyPath))
+	for _, backendURL := range backendURLs {
+		configYAML += "  - url: " + backendURL + "\n"
+	}
+	return configYAML
+}
+
+func TestPlanReloadAppliesBackendChangesWhateverTheCertificateFilesHold(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                  string
+		leaveCertificateFiles func(t *testing.T, certPath, keyPath string)
+	}{
+		{
+			name: "the certificate and key on disk do not match",
+			leaveCertificateFiles: func(t *testing.T, _, keyPath string) {
+				_, otherKeyPath, err := testcert.Write(t.TempDir())
+				require.NoError(t, err)
+				otherKey, err := os.ReadFile(otherKeyPath)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(keyPath, otherKey, 0o600))
+			},
+		},
+		{
+			name: "the certificate file does not exist",
+			leaveCertificateFiles: func(t *testing.T, certPath, _ string) {
+				require.NoError(t, os.Remove(certPath))
+			},
+		},
+		{
+			name: "the key file does not exist",
+			leaveCertificateFiles: func(t *testing.T, _, keyPath string) {
+				require.NoError(t, os.Remove(keyPath))
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			certPath, keyPath, err := testcert.Write(t.TempDir())
+			require.NoError(t, err)
+			running := runningConfig(t, tlsConfigYAML(certPath, keyPath, "a:8080"))
+			tt.leaveCertificateFiles(t, certPath, keyPath)
+
+			plan, err := PlanReload(running, []byte(tlsConfigYAML(certPath, keyPath, "a:8080", "b:8080")))
+
+			require.NoError(t, err)
+			assert.Equal(t, []KeptBackend{{RunningPosition: 0, NextPosition: 0}}, plan.KeptBackends)
+			assert.Equal(t, []int{1}, plan.AddedBackendNextPositions)
+		})
+	}
+}
+
+func TestPlanReloadRejectsChangedCertificatePaths(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		next       func(certPath, keyPath, otherDir string) string
+		changedKey string
+	}{
+		{
+			name: "cert_file",
+			next: func(_, keyPath, otherDir string) string {
+				return tlsConfigYAML(filepath.Join(otherDir, "cert.pem"), keyPath, "a:8080")
+			},
+			changedKey: "server.cert_file",
+		},
+		{
+			name: "key_file",
+			next: func(certPath, _, otherDir string) string {
+				return tlsConfigYAML(certPath, filepath.Join(otherDir, "key.pem"), "a:8080")
+			},
+			changedKey: "server.key_file",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			certPath, keyPath, err := testcert.Write(t.TempDir())
+			require.NoError(t, err)
+			running := runningConfig(t, tlsConfigYAML(certPath, keyPath, "a:8080"))
+			directoryWithNoCertificateFilesYet := t.TempDir()
+
+			plan, err := PlanReload(running, []byte(tt.next(certPath, keyPath, directoryWithNoCertificateFilesYet)))
+
+			assert.Nil(t, plan)
+			var restartRequired *RestartRequiredError
+			require.ErrorAs(t, err, &restartRequired)
+			assert.Equal(t, []string{tt.changedKey}, restartRequired.ChangedKeys)
+			assert.ErrorContains(t, err, tt.changedKey)
 		})
 	}
 }

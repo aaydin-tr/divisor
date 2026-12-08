@@ -11,6 +11,7 @@ import (
 
 	"github.com/aaydin-tr/divisor/core"
 	"github.com/aaydin-tr/divisor/core/types"
+	"github.com/aaydin-tr/divisor/internal/certificate"
 	"github.com/aaydin-tr/divisor/internal/monitoring"
 	"github.com/aaydin-tr/divisor/internal/proxy"
 	"github.com/aaydin-tr/divisor/internal/reload"
@@ -85,6 +86,8 @@ func main() {
 	}
 	zap.S().Infof("All proxies are ready, divisor will use `%s` algorithm health checker func will trigger every %v", config.Type, config.HealthCheckerTime)
 
+	servedCertificate, getCertificate := loadServedCertificate(&config.Server)
+
 	ln, err := server.Listen(config.GetAddr())
 	if err != nil {
 		zap.S().Fatalf("Error while starting divisor server %s", err)
@@ -92,11 +95,9 @@ func main() {
 
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
-	// Notify also replaces SIGHUP's default action, which terminates.
-	reloadRequested := make(chan os.Signal, 1)
-	signal.Notify(reloadRequested, syscall.SIGHUP)
+	reloadRequested, certificateReloadRequested := notifyOnSIGHUP(servedCertificate != nil)
 
-	srv, serveErr, err := server.Start(config, proxies, ln)
+	srv, serveErr, err := server.Start(config, proxies, ln, getCertificate)
 	if err != nil {
 		zap.S().Fatalf("Error while starting divisor server %s", err)
 	}
@@ -106,7 +107,7 @@ func main() {
 	if config.Monitoring.Disabled {
 		zap.S().Info("Monitoring server is disabled by monitoring.disabled: no dashboard, /stats, /metrics, /healthz or /ready")
 	} else {
-		monitoringServer, err = monitoring.Start(srv, proxies, config.GetMonitoringAddr())
+		monitoringServer, err = monitoring.Start(srv, proxies, servedCertificate, config.GetMonitoringAddr())
 		if err != nil {
 			zap.S().Fatalf("Error while starting monitoring server %s", err)
 		}
@@ -114,6 +115,9 @@ func main() {
 
 	reloader := reload.NewReloader(*configFile, config, proxies)
 	go reloadOnEverySignal(reloadRequested, reloader)
+	if servedCertificate != nil {
+		go reloadCertificateOnEverySignal(certificateReloadRequested, servedCertificate)
+	}
 	if configFileWatch != nil {
 		configFileWatch.StartReloading(reloader)
 	}
@@ -126,7 +130,7 @@ func main() {
 		zap.S().Fatalf("Divisor server stopped serving: %s", err)
 	}
 
-	stopReloads := func() { stopReloading(configFileWatch, reloader) }
+	stopReloads := func() { stopReloading(configFileWatch, reloader, servedCertificate) }
 	if err := performGracefulShutdown(srv, monitoringServer, stopReloads, proxies, config.Server.GracefulShutdownTimeout); err != nil {
 		zap.S().Errorf("Error during graceful shutdown: %s", err)
 		os.Exit(1)
@@ -135,16 +139,52 @@ func main() {
 	zap.S().Info("Divisor server shutdown completed successfully")
 }
 
-// Reload logs its own outcome, so its error needs no handling here.
+// loadServedCertificate returns nils with TLS off; a pair that does not load stops divisor from
+// starting. The Certificate file check it starts runs until stopReloading.
+func loadServedCertificate(serverConfig *cfg.Server) (*certificate.ServedCertificate, server.GetCertificateFunc) {
+	if !serverConfig.ServesTLS() {
+		return nil, nil
+	}
+	servedCertificate, err := certificate.LoadServedCertificate(serverConfig.CertFile, serverConfig.KeyFile)
+	if err != nil {
+		zap.S().Fatalf("Error while loading the TLS certificate %s", err)
+	}
+	servedCertificate.StartCertificateFileCheck(certificate.CertificateFileCheckInterval)
+	return servedCertificate, servedCertificate.GetCertificate
+}
+
+// Each SIGHUP consumer gets its own channel, so neither holds back the other (ADR 0012).
+// Notify also replaces SIGHUP's default action, which terminates.
+func notifyOnSIGHUP(servesTLS bool) (reloadRequested, certificateReloadRequested chan os.Signal) {
+	reloadRequested = make(chan os.Signal, 1)
+	signal.Notify(reloadRequested, syscall.SIGHUP)
+	certificateReloadRequested = make(chan os.Signal, 1)
+	if servesTLS {
+		signal.Notify(certificateReloadRequested, syscall.SIGHUP)
+	}
+	return reloadRequested, certificateReloadRequested
+}
+
+// The Reloader logs every outcome, so the error needs no handling here.
 func reloadOnEverySignal(reloadRequested <-chan os.Signal, reloader *reload.Reloader) {
 	for range reloadRequested {
 		reloader.Reload(reload.TriggerSIGHUP) //nolint:errcheck
 	}
 }
 
-// stopReloading closes every Reload trigger and waits for a Reload in flight,
-// which may still be Probing the Backends it adds.
-func stopReloading(configFileWatch *reload.ConfigFileWatch, reloader *reload.Reloader) {
+// The module logs every outcome, so the error needs no handling here.
+func reloadCertificateOnEverySignal(certificateReloadRequested <-chan os.Signal, servedCertificate *certificate.ServedCertificate) {
+	for range certificateReloadRequested {
+		servedCertificate.Reload(certificate.TriggerSIGHUP) //nolint:errcheck
+	}
+}
+
+// The certificate closes first: a Reload in flight may be Probing the Backends
+// it adds, and the certificate must stay put meanwhile.
+func stopReloading(configFileWatch *reload.ConfigFileWatch, reloader *reload.Reloader, servedCertificate *certificate.ServedCertificate) {
+	if servedCertificate != nil {
+		servedCertificate.Close()
+	}
 	if configFileWatch != nil {
 		configFileWatch.Close()
 	}

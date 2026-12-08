@@ -167,14 +167,14 @@ func TestPrepareServerHttpVersion(t *testing.T) {
 	for _, accepted := range []string{"", "http1", "http1.1"} {
 		t.Run("accepts "+accepted, func(t *testing.T) {
 			s := Server{HttpVersion: accepted}
-			require.NoError(t, s.prepareServer())
+			require.NoError(t, s.prepareServer(readCertificateFiles))
 			assert.Equal(t, Http1, s.HttpVersion)
 		})
 	}
 	for _, rejected := range []string{"HTTP2", "h2", "http/2", "http3", "http1.0"} {
 		t.Run("rejects "+rejected, func(t *testing.T) {
 			s := Server{HttpVersion: rejected}
-			err := s.prepareServer()
+			err := s.prepareServer(readCertificateFiles)
 			assert.ErrorIs(t, err, ErrInvalidHttpVersion)
 			assert.Contains(t, err.Error(), rejected)
 		})

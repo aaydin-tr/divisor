@@ -95,8 +95,8 @@ no effect under `http_version: http2`.
 | Key | Type | Default | Since | Reload | Description |
 | --- | --- | --- | --- | --- | --- |
 | `server.http_version` | string | `http1` | 0.3.0 | no | `http1` (HTTP/1.1; `http1.1` is accepted too) or `http2`; any other value is a startup error. `http2` requires `cert_file` and `key_file`, and also answers HTTP/1.1 clients over TLS |
-| `server.cert_file` | string | - | 0.3.0 | no | TLS certificate file. Divisor serves TLS when both `cert_file` and `key_file` are set; one set without the other, a missing file, or a pair that does not load, is a startup error |
-| `server.key_file` | string | - | 0.3.0 | no | TLS private key file for `cert_file` |
+| `server.cert_file` | string | - | 0.3.0 | no | TLS certificate file. Divisor serves TLS when both `cert_file` and `key_file` are set; one set without the other, a missing file, or a pair that does not load, is a startup error. Divisor re-reads both files on `SIGHUP` and checks them once a minute, so a renewed certificate at the same path is served without a restart (a [Certificate reload](#certificate-reload)); a pair that does not load is logged and the running certificate stays, and open connections are not interrupted. Changing the path itself needs a restart |
+| `server.key_file` | string | - | 0.3.0 | no | TLS private key file for `cert_file`, re-read with it. Changing the path needs a restart |
 | `server.tls_min_version` | string | runtime default | 1.0.0 | no | Minimum accepted TLS version: `"1.2"` or `"1.3"` (quote it); any other value is a startup error. Only matters when TLS is served |
 | `server.http2.max_concurrent_streams` | int | `250` | 1.0.0 | no | Max concurrent streams a client may open per HTTP/2 connection. HTTP/2 path only. `0` or negative means the default; above `2147483647` is a startup error |
 
@@ -318,7 +318,9 @@ several.
 ## Validation rules
 
 Divisor validates the whole file at startup and exits non-zero on the first
-error, naming it. A Reload applies the same rules and is rejected on any error.
+error, naming it. A Reload applies the same rules and is rejected on any error,
+except that it does not read the certificate files; a
+[Certificate reload](#certificate-reload) does.
 
 - **Unknown keys are errors**: a misspelled or removed key anywhere in the
   config (`proxy_timout`, `disable_header_names_normalizing`, ...) fails
@@ -358,6 +360,61 @@ Writing out a default explicitly is no change. A Backend entry left as it was
 keeps its liveness and stats, even if it moved in the list. A rejected edit
 changes nothing rather than applying only its reloadable part, so divisor never
 runs a mix of the old and the new file.
+
+With TLS on, `SIGHUP` also re-reads the certificate and key: a
+[Certificate reload](#certificate-reload), a separate step with its own log
+line.
+
+## Certificate reload
+
+With TLS on, divisor re-reads `server.cert_file` and `server.key_file` while it
+runs and serves a renewed pair without a restart: a **Certificate reload**.
+Renew the certificate at the same paths, with certbot or another ACME client,
+and new connections get it; [systemd](deployment/systemd.md#tls-certificate-renewal)
+shows a certbot deploy hook.
+
+- **When**: at once on `SIGHUP`, and by itself once a minute. The minute check
+  needs no signal, so a renewal is picked up within about a minute without
+  one, Windows (which has no `SIGHUP`) included. An edit of the config file
+  does not trigger a Certificate reload.
+- **What it serves**: divisor compares both files with what it read last.
+  When they changed and the key matches the certificate, every TLS handshake
+  after that gets the new certificate, on HTTP/1.1 and HTTP/2. Connections
+  already open are not interrupted. An expired certificate is served too, with
+  a warning, as at startup.
+- **A pair that does not load** (a key that does not match the certificate,
+  as when a renewal has written one file and not yet the other, or a missing
+  or unreadable file): divisor keeps serving the running certificate and logs
+  an error naming why. The minute check tries again, so a renewal caught
+  halfway completes by itself, and it logs a pair that stays broken once, not
+  every minute; `SIGHUP` logs it every time.
+- **Paths are restart-only**: a Certificate reload re-reads the files at the
+  paths divisor started with. Pointing `cert_file` or `key_file` at another
+  path is a restart-only change, rejected by a Reload like any other.
+- **Separate from a Reload**: `SIGHUP` runs both, and each logs its own
+  outcome. Neither depends on the other: a rejected Reload does not keep a
+  renewed certificate from being served, and a pair that does not load does
+  not reject a Reload. A Reload does not read the certificate files at all, so
+  a Backend change is applied even while a renewal is writing them.
+- **In a container**, mount the directory that holds the files rather than
+  each file on its own: a single mounted file keeps its old content once the
+  renewal replaces it with a new file, so divisor would keep reading the old
+  certificate.
+
+The log lines (Application logs, see [Observability](observability.md#application-logs)):
+
+| Message | Level | When |
+| --- | --- | --- |
+| `Serving the TLS certificate` | `info` | At startup, with the certificate's expiry in `not_after` |
+| `Certificate reload applied` | `info` | A renewed pair is served; `trigger` is `SIGHUP` or `certificate file check`, `not_after` the new expiry |
+| `Certificate reload rejected, divisor keeps serving the running certificate` | `error` | The pair did not load; `error` says why, `not_after` is the expiry of the certificate still served |
+| `Certificate reload found no change` | `info` | `SIGHUP` found the files unchanged. The minute check logs nothing then |
+| `The served TLS certificate has expired` | `warn` | The certificate divisor starts with, or a renewed one it applies, has already expired |
+
+`/metrics` exports the served certificate's expiry, which an alert can watch
+whatever stopped the renewal: see
+[Certificate expiry](observability.md#certificate-expiry). Without TLS there
+is no Certificate reload, no certificate log line and no certificate metric.
 
 ## Retry
 

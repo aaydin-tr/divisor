@@ -51,19 +51,19 @@ func TestGracefulShutdownTimeout(t *testing.T) {
 
 	t.Run("unset means the default", func(t *testing.T) {
 		server := Server{}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, DefaultGracefulShutdownTimeout, server.GracefulShutdownTimeout)
 	})
 
 	t.Run("a set value passes unchanged", func(t *testing.T) {
 		server := Server{GracefulShutdownTimeout: 5 * time.Second}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 5*time.Second, server.GracefulShutdownTimeout)
 	})
 
 	t.Run("a negative value fails naming the key", func(t *testing.T) {
 		server := Server{GracefulShutdownTimeout: -time.Second}
-		err := server.prepareServer()
+		err := server.prepareServer(readCertificateFiles)
 		assert.ErrorIs(t, err, ErrInvalidGracefulShutdownTimeout)
 		assert.Contains(t, err.Error(), "server.graceful_shutdown_timeout")
 	})
@@ -75,7 +75,7 @@ func TestHeaderBufferSizes(t *testing.T) {
 	t.Run("unset or negative means the default", func(t *testing.T) {
 		for _, size := range []int{0, -1} {
 			server := Server{ReadBufferSize: size, WriteBufferSize: size}
-			assert.NoError(t, server.prepareServer())
+			assert.NoError(t, server.prepareServer(readCertificateFiles))
 			assert.Equal(t, DefaultReadBufferSize, server.ReadBufferSize)
 			assert.Equal(t, DefaultWriteBufferSize, server.WriteBufferSize)
 		}
@@ -83,7 +83,7 @@ func TestHeaderBufferSizes(t *testing.T) {
 
 	t.Run("set values pass unchanged", func(t *testing.T) {
 		server := Server{ReadBufferSize: 16384, WriteBufferSize: 8192}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 16384, server.ReadBufferSize)
 		assert.Equal(t, 8192, server.WriteBufferSize)
 	})
@@ -95,7 +95,7 @@ func TestConnectionCaps(t *testing.T) {
 	t.Run("unset or negative means unlimited", func(t *testing.T) {
 		for _, cap := range []int{0, -1} {
 			server := Server{MaxConnsPerIP: cap, MaxRequestsPerConn: cap}
-			assert.NoError(t, server.prepareServer())
+			assert.NoError(t, server.prepareServer(readCertificateFiles))
 			assert.Equal(t, DefaultMaxConnsPerIP, server.MaxConnsPerIP)
 			assert.Equal(t, DefaultMaxRequestsPerConn, server.MaxRequestsPerConn)
 		}
@@ -103,7 +103,7 @@ func TestConnectionCaps(t *testing.T) {
 
 	t.Run("set values pass unchanged", func(t *testing.T) {
 		server := Server{MaxConnsPerIP: 100, MaxRequestsPerConn: 1000}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 100, server.MaxConnsPerIP)
 		assert.Equal(t, 1000, server.MaxRequestsPerConn)
 	})
@@ -114,26 +114,26 @@ func TestTLSMinVersion(t *testing.T) {
 
 	t.Run("unset keeps the runtime default", func(t *testing.T) {
 		server := Server{}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, uint16(0), server.TLSMinVersionValue())
 	})
 
 	t.Run("1.2 maps to tls.VersionTLS12", func(t *testing.T) {
 		server := Server{TLSMinVersion: "1.2"}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, uint16(tls.VersionTLS12), server.TLSMinVersionValue())
 	})
 
 	t.Run("1.3 maps to tls.VersionTLS13", func(t *testing.T) {
 		server := Server{TLSMinVersion: "1.3"}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, uint16(tls.VersionTLS13), server.TLSMinVersionValue())
 	})
 
 	for _, rejected := range []string{"1.1", "1.0", "tls1.2", "13", "TLSv1.3"} {
 		t.Run("rejects "+rejected, func(t *testing.T) {
 			server := Server{TLSMinVersion: rejected}
-			err := server.prepareServer()
+			err := server.prepareServer(readCertificateFiles)
 			assert.ErrorIs(t, err, ErrInvalidTLSMinVersion)
 			assert.Contains(t, err.Error(), rejected)
 		})
@@ -154,7 +154,7 @@ func TestHTTP2MaxConcurrentStreams(t *testing.T) {
 	t.Run("unset or negative means Go's own default", func(t *testing.T) {
 		for _, streams := range []int{0, -1} {
 			server := Server{HTTP2: HTTP2Config{MaxConcurrentStreams: streams}}
-			assert.NoError(t, server.prepareServer())
+			assert.NoError(t, server.prepareServer(readCertificateFiles))
 			assert.Equal(t, 250, server.HTTP2.MaxConcurrentStreams)
 		}
 	})
@@ -162,7 +162,7 @@ func TestHTTP2MaxConcurrentStreams(t *testing.T) {
 	t.Run("set values pass unchanged up to the largest Go honors", func(t *testing.T) {
 		for _, streams := range []int{1, 1000, math.MaxInt32} {
 			server := Server{HTTP2: HTTP2Config{MaxConcurrentStreams: streams}}
-			assert.NoError(t, server.prepareServer())
+			assert.NoError(t, server.prepareServer(readCertificateFiles))
 			assert.Equal(t, streams, server.HTTP2.MaxConcurrentStreams)
 		}
 	})
@@ -174,7 +174,7 @@ func TestHTTP2MaxConcurrentStreams(t *testing.T) {
 		aboveLargestHonored := math.MaxInt32
 		aboveLargestHonored++
 		server := Server{HTTP2: HTTP2Config{MaxConcurrentStreams: aboveLargestHonored}}
-		err := server.prepareServer()
+		err := server.prepareServer(readCertificateFiles)
 		assert.ErrorIs(t, err, ErrInvalidHTTP2MaxConcurrentStreams)
 		assert.Contains(t, err.Error(), "server.http2.max_concurrent_streams")
 	})
@@ -199,19 +199,19 @@ func TestDNSCacheDuration(t *testing.T) {
 
 	t.Run("unset means the default", func(t *testing.T) {
 		server := Server{}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, DefaultDNSCacheDuration, server.DNSCacheDuration)
 	})
 
 	t.Run("a set value passes unchanged", func(t *testing.T) {
 		server := Server{DNSCacheDuration: 2 * time.Second}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 2*time.Second, server.DNSCacheDuration)
 	})
 
 	t.Run("a negative value fails naming the key", func(t *testing.T) {
 		server := Server{DNSCacheDuration: -time.Second}
-		err := server.prepareServer()
+		err := server.prepareServer(readCertificateFiles)
 		assert.ErrorIs(t, err, ErrInvalidDNSCacheDuration)
 		assert.Contains(t, err.Error(), "server.dns_cache_duration")
 	})
@@ -487,19 +487,19 @@ func TestStreamIdleTimeout(t *testing.T) {
 
 	t.Run("unset means the default, never unlimited", func(t *testing.T) {
 		server := Server{}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 5*time.Minute, server.StreamIdleTimeout)
 	})
 
 	t.Run("a set value passes unchanged", func(t *testing.T) {
 		server := Server{StreamIdleTimeout: 30 * time.Second}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 30*time.Second, server.StreamIdleTimeout)
 	})
 
 	t.Run("a negative value fails naming the key", func(t *testing.T) {
 		server := Server{StreamIdleTimeout: -time.Second}
-		err := server.prepareServer()
+		err := server.prepareServer(readCertificateFiles)
 		assert.ErrorIs(t, err, ErrInvalidStreamIdleTimeout)
 		assert.Contains(t, err.Error(), "server.stream_idle_timeout")
 	})
@@ -539,21 +539,21 @@ func TestClientConnectionTimeoutsAreBoundedByDefault(t *testing.T) {
 
 	t.Run("a shorter read_timeout bounds the headers too", func(t *testing.T) {
 		server := Server{ReadTimeout: 2 * time.Second}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 2*time.Second, server.ReadHeaderTimeout)
 
 		server = Server{ReadTimeout: 5 * time.Second, ReadHeaderTimeout: 30 * time.Second}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 5*time.Second, server.ReadHeaderTimeout)
 
 		server = Server{ReadTimeout: time.Minute}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 10*time.Second, server.ReadHeaderTimeout)
 	})
 
 	t.Run("idle_timeout no longer follows read_timeout", func(t *testing.T) {
 		server := Server{ReadTimeout: 5 * time.Second}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 		assert.Equal(t, 120*time.Second, server.IdleTimeout)
 	})
 
@@ -562,7 +562,7 @@ func TestClientConnectionTimeoutsAreBoundedByDefault(t *testing.T) {
 			"server.read_header_timeout": {ReadHeaderTimeout: -time.Second},
 			"server.idle_timeout":        {IdleTimeout: -time.Second},
 		} {
-			err := server.prepareServer()
+			err := server.prepareServer(readCertificateFiles)
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), key)
 		}

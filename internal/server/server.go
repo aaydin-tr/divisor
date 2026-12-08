@@ -23,17 +23,20 @@ type Server interface {
 	ClientConnectionsCount() (count int32, measured bool)
 }
 
-// Start serves ln in the background. The returned channel delivers the error
-// that ended serving, if any; a clean Shutdown delivers nothing. A nil error
-// return guarantees a non-nil Server.
-func Start(cfg *config.Config, balancer types.IBalancer, ln net.Listener) (Server, <-chan error, error) {
+// GetCertificateFunc hands every TLS handshake the certificate to serve
+// (tls.Config.GetCertificate).
+type GetCertificateFunc func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+
+// Start serves ln in the background, over TLS from getCertificate (nil with TLS off). The channel delivers
+// the error that ended serving (a clean Shutdown delivers nothing); a nil error means a non-nil Server.
+func Start(cfg *config.Config, balancer types.IBalancer, ln net.Listener, getCertificate GetCertificateFunc) (Server, <-chan error, error) {
 	ln = withTCPKeepalive(ln, cfg.Server.TCPKeepalivePeriod)
 	if cfg.Server.HttpVersion == config.Http2 {
 		zap.S().Info("Starting net/http server with HTTP/2")
-		return startNetHttp(cfg, balancer, ln)
+		return startNetHttp(cfg, balancer, ln, getCertificate)
 	}
 	zap.S().Info("Starting fasthttp server with HTTP/1.1")
-	return startFasthttp(cfg, balancer, ln)
+	return startFasthttp(cfg, balancer, ln, getCertificate)
 }
 
 type fasthttpServer struct{ *fasthttp.Server }
@@ -43,7 +46,7 @@ func (s fasthttpServer) ClientConnectionsCount() (count int32, measured bool) {
 	return s.GetOpenConnectionsCount(), true
 }
 
-func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener) (Server, <-chan error, error) {
+func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener, getCertificate GetCertificateFunc) (Server, <-chan error, error) {
 	srv := &fasthttp.Server{
 		Handler:               proxy.NewFasthttpHandler(balancer, cfg.Server.WriteTimeout, !cfg.Server.DisableResponseBatching),
 		MaxIdleWorkerDuration: cfg.Server.MaxIdleWorkerDuration,
@@ -58,7 +61,7 @@ func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener
 		WriteBufferSize:       cfg.Server.WriteBufferSize,
 		MaxConnsPerIP:         cfg.Server.MaxConnsPerIP,
 		MaxRequestsPerConn:    cfg.Server.MaxRequestsPerConn,
-		TLSConfig:             tlsConfig(cfg),
+		TLSConfig:             tlsConfig(cfg, getCertificate),
 		ErrorHandler:          proxy.ErrorHandler,
 		Name:                  "divisor",
 		CloseOnShutdown:       true,
@@ -66,8 +69,8 @@ func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener
 
 	// fasthttp returns nil from Serve once Shutdown closes the listener.
 	serve := func() error { return srv.Serve(ln) }
-	if cfg.Server.CertFile != "" && cfg.Server.KeyFile != "" {
-		serve = func() error { return srv.ServeTLS(ln, cfg.Server.CertFile, cfg.Server.KeyFile) }
+	if cfg.Server.ServesTLS() {
+		serve = func() error { return srv.ServeTLS(ln, servedThroughGetCertificate, servedThroughGetCertificate) }
 	}
 
 	return fasthttpServer{srv}, serveInBackground(cfg, serve), nil
@@ -96,7 +99,7 @@ func (s netHttpServer) Shutdown(ctx context.Context) error { return s.Server.Shu
 // not expose one. Until then the count is reported as not measured.
 func (s netHttpServer) ClientConnectionsCount() (count int32, measured bool) { return 0, false }
 
-func startNetHttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener) (Server, <-chan error, error) {
+func startNetHttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener, getCertificate GetCertificateFunc) (Server, <-chan error, error) {
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(true)
@@ -108,14 +111,14 @@ func startNetHttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener)
 		ReadTimeout:       cfg.Server.ReadTimeout,
 		WriteTimeout:      cfg.Server.WriteTimeout,
 		IdleTimeout:       cfg.Server.IdleTimeout,
-		TLSConfig:         tlsConfig(cfg),
+		TLSConfig:         tlsConfig(cfg, getCertificate),
 		Protocols:         &protocols,
 		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: cfg.Server.HTTP2.MaxConcurrentStreams},
 	}
 	srv.SetKeepAlivesEnabled(!cfg.Server.DisableKeepalive)
 
 	serve := func() error {
-		err := srv.ServeTLS(ln, cfg.Server.CertFile, cfg.Server.KeyFile)
+		err := srv.ServeTLS(ln, servedThroughGetCertificate, servedThroughGetCertificate)
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -124,15 +127,16 @@ func startNetHttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener)
 	return netHttpServer{srv}, serveInBackground(cfg, serve), nil
 }
 
-// tlsConfig carries server.tls_min_version onto whichever stack serves TLS;
-// both ServeTLS paths load the certificate pair into this config themselves.
-// Nil when unset, so the runtime default stays untouched.
-func tlsConfig(cfg *config.Config) *tls.Config {
-	minVersion := cfg.Server.TLSMinVersionValue()
-	if minVersion == 0 {
+// Both stacks' ServeTLS load no file when given empty paths and a TLS config
+// with GetCertificate (ADR 0012).
+const servedThroughGetCertificate = ""
+
+// tlsConfig is nil with TLS off. An unset tls_min_version stays zero, the runtime default.
+func tlsConfig(cfg *config.Config, getCertificate GetCertificateFunc) *tls.Config {
+	if !cfg.Server.ServesTLS() {
 		return nil
 	}
-	return &tls.Config{MinVersion: minVersion}
+	return &tls.Config{MinVersion: cfg.Server.TLSMinVersionValue(), GetCertificate: getCertificate}
 }
 
 func serveInBackground(cfg *config.Config, serve func() error) <-chan error {

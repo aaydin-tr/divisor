@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aaydin-tr/divisor/core/types"
+	"github.com/aaydin-tr/divisor/internal/certificate"
 	"github.com/aaydin-tr/divisor/internal/server"
 	"github.com/fasthttp/router"
 	"github.com/prometheus/client_golang/prometheus"
@@ -207,12 +208,15 @@ type Server struct {
 func (s *Server) Address() string { return s.boundAddress }
 
 // Start binds addr synchronously, so a bind failure is reported to the
-// caller instead of being logged from a goroutine.
-func Start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetricsSource, addr string) (*Server, error) {
-	return start(connections, statsAndMetrics, addr, (&osSystemStatsReader{}).ReadSystemStats)
+// caller instead of being logged from a goroutine. servedCertificate is nil with TLS off.
+func Start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetricsSource, servedCertificate *certificate.ServedCertificate, addr string) (*Server, error) {
+	return start(connections, statsAndMetrics, servedCertificate, addr, (&osSystemStatsReader{}).ReadSystemStats)
 }
 
-func start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetricsSource, addr string, readSystem systemStatsReader) (*Server, error) {
+func start(
+	connections ClientConnectionsCounter, statsAndMetrics StatsAndMetricsSource, servedCertificate *certificate.ServedCertificate,
+	addr string, readSystem systemStatsReader,
+) (*Server, error) {
 	listener, err := server.Listen(addr)
 	if err != nil {
 		return nil, fmt.Errorf("monitoring server listen on %s: %w", addr, err)
@@ -222,6 +226,7 @@ func start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetrics
 	s.httpServer = newMonitoringHTTPServer(
 		newStatsCollector(connections, statsAndMetrics, readSystem),
 		&metricsCollector{clientConnections: connections, statsAndMetrics: statsAndMetrics},
+		servedCertificate,
 		&s.ready)
 	s.ready.Store(true)
 	go s.serve(listener, addr)
@@ -232,7 +237,9 @@ func start(connections ClientConnectionsCounter, statsAndMetrics StatsAndMetrics
 // graceful shutdown begins, so orchestrators stop routing new traffic.
 func (s *Server) MarkNotReady() { s.ready.Store(false) }
 
-func newMonitoringHTTPServer(statsCollector *statsCollector, metricsCollector *metricsCollector, ready *atomic.Bool) *fasthttp.Server {
+func newMonitoringHTTPServer(
+	statsCollector *statsCollector, metricsCollector *metricsCollector, servedCertificate *certificate.ServedCertificate, ready *atomic.Bool,
+) *fasthttp.Server {
 	r := router.New()
 	r.GET("/", func(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set("Content-Type", "text/html")
@@ -266,7 +273,7 @@ func newMonitoringHTTPServer(statsCollector *statsCollector, metricsCollector *m
 		ctx.Response.SetBodyRaw(body)
 	})
 
-	r.GET("/metrics", fasthttpadaptor.NewFastHTTPHandler(newMetricsHandler(metricsCollector)))
+	r.GET("/metrics", fasthttpadaptor.NewFastHTTPHandler(newMetricsHandler(metricsCollector, servedCertificate)))
 
 	return &fasthttp.Server{
 		Handler:               r.Handler,
@@ -279,9 +286,12 @@ func newMonitoringHTTPServer(statsCollector *statsCollector, metricsCollector *m
 
 // newMetricsHandler serves the default registry (go_*, process_*, promhttp_*) beside this server's own
 // registry, so more than one Monitoring server can run in one process.
-func newMetricsHandler(collector *metricsCollector) http.Handler {
+func newMetricsHandler(collector *metricsCollector, servedCertificate *certificate.ServedCertificate) http.Handler {
 	divisorSeries := prometheus.NewRegistry()
 	divisorSeries.MustRegister(collector)
+	if servedCertificate != nil {
+		divisorSeries.MustRegister(newCertificateExpiryGauge(servedCertificate))
+	}
 	gatherers := prometheus.Gatherers{prometheus.DefaultGatherer, divisorSeries}
 	return promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer, promhttp.HandlerFor(gatherers, promhttp.HandlerOpts{}))
 }

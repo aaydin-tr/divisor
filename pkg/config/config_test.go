@@ -306,7 +306,7 @@ func TestPrepareServer(t *testing.T) {
 		assert.Equal(t, "round-robin", basic.Type)
 		assert.Nil(t, err)
 
-		basic.Server.prepareServer()
+		basic.Server.prepareServer(readCertificateFiles)
 
 		assert.Equal(t, basic.Server.HttpVersion, Http1)
 		assert.Equal(t, basic.Server.MaxIdleWorkerDuration, DefaultMaxIdleWorkerDuration)
@@ -317,7 +317,7 @@ func TestPrepareServer(t *testing.T) {
 
 	t.Run("zero proxy_timeout and max_request_body_size mean the default, not unlimited", func(t *testing.T) {
 		server := Server{ProxyTimeout: 0, MaxRequestBodySize: 0}
-		err := server.prepareServer()
+		err := server.prepareServer(readCertificateFiles)
 
 		assert.Nil(t, err)
 		assert.Equal(t, server.ProxyTimeout, DefaultProxyTimeout)
@@ -344,7 +344,7 @@ func TestPrepareServer(t *testing.T) {
 		assert.Equal(t, "round-robin", basic.Type)
 		assert.Nil(t, err)
 		basic.Server.HttpVersion = Http2
-		err = basic.Server.prepareServer()
+		err = basic.Server.prepareServer(readCertificateFiles)
 
 		assert.EqualError(t, err, ErrHttp2WithoutTls.Error())
 	})
@@ -354,7 +354,7 @@ func TestPrepareServer(t *testing.T) {
 		assert.Equal(t, "round-robin", basic.Type)
 		assert.Nil(t, err)
 		basic.Server.CertFile = "testcert"
-		err = basic.Server.prepareServer()
+		err = basic.Server.prepareServer(readCertificateFiles)
 
 		assert.EqualError(t, err, fmt.Sprintf("%s file does not exist", "testcert"))
 	})
@@ -364,7 +364,7 @@ func TestPrepareServer(t *testing.T) {
 		assert.Equal(t, "round-robin", basic.Type)
 		assert.Nil(t, err)
 		basic.Server.KeyFile = "testkey"
-		err = basic.Server.prepareServer()
+		err = basic.Server.prepareServer(readCertificateFiles)
 
 		assert.EqualError(t, err, fmt.Sprintf("%s file does not exist", "testkey"))
 	})
@@ -384,7 +384,7 @@ func TestPrepareServer(t *testing.T) {
 			DisableKeepalive:      true,
 		}
 		basic.Server = server
-		err = basic.Server.prepareServer()
+		err = basic.Server.prepareServer(readCertificateFiles)
 
 		assert.Nil(t, err)
 		assert.Equal(t, basic.Server.MaxIdleWorkerDuration, time.Second)
@@ -404,7 +404,7 @@ func TestPrepareServerParsesTLSKeyPair(t *testing.T) {
 		certPath, keyPath, err := testcert.Write(t.TempDir())
 		assert.NoError(t, err)
 		server := Server{CertFile: certPath, KeyFile: keyPath}
-		assert.NoError(t, server.prepareServer())
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
 	})
 
 	t.Run("files that exist but are not a key pair fail at config time", func(t *testing.T) {
@@ -413,7 +413,7 @@ func TestPrepareServerParsesTLSKeyPair(t *testing.T) {
 		assert.NoError(t, os.WriteFile(certPath, []byte("not a certificate"), 0o600))
 		assert.NoError(t, os.WriteFile(keyPath, []byte("not a key"), 0o600))
 		server := Server{CertFile: certPath, KeyFile: keyPath}
-		err := server.prepareServer()
+		err := server.prepareServer(readCertificateFiles)
 		assert.ErrorIs(t, err, ErrInvalidTLSKeyPair)
 	})
 
@@ -423,7 +423,26 @@ func TestPrepareServerParsesTLSKeyPair(t *testing.T) {
 		_, otherKey, err := testcert.Write(t.TempDir())
 		assert.NoError(t, err)
 		server := Server{CertFile: certPath, KeyFile: otherKey}
-		assert.ErrorIs(t, server.prepareServer(), ErrInvalidTLSKeyPair)
+		assert.ErrorIs(t, server.prepareServer(readCertificateFiles), ErrInvalidTLSKeyPair)
+	})
+}
+
+func TestPrepareConfigReadsTheCertificateFilesAtBoot(t *testing.T) {
+	t.Run("a missing certificate file is a startup error", func(t *testing.T) {
+		certPath, keyPath, err := testcert.Write(t.TempDir())
+		assert.NoError(t, err)
+		assert.NoError(t, os.Remove(certPath))
+		config := Config{Backends: []Backend{{Url: "localhost:8080"}}, Port: "8000", Server: Server{CertFile: certPath, KeyFile: keyPath}}
+		assert.EqualError(t, config.PrepareConfig(), fmt.Sprintf("%s file does not exist", certPath))
+	})
+
+	t.Run("a pair that does not load is a startup error", func(t *testing.T) {
+		certPath, _, err := testcert.Write(t.TempDir())
+		assert.NoError(t, err)
+		_, otherKey, err := testcert.Write(t.TempDir())
+		assert.NoError(t, err)
+		config := Config{Backends: []Backend{{Url: "localhost:8080"}}, Port: "8000", Server: Server{CertFile: certPath, KeyFile: otherKey}}
+		assert.ErrorIs(t, config.PrepareConfig(), ErrInvalidTLSKeyPair)
 	})
 }
 
