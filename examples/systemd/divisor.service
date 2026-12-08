@@ -12,7 +12,8 @@ Type=exec
 User=divisor
 Group=divisor
 ExecStart=/usr/local/bin/divisor --config /etc/divisor/config.yaml
-# SIGHUP is a Reload; divisor also Reloads by itself when the config file changes.
+# SIGHUP is a Reload and, with TLS on, a Certificate reload; divisor also
+# Reloads by itself when the config file changes.
 ExecReload=/bin/kill -s HUP $MAINPID
 # Must exceed server.graceful_shutdown_timeout (default 30s), or systemd
 # SIGKILLs divisor mid-drain.

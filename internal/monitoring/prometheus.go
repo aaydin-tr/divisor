@@ -4,6 +4,7 @@ import (
 	"strconv"
 
 	"github.com/aaydin-tr/divisor/core/types"
+	"github.com/aaydin-tr/divisor/internal/certificate"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -78,6 +79,15 @@ func (c *metricsCollector) Collect(metrics chan<- prometheus.Metric) {
 			counter(backendFailuresDescription, failureCount, address, index, types.BackendFailureReason(reason).String())
 		}
 	}
+}
+
+// newCertificateExpiryGauge reads the served certificate at every scrape, so it follows each Certificate
+// reload; one that keeps failing shows as an expiry that does not move (ADR 0012).
+func newCertificateExpiryGauge(servedCertificate *certificate.ServedCertificate) prometheus.GaugeFunc {
+	return prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "divisor_tls_certificate_expiry_timestamp_seconds",
+		Help: "When the TLS certificate divisor serves expires (its NotAfter), in Unix seconds",
+	}, func() float64 { return float64(servedCertificate.NotAfter().Unix()) })
 }
 
 func statusCodeLabel(statusCode int) string {

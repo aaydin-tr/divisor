@@ -22,4 +22,4 @@ Every load logs the certificate's `NotAfter`, and `/metrics` exports it as `divi
 - `systemctl reload divisor` in certbot's `--deploy-hook` works as it does for nginx. A SIGHUP that finds the same bytes logs that it looked and found no change.
 - A Reload is accepted while the certificate files are missing or mismatched; only the Certificate reload reports them.
 - TLS session resumption can keep a returning client off the new certificate until its session expires; a full handshake always gets the current one.
-- Until the existing metrics are renamed, one `divisor_`-prefixed name sits among unprefixed ones.
+- The gauge follows every divisor series' `divisor_` prefix (ADR 0014), so it never needs a rename.

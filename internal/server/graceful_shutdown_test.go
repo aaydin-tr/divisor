@@ -73,7 +73,7 @@ func startDivisorInFrontOfBackend(t *testing.T, stack listenerStack) divisorInFr
 	t.Cleanup(func() { _ = balancer.Shutdown() })
 
 	ln := localListener(t)
-	srv, _, err := Start(cfg, balancer, ln)
+	srv, _, err := Start(cfg, balancer, ln, getCertificateFor(t, cfg))
 	require.NoError(t, err)
 	return divisorInFrontOfBackend{server: srv, address: ln.Addr().String(), backend: backend}
 }

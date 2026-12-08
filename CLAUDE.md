@@ -291,7 +291,12 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   (`*RestartRequiredError`, every key named, found by reflecting over yaml
   tags), else returns a `ReloadPlan` (kept/added/removed Backends by
   position). Only `backends`, `health_checker_time` and
-  `health_checker_timeout` are reloadable; a new key is restart-only by default
+  `health_checker_timeout` are reloadable; a new key is restart-only by default.
+  It prepares with `skipCertificateFiles` (ADR 0012): a Reload never reads the
+  certificate files (no existence check, no pair load), so one landing mid-renewal
+  is still applied; boot's `PrepareConfig` reads them (`readCertificateFiles`).
+  The pure rules (both keys or neither, HTTP/2 needs TLS) hold on both paths, and
+  `cert_file`/`key_file` stay restart-only
 - `logging:` section: `logging.format` (`json` | `console`, default `json`),
   `logging.level` (zap levels, default `info`) and `logging.access_log`
   (default `false`). Application logs go to stderr only; the Access log (one
@@ -314,7 +319,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 `internal/monitoring`:
 - Separate HTTP server for metrics (default: localhost:8001); the dashboard (`index.go`) loads only what it serves itself: Chart.js is vendored at `assets/chart.umd.js` (`go:embed`, served at `/assets/chart.umd.js`), system fonts; `monitoring.disabled: true` (restart-only) never starts it: `main.go` keeps a nil `*monitoring.Server` and graceful shutdown skips its steps
 - `/stats` and the dashboard: CPU, RAM, goroutines, open connections (`statsCollector`, gopsutil) and `Stats()` rows
-- `/metrics` (`prometheus.go`): one `metricsCollector` builds every `divisor_*` series as constant metrics at
+- `/metrics` (`prometheus.go`): one `metricsCollector` builds every `divisor_*` series but the certificate gauge (below) as constant metrics at
   scrape time from `LoadBalancer.Metrics()` (read through `monitoring.StatsAndMetricsSource`; the read beside `Stats()`: per Backend its address, Index,
   liveness, connections, status-code counts, histogram and failure counts, plus the no-Alive-Backend 503
   count) and the listener's `ClientConnectionsCount()` (`measured` false on the HTTP/2 stack, so
@@ -322,6 +327,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   server has its own registry, gathered beside the default one (`go_*`, `process_*`, `promhttp_*`), so
   more than one Monitoring server runs in a test process. Names and rules: ADR 0014; the old-to-new
   table: `docs/observability.md`
+- `divisor_tls_certificate_expiry_timestamp_seconds` (ADR 0012): a `GaugeFunc` reading
+  `ServedCertificate.NotAfter()` at scrape time, so it follows every Certificate reload; registered only
+  when main hands `monitoring.Start` a non-nil `*certificate.ServedCertificate` (TLS on)
 - Probe endpoints for orchestrators: `/healthz` (liveness) answers 200
   whenever the process runs; `/ready` answers 200 once the listeners are
   bound and 503 from the moment graceful shutdown begins
@@ -338,10 +346,11 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 3. Prepare/validate config → `config.PrepareConfig()`
 4. Create the Pool + balancer → `core.NewBalancer()` (first Probe round runs synchronously here)
 5. The Probe loop starts inside `NewBalancer` (`Pool.StartHealthChecker()`)
-6. Bind the client-facing address via `internal/server.Listen()` (the Monitoring server binds through it too: a port in use is fatal, never shared; an IPv4 `host` binds `tcp4`, so `0.0.0.0` stays IPv4-only; `config.GetAddr()` brackets an IPv6 `host`) and start the server via `internal/server.Start()` (fasthttp serving `proxy.NewFasthttpHandler` for HTTP/1.1, net/http serving `proxy.NetHttpAdapter` for HTTP/2); it returns a stack-agnostic `Server` plus a channel that reports a Serve failure
-7. Unless `monitoring.disabled`, start the monitoring server via `monitoring.Start()` (binds synchronously; a bind failure is fatal; `/metrics` is built at scrape time from `LoadBalancer.Metrics()`, no poller)
-8. Create the `reload.Reloader` (`internal/reload`), route SIGHUP to it (`reloadOnEverySignal`) and hand it to the config file watch (`ConfigFileWatch.StartReloading`)
-9. Select on SIGINT/SIGTERM (graceful shutdown, `server.graceful_shutdown_timeout`, default 30s) vs a Serve failure (fatal, non-zero exit)
+6. With TLS on, the first load of the served certificate → `certificate.LoadServedCertificate()` (`loadServedCertificate` in `main.go`; a pair that does not load is fatal), which starts the Certificate file check and the Certificate reload's SIGHUP consumer (`reloadCertificateOnEverySignal`, its own `notifyOnSIGHUP` channel)
+7. Bind the client-facing address via `internal/server.Listen()` (the Monitoring server binds through it too: a port in use is fatal, never shared; an IPv4 `host` binds `tcp4`, so `0.0.0.0` stays IPv4-only; `config.GetAddr()` brackets an IPv6 `host`) and start the server via `internal/server.Start()` (fasthttp serving `proxy.NewFasthttpHandler` for HTTP/1.1, net/http serving `proxy.NetHttpAdapter` for HTTP/2; with TLS on, both get a `tls.Config` whose `GetCertificate` is the `server.GetCertificateFunc` main passes, nil with TLS off, and `ServeTLS(ln, "", "")`, so they read no certificate file); it returns a stack-agnostic `Server` plus a channel that reports a Serve failure
+8. Unless `monitoring.disabled`, start the monitoring server via `monitoring.Start()` (binds synchronously; a bind failure is fatal; `/metrics` is built at scrape time from `LoadBalancer.Metrics()`, no poller)
+9. Create the `reload.Reloader` (`internal/reload`), route SIGHUP to it on its own channel (`reloadOnEverySignal`; the Certificate reload got its own in step 6) and hand the Reloader to the config file watch (`ConfigFileWatch.StartReloading`)
+10. Select on SIGINT/SIGTERM (graceful shutdown, `server.graceful_shutdown_timeout`, default 30s) vs a Serve failure (fatal, non-zero exit)
 
 ### Reload
 
@@ -363,14 +372,40 @@ of changes Reloads once, after `ConfigFileQuietPeriod` (1s) without one
 directory, or to a single-file Docker bind mount from the host, raise no
 event there: SIGHUP covers them (ADR 0006).
 
+### Certificate reload
+
+`internal/certificate.ServedCertificate` (ADR 0012) owns the pair at `server.cert_file` /
+`server.key_file` being served; it exists only with TLS on. `LoadServedCertificate` is the first
+load (logs `Serving the TLS certificate` with `not_after`); `GetCertificate` is one atomic load
+per handshake, never a lock; `NotAfter()` is the served leaf's expiry. `Reload(trigger)` reads both
+files and compares their bytes (or a read error, by its text) with the last pair read, served or
+rejected: a changed pair is loaded by `pairRead.load` (`tls.X509KeyPair`: the key must match,
+expiry is not judged; the one loader of the served certificate's first load and every Certificate
+reload, while config preparation at boot checks the pair separately in `prepareTLS`) and swapped in,
+else the running one stays. It logs
+`Certificate reload applied` (`trigger`, `not_after`; plus a warning when already expired),
+`Certificate reload rejected, divisor keeps serving the running certificate` (`trigger`, `error`,
+the running `not_after`; on every SIGHUP, the same broken bytes included) or `Certificate reload
+found no change`. The Certificate file check (`StartCertificateFileCheck`, every
+`CertificateFileCheckInterval`, one minute, a constant, not a config key) runs the same step with
+trigger `certificate file check` (`checkCertificateFiles`) but logs only a changed pair, so unchanged
+bytes log nothing and a pair that stays broken (or a file that stays missing) logs once per content;
+its retry is what completes a renewal caught half-written, and it needs no signal (Windows has no
+SIGHUP). Calls are serialized; `Close()` waits for one in flight, refuses later ones
+(`ErrCertificateReloadClosed`) and stops the check's goroutine, waiting for it. It is not a Reload:
+SIGHUP reaches each through its own `signal.Notify` channel and goroutine (`reloadCertificateOnEverySignal`,
+`reloadOnEverySignal`), so a slow Reload never delays a Certificate reload and neither reads the other's
+result; with TLS off SIGHUP runs only the Reload. The config file watch never triggers it. User docs:
+`docs/configuration.md#certificate-reload`, the certbot deploy hook in `docs/deployment/systemd.md`.
+
 ### Graceful Shutdown
 
 Implemented in `performGracefulShutdown()`:
 - Flips the monitoring server's `/ready` to 503 first, before anything waits,
   so orchestrators stop routing new traffic during the drain
-- Closes the config file watch and the Reloader (`stopReloading`), waiting
-  for a Reload in flight (it may be Probing the Backends it adds), so no
-  Reload touches the Pool during shutdown
+- Closes the `ServedCertificate` first (cheap), then the config file watch and the Reloader
+  (`stopReloading`), waiting for a Reload in flight (it may be Probing the Backends it adds), so no
+  Reload touches the Pool and no Certificate reload swaps the certificate during shutdown
 - Stops accepting new connections; every response written during the drain carries `Connection: close`
   (fasthttp's `CloseOnShutdown` in `internal/server`; net/http does it by itself)
 - Waits for in-flight requests to complete
@@ -474,9 +509,17 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
 - Tests use the test doubles in `mocks/mocks.go`: `MockProxy` (counts the requests routed to it in `PrepareAttempt`, as `TotalRequestCount`/`Stat` report them; every Attempt it forwards succeeds), `MockBalancer`, `NewBackends(n)`, `RecordingBalancer` (records Join/Leave), `ProbeTable` (per-Backend Probe answers), `RequestFrom(ip)`
 - `core/pool/pool_test.go` drives the Pool through `NewPool` + `ProbeAllBackends` with a `RecordingBalancer` (the real ip-hash Balancer where ring placement after a Reload is the point); each balancer package has a selection-only `*_test.go` that feeds `Join`/`Leave` and asserts `Pick`; `core/balancer_test.go` covers `NewBalancer`, `Serve` (forward vs 503) and `Pick` and `PickUntried` racing a Probe round for every balancer
 - Config validation tested in `pkg/config/config_test.go`; the Reload classifier in `pkg/config/reload_test.go` (YAML tables through `PlanReload`)
+- `internal/certificate/served_certificate_test.go` drives the `ServedCertificate` through real temp files
+  (`testcert.Generate` makes a pair with a chosen expiry) and an observed zap logger, asserting the
+  certificate `GetCertificate` returns and the log lines; the Certificate file check's step is called
+  directly, its loop runs once at a short interval, and `testing/synctest` proves `Close` stops it; `internal/server/tls_test.go` swaps it under every TLS
+  client of a listener stack (`everyTLSClientOfAListenerStack`) and checks `tls_min_version`; `main_test.go`
+  checks the SIGHUP consumers run the Reload and the Certificate reload independently (a Reload held in
+  `ApplyReload` delays neither the next SIGHUP's Certificate reload nor `stopReloading`'s close of the certificate);
+  `testcert.WritePair` writes a new pair to given paths
 - `internal/reload/reload_test.go` drives the Reloader against a temp config file with a recording Target and an observed zap logger; `watch_test.go` drives the config file watch through real file edits (in place, bursts, a ConfigMap `..data` swap — skipped where symlinks need privileges, e.g. Windows) with a short quiet period and a channel Target
 - Proxy behavior tested in `internal/proxy/proxy_test.go` through `testProxy` (a `ProxyClient` served by a `ClientRequestHandler` as the only Backend, one Attempt per request: `serveClientRequest`); `core/serve_test.go` drives `core.NewBalancer` + the real proxy client with recording `httptest` Backends, and `core/retry_test.go` the Retry through it (refused Backends are closed listeners, `refusedAddress`; a slowly refused Backend is `slowlyRefusedAt`, a black-holed one `blackHolingAt` in `dial_bound_test.go`; every listener stack and `server.streaming` value via `onEveryListenerStackAndStreamingValue` from `dead_connections_test.go`); Streamed responses in `streaming_test.go` and `access_log_test.go`, each test run on every listener stack (`onEveryListenerStack`: fasthttp, net/http HTTP/2, net/http HTTP/1.1) against `httptest` Backends that emit delayed frames (or flood a client that stops reading), asserting what reaches the client and what the Backend sees
-- `/metrics` is tested as requests in, scraped text out: `internal/monitoring/scraped_divisor_test.go`'s `startScrapedDivisor` runs `core.NewBalancer` + the real proxy client on a listener stack (`onEveryListenerStack`) with the Monitoring server, and tests assert parsed series (`requests_total_test.go`, `request_duration_test.go`, `backend_failures_total_test.go`, `prometheus_test.go`)
+- `/metrics` is tested as requests in, scraped text out: `internal/monitoring/scraped_divisor_test.go`'s `startScrapedDivisor` runs `core.NewBalancer` + the real proxy client on a listener stack (`onEveryListenerStack`) with the Monitoring server, and tests assert parsed series (`requests_total_test.go`, `request_duration_test.go`, `backend_failures_total_test.go`, `prometheus_test.go`; `certificate_expiry_test.go` swaps the pair on the net/http HTTP/2 stack and checks the gauge is absent on plain fasthttp)
 - `internal/server/graceful_shutdown_test.go` guards the Graceful shutdown guarantee through the real proxy path (`core.NewBalancer` + `proxy.NewProxyClient` in front of an `httptest` Backend that records the requests it served): keep-alive POST clients and a few shutdowns on every listener stack (fasthttp plain and over TLS; net/http with HTTP/1.1 and HTTP/2 clients), and no served request may go unanswered; the same for pipelining clients on the fasthttp stacks. Statistical, not deterministic: red on fasthttp v1.77.0 (before its idle-claim fix) on nearly every run
 - The benchmark module (`benchmark/`, its own Go module) runs its unit tests with `-race` and its own golangci-lint step in the Test and Linter workflows. The "Benchmark smoke" PR check (`.github/workflows/benchmark-smoke.yml`, wired into `pr.yml` like the Release dry-run: a detect job runs it only when `benchmark/`, `.github/workflows/benchmark*.yml`, or the release image inputs it rebuilds — `Dockerfile`, `main.go`, `.goreleaser.yaml` — changed) builds the PR's divisor and runs `release-benchmark --smoke`: every Contender must be ready, answer only 2xx, spread evenly over the 4 Benchmark backends, forward `X-Forwarded-For` and keep its Backend connections alive (`benchmark/equivalentsetup`), else the job fails naming the Contender and the check
 - `integration-test/` is a black-box Docker suite (dockertest): divisor and
@@ -526,7 +569,11 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
   proxy (`ScenarioSpec.TrustTheScenarioNetwork` lists the Scenario network's subnets in
   `server.trusted_proxies`; published ports hand divisor a peer inside it, which the test checks
   first) the client's pass through and a missing `X-Forwarded-Proto` is divisor's `http`;
-  `ScenarioSpec.HostHeader: backend` sends the Echo backend its own address as `Host`.)
+  `ScenarioSpec.HostHeader: backend` sends the Echo backend its own address as `Host`;
+  the Certificate reload — `certificate_reload_test.go` replaces the pair inside the container with
+  a second one from the Scenario's CA (`certBundle.issueServerCertificate`) and sends SIGHUP: a fresh
+  TLS client (no session to resume) is handed the new certificate and proxied, and
+  `divisor_tls_certificate_expiry_timestamp_seconds` reports its expiry.)
 
 ## Agent skills
 

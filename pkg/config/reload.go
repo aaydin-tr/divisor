@@ -55,7 +55,7 @@ func PlanReload(running *Config, nextConfigYAML []byte) (*ReloadPlan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrReloadInvalidConfig, err)
 	}
-	if err := next.PrepareConfig(); err != nil {
+	if err := next.prepareConfig(skipCertificateFiles); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrReloadInvalidConfig, err)
 	}
 

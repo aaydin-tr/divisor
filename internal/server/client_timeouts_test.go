@@ -34,7 +34,7 @@ func startServingWithClientTimeouts(t *testing.T, stack listenerStack, setTimeou
 	require.NoError(t, cfg.PrepareConfig())
 
 	ln := localListener(t)
-	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln)
+	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln, getCertificateFor(t, cfg))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	return ln.Addr().String()

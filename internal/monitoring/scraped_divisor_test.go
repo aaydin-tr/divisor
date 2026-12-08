@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aaydin-tr/divisor/core"
+	"github.com/aaydin-tr/divisor/internal/certificate"
 	"github.com/aaydin-tr/divisor/internal/proxy"
 	"github.com/aaydin-tr/divisor/internal/server"
 	"github.com/aaydin-tr/divisor/internal/testcert"
@@ -75,16 +76,18 @@ type scrapedDivisor struct {
 	proxyURL          string
 	client            *http.Client
 	monitoringAddress string
-	certificatePaths  [2]string
+	certFile, keyFile string
+	// nil without TLS.
+	servedCertificate *certificate.ServedCertificate
 }
 
 func startScrapedDivisor(t *testing.T, stack listenerStack, setup divisorSetup) *scrapedDivisor {
 	t.Helper()
 	d := &scrapedDivisor{stack: stack, setup: setup}
 	if stack.httpVersion == config.Http2 {
-		certPath, keyPath, err := testcert.Write(t.TempDir())
+		var err error
+		d.certFile, d.keyFile, err = testcert.Write(t.TempDir())
 		require.NoError(t, err)
-		d.certificatePaths = [2]string{certPath, keyPath}
 	}
 	cfg, err := config.ParseConfig([]byte(d.configYAML(setup.backendAddresses)))
 	require.NoError(t, err)
@@ -98,11 +101,17 @@ func startScrapedDivisor(t *testing.T, stack listenerStack, setup divisorSetup) 
 
 	ln, err := server.Listen("127.0.0.1:0")
 	require.NoError(t, err)
-	srv, _, err := server.Start(cfg, d.balancer, ln)
+	var getCertificate server.GetCertificateFunc
+	if cfg.Server.ServesTLS() {
+		d.servedCertificate, err = certificate.LoadServedCertificate(cfg.Server.CertFile, cfg.Server.KeyFile)
+		require.NoError(t, err)
+		getCertificate = d.servedCertificate.GetCertificate
+	}
+	srv, _, err := server.Start(cfg, d.balancer, ln, getCertificate)
 	require.NoError(t, err)
 	d.proxyURL = stack.scheme() + "://" + ln.Addr().String()
 
-	monitoringServer, err := Start(srv, d.balancer, cfg.GetMonitoringAddr())
+	monitoringServer, err := Start(srv, d.balancer, d.servedCertificate, cfg.GetMonitoringAddr())
 	require.NoError(t, err)
 	d.monitoringAddress = monitoringServer.Address()
 
@@ -132,7 +141,7 @@ func (d *scrapedDivisor) configYAML(backendAddresses []string) string {
 	}
 	fmt.Fprintf(&yaml, "server:\n  http_version: %s\n", d.stack.httpVersion)
 	if d.stack.httpVersion == config.Http2 {
-		fmt.Fprintf(&yaml, "  cert_file: %q\n  key_file: %q\n", d.certificatePaths[0], d.certificatePaths[1])
+		fmt.Fprintf(&yaml, "  cert_file: %q\n  key_file: %q\n", d.certFile, d.keyFile)
 	}
 	if d.setup.proxyTimeout > 0 {
 		fmt.Fprintf(&yaml, "  proxy_timeout: %s\n", d.setup.proxyTimeout)

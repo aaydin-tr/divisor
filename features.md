@@ -18,7 +18,7 @@ parts that were cut included, for the grilling session before its spec.
 High
 - [x] [F1a — Retry on another Backend when the connection fails](#f1a)
 - [x] [F1c — A shorter default Probe interval](#f1c)
-- [ ] [F2 — TLS certificate reload without a restart](#f2)
+- [x] [F2 — TLS certificate reload without a restart](#f2)
 - [x] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
 - [x] [F4 — Request metrics: status codes and latency](#f4)
 - [x] [F5 — A load-aware least-response-time](#f5)
@@ -61,7 +61,8 @@ matters; this says what comes first, and why.
    ([TODO.md](TODO.md#kubernetes)), then [F1c](#f1c), which depends on them.
    [F4](#f4), at least its failure counters, before [F1a](#f1a), so the
    retry's effect can be measured. Then F1a.
-3. **Small and independent, at any time:** [F2](#f2).
+3. **Small and independent, at any time:** [F2](#f2), implemented
+   (2026-12-08).
 4. **One release together:** [F3](#f3) and [F7](#f7), which share the
    `trusted_proxies` list. F3 is implemented (2026-12-06, with the list);
    F7 is next, before that release ships. Then [F8a](#f8a), which builds on
@@ -345,7 +346,10 @@ after Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)).
 
 Reviewed 2026-11-13: kept at High, with a smaller shape. The old shape's
 fsnotify watch and its `tls.NewListener` detour are cut; expiry visibility
-and the half-written pair are added.
+and the half-written pair are added. Implemented 2026-12-08
+(`.scratch/certificate-reload/`) for 1.2.0, as
+[ADR 0012](development/adr/0012-certificate-reload-is-its-own-event.md)
+decided.
 
 - **Gap:** both stacks load the certificate pair once, in `ServeTLS`
   ([internal/server/server.go:66-69](internal/server/server.go#L66-L69),
@@ -457,12 +461,12 @@ and the half-written pair are added.
   new handshake gets the new certificate, an open connection keeps working);
   one integration scenario (replace the pair, `SIGHUP`, new certificate and
   the gauge), which does not wait for the one-minute check.
-- **Docs:** docs/deployment/systemd.md gets the certbot deploy hook
-  (`systemctl reload divisor`); the configuration reference at `cert_file` /
-  `key_file` and docs/observability.md (the gauge, an example alert under 14
-  days) follow; the certificate rotation lines of [FD1](#fd1) and
-  [FD2](#fd2) go once shipped. Nothing for Kubernetes until [F9](#f9) can
-  mount a certificate.
+- **Docs** (done 2026-12-08): docs/deployment/systemd.md (the certbot deploy
+  hook, `systemctl reload divisor`), docs/configuration.md (`cert_file` /
+  `key_file` and a Certificate reload section beside Reload), and
+  docs/observability.md (the gauge, an alert under 14 days, the log lines).
+  The certificate rotation lines of [FD1](#fd1) and [FD2](#fd2) are gone.
+  Nothing for Kubernetes until [F9](#f9) can mount a certificate.
 
 <a id="f3"></a>
 ### F3. Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host
@@ -1694,8 +1698,6 @@ file: about half a day, and it is the only item that helps users today.
       address stops answering costs each request routed to it up to 3s (then
       a Retry) until a Probe marks it Down: a lower `health_checker_time`,
       and [FD4](#fd4)'s way of deploying.
-    - Certificate rotation needs a restart ([F2](#f2)): restart from the
-      renewal hook.
     - No metrics by status code ([F4](#f4)): alert from the Access log.
     - Balancing per pod needs a StatefulSet ([F6](#f6)).
     - Behind a proxy the Client IP is that proxy, and `max_conns_per_ip`
@@ -1753,8 +1755,6 @@ reference.
     [bugs.md B11](bugs.md#b11) is fixed: `read_header_timeout` defaults to
     10s and `idle_timeout` to 120s
     ([pkg/config/config.go:93-94](pkg/config/config.go#L93-L94)).
-  - Certificate rotation moved to [FD1](#fd1): it is a temporary limitation,
-    not hardening.
   - A checklist by threat, not a tour of keys: a guide that restates the
     reference goes stale.
 - **Keeping it true:** F3, F7 and [F9](#f9) (the rule for the monitoring

@@ -134,6 +134,10 @@ _Avoid_: hot reload, live update, refresh
 Divisor re-reading the TLS certificate and key at the configured paths and serving the new pair to the TLS handshakes that follow, without restart. Not a Reload: no config key changes, and each succeeds or fails on its own. A pair that does not load is not served: divisor keeps the certificate it has and logs why. Triggered by SIGHUP, and by divisor checking the files on its own once a minute.
 _Avoid_: certificate rotation (the renewal tool rotates; divisor reloads), hot certificate swap, TLS reload
 
+**Certificate file check**:
+Divisor's own Certificate reload trigger: once a minute, fixed, it reads the certificate and key files and reloads them only when their bytes changed. It logs only a changed pair, so a pair left broken is reported once, and its next run completes a renewal caught half-written. Needs no signal, so it works where SIGHUP does not exist (Windows).
+_Avoid_: certificate poller, file watch (the config file watch is a Reload trigger), periodic reload
+
 **Graceful shutdown**:
 How divisor stops on SIGTERM or SIGINT: `/ready` answers 503, no new connections are taken, and divisor exits once every request it has begun to serve has its full response, within `server.graceful_shutdown_timeout`. It never forwards a request it cannot answer: a request that arrives on a connection divisor is closing is dropped unhandled, so it never reaches a Backend.
 _Avoid_: graceful stop, soft shutdown

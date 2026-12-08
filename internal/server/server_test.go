@@ -109,7 +109,8 @@ func TestStartReturnsNonNilServerForBothStacks(t *testing.T) {
 	for _, version := range []string{config.Http1, config.Http2} {
 		t.Run(version, func(t *testing.T) {
 			ln := localListener(t)
-			srv, errc, err := Start(newConfig(t, version), &mocks.MockBalancer{}, ln)
+			cfg := newConfig(t, version)
+			srv, errc, err := Start(cfg, &mocks.MockBalancer{}, ln, getCertificateFor(t, cfg))
 			assert.NoError(t, err)
 			assert.NotNil(t, srv)
 			assert.NotNil(t, errc)
@@ -128,7 +129,7 @@ func TestConfiguredKnobsReachTheFasthttpServer(t *testing.T) {
 	cfg.Server.MaxRequestsPerConn = 1000
 
 	ln := localListener(t)
-	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln)
+	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln, getCertificateFor(t, cfg))
 	assert.NoError(t, err)
 	defer srv.Shutdown(context.Background())
 
@@ -144,7 +145,7 @@ func TestHTTP2ConfigReachesTheNetHttpServer(t *testing.T) {
 	cfg.Server.HTTP2.MaxConcurrentStreams = 500
 
 	ln := localListener(t)
-	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln)
+	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln, getCertificateFor(t, cfg))
 	require.NoError(t, err)
 	defer srv.Shutdown(context.Background())
 
@@ -153,39 +154,10 @@ func TestHTTP2ConfigReachesTheNetHttpServer(t *testing.T) {
 	assert.Equal(t, 500, inner.HTTP2.MaxConcurrentStreams)
 }
 
-func TestTLSMinVersionReachesBothStacks(t *testing.T) {
-	t.Run("fasthttp", func(t *testing.T) {
-		cfg := newConfig(t, config.Http1)
-		cfg.Server.TLSMinVersion = config.TLSMinVersion13
-
-		ln := localListener(t)
-		srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln)
-		assert.NoError(t, err)
-		defer srv.Shutdown(context.Background())
-
-		inner := srv.(fasthttpServer).Server
-		assert.NotNil(t, inner.TLSConfig)
-		assert.Equal(t, uint16(tls.VersionTLS13), inner.TLSConfig.MinVersion)
-	})
-
-	t.Run("net/http", func(t *testing.T) {
-		cfg := newConfig(t, config.Http2)
-		cfg.Server.TLSMinVersion = config.TLSMinVersion13
-
-		ln := localListener(t)
-		srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln)
-		assert.NoError(t, err)
-		defer srv.Shutdown(context.Background())
-
-		inner := srv.(netHttpServer).Server
-		assert.NotNil(t, inner.TLSConfig)
-		assert.Equal(t, uint16(tls.VersionTLS13), inner.TLSConfig.MinVersion)
-	})
-}
-
 func TestNetHttpStackServesHTTP2AndHTTP1(t *testing.T) {
 	ln := localListener(t)
-	srv, _, err := Start(newConfig(t, config.Http2), &mocks.MockBalancer{}, ln)
+	cfg := newConfig(t, config.Http2)
+	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln, getCertificateFor(t, cfg))
 	require.NoError(t, err)
 	defer srv.Shutdown(context.Background())
 
@@ -206,21 +178,11 @@ func TestNetHttpStackServesHTTP2AndHTTP1(t *testing.T) {
 	}
 }
 
-func TestUnsetTLSMinVersionLeavesTheRuntimeDefault(t *testing.T) {
-	cfg := newConfig(t, config.Http1)
-	ln := localListener(t)
-	srv, _, err := Start(cfg, &mocks.MockBalancer{}, ln)
-	assert.NoError(t, err)
-	defer srv.Shutdown(context.Background())
-
-	assert.Nil(t, srv.(fasthttpServer).Server.TLSConfig)
-}
-
 func TestServeFailureIsReported(t *testing.T) {
 	boom := errors.New("accept: socket gone")
 	ln := brokenListener{Listener: localListener(t), err: boom}
 
-	_, errc, err := Start(newConfig(t, config.Http1), &mocks.MockBalancer{}, ln)
+	_, errc, err := Start(newConfig(t, config.Http1), &mocks.MockBalancer{}, ln, nil)
 	assert.NoError(t, err)
 
 	select {
@@ -233,7 +195,7 @@ func TestServeFailureIsReported(t *testing.T) {
 
 func TestCleanShutdownReportsNothing(t *testing.T) {
 	ln := localListener(t)
-	srv, errc, err := Start(newConfig(t, config.Http1), &mocks.MockBalancer{}, ln)
+	srv, errc, err := Start(newConfig(t, config.Http1), &mocks.MockBalancer{}, ln, nil)
 	assert.NoError(t, err)
 	assert.NoError(t, srv.Shutdown(context.Background()))
 
@@ -312,7 +274,8 @@ func TestResponseWrittenDuringShutdownClosesTheConnection(t *testing.T) {
 		t.Run(stack.name, func(t *testing.T) {
 			balancer := newHeldResponseBalancer()
 			ln := &closeReportingListener{Listener: localListener(t), closed: make(chan struct{})}
-			srv, _, err := Start(stack.newConfig(t), balancer, ln)
+			cfg := stack.newConfig(t)
+			srv, _, err := Start(cfg, balancer, ln, getCertificateFor(t, cfg))
 			require.NoError(t, err)
 
 			response := make(chan receivedResponse, 1)

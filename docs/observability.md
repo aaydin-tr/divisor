@@ -3,7 +3,7 @@
 Divisor gives you three signals:
 
 - **Application logs** on stderr: what divisor itself is doing (startup,
-  Backends going Down and Rejoining, Reloads, shutdown).
+  Backends going Down and Rejoining, Reloads, Certificate reloads, shutdown).
 - **The Access log** on stdout, opt-in: one JSON line per request divisor
   answers.
 - **The Monitoring server**, a separate HTTP listener: a dashboard, JSON
@@ -37,6 +37,8 @@ Lines worth alerting on:
 | `Backend is Down, leaving rotation, Addr: ...` | `info` | A Probe failed for an Alive Backend |
 | `Backend is Alive again, Rejoining rotation, Addr: ...` | `info` | A Down Backend Rejoined |
 | `Reload rejected, divisor keeps serving the running config` | `error` | A Reload was refused; its `error` field names why (see [Reload](configuration.md#reload)) |
+| `Certificate reload rejected, divisor keeps serving the running certificate` | `error` | The TLS certificate files do not load as a pair (or one is missing); divisor keeps serving the certificate it has. Its `error` field names why and `not_after` is the expiry of the certificate still served (see [Certificate reload](configuration.md#certificate-reload)) |
+| `The served TLS certificate has expired` | `warn` | Divisor serves an expired certificate: the one it started with, or one a Certificate reload applied |
 | `Graceful shutdown timeout reached, forcing shutdown` | `warn` | Shutdown hit `server.graceful_shutdown_timeout`; divisor exits `1` |
 
 When a Backend gives no response, divisor logs `error when proxying the
@@ -164,6 +166,7 @@ a request is in the very next scrape:
 | `divisor_backend_alive` | `address`, `index` | Gauge: `1` while the Backend is Alive, `0` while it is Down |
 | `divisor_backend_connections` | `address`, `index` | Gauge of the open connections from divisor to the Backend, busy and idle |
 | `divisor_client_connections` | | Gauge of the open client connections on the HTTP/1.1 listener. Absent with `server.http_version: http2`, where divisor does not count them, rather than a misleading `0` |
+| `divisor_tls_certificate_expiry_timestamp_seconds` | | Gauge: when the TLS certificate divisor serves expires, in Unix seconds. Absent without TLS (see [Certificate expiry](#certificate-expiry)) |
 
 The `address` label is the Backend address and `index` its Index, the
 number `/stats` shows as `backend_hash`, so each Backend has its own series,
@@ -315,6 +318,30 @@ sum by (address) (increase(divisor_backend_failures_total{reason="connect"}[5m])
 # A Backend's connection limit is too small
 sum by (address) (rate(divisor_backend_failures_total{reason="no_free_connection"}[5m])) > 0
 ```
+
+### Certificate expiry
+
+`divisor_tls_certificate_expiry_timestamp_seconds` is the expiry (the
+certificate's "not after" date) of the TLS certificate divisor serves, in
+Unix seconds, read when `/metrics` is scraped. It follows every
+[Certificate reload](configuration.md#certificate-reload): when a renewed
+certificate is served, the value moves to its expiry. Without TLS the series
+is absent.
+
+Alert on how long the served certificate has left rather than on a failed
+renewal: one alert then covers every reason a renewed certificate is not
+served, a renewal that never ran, a pair divisor keeps rejecting, or files it
+cannot read.
+
+```promql
+# The served certificate expires in under 14 days
+divisor_tls_certificate_expiry_timestamp_seconds - time() < 14 * 24 * 3600
+```
+
+certbot renews a certificate when a third of its lifetime is left, 30 days
+for a 90-day certificate, so a working setup stays well clear of 14 days. For
+a certificate that lives only days, set the threshold below the time it has
+left when it renews.
 
 ### Metric names before 1.2.0
 

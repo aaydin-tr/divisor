@@ -21,6 +21,9 @@ type certBundle struct {
 	CAPEM   []byte
 	CertPEM []byte
 	KeyPEM  []byte
+
+	caCertificate *x509.Certificate
+	caKey         *ecdsa.PrivateKey
 }
 
 func generateCerts(t *testing.T) *certBundle {
@@ -34,7 +37,7 @@ func generateCerts(t *testing.T) *certBundle {
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "divisor-integration-ca"},
 		NotBefore:             time.Now().Add(-1 * time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
+		NotAfter:              time.Now().Add(72 * time.Hour),
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
@@ -43,22 +46,44 @@ func generateCerts(t *testing.T) *certBundle {
 	if err != nil {
 		t.Fatalf("create CA cert: %v", err)
 	}
+	caCertificate, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+
+	bundle := &certBundle{
+		CAPEM:         pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		caCertificate: caCertificate,
+		caKey:         caKey,
+	}
+	bundle.CertPEM, bundle.KeyPEM = bundle.issueServerCertificate(t, time.Now().Add(24*time.Hour))
+	return bundle
+}
+
+// issueServerCertificate signs another "localhost"/127.0.0.1 pair with the
+// bundle's CA, expiring at notAfter.
+func (b *certBundle) issueServerCertificate(t *testing.T, notAfter time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
 
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate leaf key: %v", err)
 	}
+	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 64))
+	if err != nil {
+		t.Fatalf("generate leaf serial number: %v", err)
+	}
 	leafTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
+		SerialNumber: serialNumber,
 		Subject:      pkix.Name{CommonName: "localhost"},
 		NotBefore:    time.Now().Add(-1 * time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotAfter:     notAfter,
 		DNSNames:     []string{"localhost"},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caTmpl, &leafKey.PublicKey, caKey)
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, b.caCertificate, &leafKey.PublicKey, b.caKey)
 	if err != nil {
 		t.Fatalf("create leaf cert: %v", err)
 	}
@@ -68,9 +93,6 @@ func generateCerts(t *testing.T) *certBundle {
 		t.Fatalf("marshal leaf key: %v", err)
 	}
 
-	return &certBundle{
-		CAPEM:   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
-		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
-		KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
-	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 }

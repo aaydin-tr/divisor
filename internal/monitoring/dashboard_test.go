@@ -26,7 +26,7 @@ func getFromMonitoringServer(t *testing.T, addr, path string) (*http.Response, s
 }
 
 func TestDashboardLoadsEverythingFromTheMonitoringServer(t *testing.T) {
-	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
+	s, err := start(fixedConnections(0), fixedStatsAndMetrics{}, nil, anyFreePort, func() (systemStats, error) { return systemStats{}, nil })
 	require.NoError(t, err)
 	addr := s.Address()
 	defer func() {

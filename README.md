@@ -32,7 +32,8 @@ HTTP/3, WebSockets or other connection upgrades.
 - **Health checking**: a Probe per Backend on an interval; Down Backends leave
   the rotation and Rejoin on their first successful Probe. Divisor starts and
   answers `503` even before any Backend is Alive
-- **TLS termination and HTTP/2** for clients
+- **TLS termination and HTTP/2** for clients; a renewed certificate is served
+  without a restart
 - **Reload without restart**: edit the Backend list or Probe settings and send
   `SIGHUP`, or let divisor notice the config file change (Kubernetes ConfigMap
   updates included)

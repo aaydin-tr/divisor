@@ -301,7 +301,21 @@ func ParseConfig(configYAML []byte) (*Config, error) {
 	return &config, nil
 }
 
+// certificateFileChecks says whether preparing a config reads the certificate files: boot does, a
+// Reload judges the config text only and leaves the files to the Certificate reload (ADR 0012).
+type certificateFileChecks bool
+
+const (
+	readCertificateFiles certificateFileChecks = true
+	skipCertificateFiles certificateFileChecks = false
+)
+
+// PrepareConfig validates and defaults the config for startup, which needs a certificate pair that loads.
 func (c *Config) PrepareConfig() error {
+	return c.prepareConfig(readCertificateFiles)
+}
+
+func (c *Config) prepareConfig(certificateFiles certificateFileChecks) error {
 	if len(c.Backends) == 0 {
 		return ErrAtLeastOneBackend
 	}
@@ -355,7 +369,7 @@ func (c *Config) PrepareConfig() error {
 		return err
 	}
 
-	err := c.Server.prepareServer()
+	err := c.Server.prepareServer(certificateFiles)
 	if err != nil {
 		return err
 	}
@@ -514,7 +528,7 @@ func (l *Logging) prepareLogging() error {
 	return nil
 }
 
-func (s *Server) prepareServer() error {
+func (s *Server) prepareServer(certificateFiles certificateFileChecks) error {
 	// "http1" is the documented spelling; Http1 ("http1.1") is tolerated.
 	switch s.HttpVersion {
 	case "", "http1", Http1:
@@ -542,7 +556,7 @@ func (s *Server) prepareServer() error {
 	}
 	s.TrustedProxyList = trustedProxyList
 
-	if err := s.prepareTLS(); err != nil {
+	if err := s.prepareTLS(certificateFiles); err != nil {
 		return err
 	}
 
@@ -561,13 +575,14 @@ func (s *Server) disableResponseBatchingAboveTwoCPUs(gomaxprocs int) {
 	}
 }
 
-func (s *Server) prepareTLS() error {
-	if err := helper.IsFileExist(s.CertFile); err != nil && s.CertFile != "" {
-		return err
-	}
-
-	if err := helper.IsFileExist(s.KeyFile); err != nil && s.KeyFile != "" {
-		return err
+func (s *Server) prepareTLS(certificateFiles certificateFileChecks) error {
+	if certificateFiles == readCertificateFiles {
+		if err := helper.IsFileExist(s.CertFile); err != nil && s.CertFile != "" {
+			return err
+		}
+		if err := helper.IsFileExist(s.KeyFile); err != nil && s.KeyFile != "" {
+			return err
+		}
 	}
 
 	if s.CertFile != "" && s.KeyFile == "" {
@@ -577,9 +592,9 @@ func (s *Server) prepareTLS() error {
 		return ErrKeyFileWithoutCertFile
 	}
 
-	// Parse the pair now: an unloadable pair would otherwise only surface
-	// when the listener starts, after every other startup step succeeded.
-	if s.CertFile != "" && s.KeyFile != "" {
+	// Boot parses the pair here so an unloadable one is a config error, before the first Probe round;
+	// a Reload skips it (ADR 0012), and the served certificate loads it again for itself.
+	if certificateFiles == readCertificateFiles && s.ServesTLS() {
 		if _, err := tls.LoadX509KeyPair(s.CertFile, s.KeyFile); err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidTLSKeyPair, err)
 		}
