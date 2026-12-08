@@ -346,10 +346,10 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 3. Prepare/validate config → `config.PrepareConfig()`
 4. Create the Pool + balancer → `core.NewBalancer()` (first Probe round runs synchronously here)
 5. The Probe loop starts inside `NewBalancer` (`Pool.StartHealthChecker()`)
-6. With TLS on, the first load of the served certificate → `certificate.LoadServedCertificate()` (`loadServedCertificate` in `main.go`; a pair that does not load is fatal), which starts the Certificate file check
+6. With TLS on, the first load of the served certificate → `certificate.LoadServedCertificate()` (`loadServedCertificate` in `main.go`; a pair that does not load is fatal), which starts the Certificate file check and the Certificate reload's SIGHUP consumer (`reloadCertificateOnEverySignal`, its own `notifyOnSIGHUP` channel)
 7. Bind the client-facing address via `internal/server.Listen()` (the Monitoring server binds through it too: a port in use is fatal, never shared; an IPv4 `host` binds `tcp4`, so `0.0.0.0` stays IPv4-only; `config.GetAddr()` brackets an IPv6 `host`) and start the server via `internal/server.Start()` (fasthttp serving `proxy.NewFasthttpHandler` for HTTP/1.1, net/http serving `proxy.NetHttpAdapter` for HTTP/2; with TLS on, both get a `tls.Config` whose `GetCertificate` is the `server.GetCertificateFunc` main passes, nil with TLS off, and `ServeTLS(ln, "", "")`, so they read no certificate file); it returns a stack-agnostic `Server` plus a channel that reports a Serve failure
 8. Unless `monitoring.disabled`, start the monitoring server via `monitoring.Start()` (binds synchronously; a bind failure is fatal; `/metrics` is built at scrape time from `LoadBalancer.Metrics()`, no poller)
-9. Create the `reload.Reloader` (`internal/reload`), route SIGHUP to it and to the Certificate reload, each on its own channel (`reloadOnEverySignal`, `reloadCertificateOnEverySignal`) and hand the Reloader to the config file watch (`ConfigFileWatch.StartReloading`)
+9. Create the `reload.Reloader` (`internal/reload`), route SIGHUP to it on its own channel (`reloadOnEverySignal`; the Certificate reload got its own in step 6) and hand the Reloader to the config file watch (`ConfigFileWatch.StartReloading`)
 10. Select on SIGINT/SIGTERM (graceful shutdown, `server.graceful_shutdown_timeout`, default 30s) vs a Serve failure (fatal, non-zero exit)
 
 ### Reload

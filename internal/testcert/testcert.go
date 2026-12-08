@@ -43,6 +43,9 @@ func WritePair(certPath, keyPath string, notAfter time.Time) (certPEM []byte, er
 	return certPEM, nil
 }
 
+// lifetime is how long a generated pair is valid, ending at notAfter.
+const lifetime = 24 * time.Hour
+
 // Generate returns a new PEM cert/key pair for 127.0.0.1, valid until notAfter.
 func Generate(notAfter time.Time) (certPEM, keyPEM []byte, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -52,7 +55,7 @@ func Generate(notAfter time.Time) (certPEM, keyPEM []byte, err error) {
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "divisor-test"},
-		NotBefore:    notAfter.Add(-24 * time.Hour),
+		NotBefore:    notAfter.Add(-lifetime),
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},

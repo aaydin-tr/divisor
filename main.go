@@ -95,7 +95,7 @@ func main() {
 
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
-	reloadRequested, certificateReloadRequested := notifyOnSIGHUP(servedCertificate != nil)
+	reloadRequested := notifyOnSIGHUP()
 
 	srv, serveErr, err := server.Start(config, proxies, ln, getCertificate)
 	if err != nil {
@@ -115,9 +115,6 @@ func main() {
 
 	reloader := reload.NewReloader(*configFile, config, proxies)
 	go reloadOnEverySignal(reloadRequested, reloader)
-	if servedCertificate != nil {
-		go reloadCertificateOnEverySignal(certificateReloadRequested, servedCertificate)
-	}
 	if configFileWatch != nil {
 		configFileWatch.StartReloading(reloader)
 	}
@@ -140,7 +137,7 @@ func main() {
 }
 
 // loadServedCertificate returns nils with TLS off; a pair that does not load stops divisor from
-// starting. The Certificate file check it starts runs until stopReloading.
+// starting. It starts the Certificate file check and the certificate's own SIGHUP consumer.
 func loadServedCertificate(serverConfig *cfg.Server) (*certificate.ServedCertificate, server.GetCertificateFunc) {
 	if !serverConfig.ServesTLS() {
 		return nil, nil
@@ -150,19 +147,16 @@ func loadServedCertificate(serverConfig *cfg.Server) (*certificate.ServedCertifi
 		zap.S().Fatalf("Error while loading the TLS certificate %s", err)
 	}
 	servedCertificate.StartCertificateFileCheck(certificate.CertificateFileCheckInterval)
+	go reloadCertificateOnEverySignal(notifyOnSIGHUP(), servedCertificate)
 	return servedCertificate, servedCertificate.GetCertificate
 }
 
 // Each SIGHUP consumer gets its own channel, so neither holds back the other (ADR 0012).
 // Notify also replaces SIGHUP's default action, which terminates.
-func notifyOnSIGHUP(servesTLS bool) (reloadRequested, certificateReloadRequested chan os.Signal) {
-	reloadRequested = make(chan os.Signal, 1)
-	signal.Notify(reloadRequested, syscall.SIGHUP)
-	certificateReloadRequested = make(chan os.Signal, 1)
-	if servesTLS {
-		signal.Notify(certificateReloadRequested, syscall.SIGHUP)
-	}
-	return reloadRequested, certificateReloadRequested
+func notifyOnSIGHUP() <-chan os.Signal {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGHUP)
+	return signals
 }
 
 // The Reloader logs every outcome, so the error needs no handling here.

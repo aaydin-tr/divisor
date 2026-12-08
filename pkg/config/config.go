@@ -592,8 +592,8 @@ func (s *Server) prepareTLS(certificateFiles certificateFileChecks) error {
 		return ErrKeyFileWithoutCertFile
 	}
 
-	// Parse the pair now: an unloadable pair would otherwise only surface
-	// when the listener starts, after every other startup step succeeded.
+	// Boot parses the pair here so an unloadable one is a config error, before the first Probe round;
+	// a Reload skips it (ADR 0012), and the served certificate loads it again for itself.
 	if certificateFiles == readCertificateFiles && s.ServesTLS() {
 		if _, err := tls.LoadX509KeyPair(s.CertFile, s.KeyFile); err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidTLSKeyPair, err)
