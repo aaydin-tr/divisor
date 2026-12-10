@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/internal/certificate"
 	"github.com/aaydin-tr/divisor/internal/reload"
 	"github.com/aaydin-tr/divisor/internal/testcert"
@@ -32,8 +33,9 @@ const (
 
 type recordingTarget struct{ appliedPlans []*config.ReloadPlan }
 
-func (r *recordingTarget) ApplyReload(plan *config.ReloadPlan) {
+func (r *recordingTarget) ApplyReload(plan *config.ReloadPlan) types.AppliedReload {
 	r.appliedPlans = append(r.appliedPlans, plan)
+	return types.AppliedReload{}
 }
 
 // applyingTarget holds every Reload in ApplyReload until released, as a
@@ -47,10 +49,15 @@ func newApplyingTarget() *applyingTarget {
 	return &applyingTarget{applying: make(chan struct{}), released: make(chan struct{})}
 }
 
-func (a *applyingTarget) ApplyReload(*config.ReloadPlan) {
+func (a *applyingTarget) ApplyReload(*config.ReloadPlan) types.AppliedReload {
 	a.firstApply.Do(func() { close(a.applying) })
 	<-a.released
+	return types.AppliedReload{}
 }
+
+type recordingLookupLoop struct{ stopped bool }
+
+func (r *recordingLookupLoop) StopLookupLoop() { r.stopped = true }
 
 // sighupFixture is what SIGHUP acts on: a config file behind a Reloader and a
 // pair of certificate files behind a ServedCertificate.
@@ -193,7 +200,7 @@ func TestARejectedCertificateReloadStillLetsSIGHUPApplyAReload(t *testing.T) {
 
 	f.assertServes(t, runningCertPEM)
 	require.Len(t, f.reloadTarget.appliedPlans, 1, "the Reload is applied")
-	assert.Equal(t, []int{2}, f.reloadTarget.appliedPlans[0].AddedBackendNextPositions)
+	assert.Equal(t, []int{2}, f.reloadTarget.appliedPlans[0].AddedEntryNextPositions)
 }
 
 func TestWithTLSOffSIGHUPLogsNothingAboutCertificates(t *testing.T) {
@@ -212,10 +219,19 @@ func TestWithTLSOffSIGHUPLogsNothingAboutCertificates(t *testing.T) {
 func TestStopReloadingRefusesACertificateReload(t *testing.T) {
 	f := newSIGHUPFixture(t)
 
-	stopReloading(nil, f.reloader, f.servedCertificate)
+	stopReloading(nil, f.reloader, f.servedCertificate, &recordingLookupLoop{})
 
 	assert.ErrorIs(t, f.servedCertificate.Reload(certificate.TriggerSIGHUP), certificate.ErrCertificateReloadClosed)
 	assert.ErrorIs(t, f.reloader.Reload(reload.TriggerSIGHUP), reload.ErrReloaderClosed)
+}
+
+func TestStopReloadingStopsTheLookupLoop(t *testing.T) {
+	f := newSIGHUPFixture(t)
+	lookups := &recordingLookupLoop{}
+
+	stopReloading(nil, f.reloader, f.servedCertificate, lookups)
+
+	assert.True(t, lookups.stopped)
 }
 
 func TestStopReloadingRefusesACertificateReloadWhileAReloadIsStillApplying(t *testing.T) {
@@ -229,7 +245,7 @@ func TestStopReloadingRefusesACertificateReloadWhileAReloadIsStillApplying(t *te
 
 	reloadsStopped := make(chan struct{})
 	go func() {
-		stopReloading(nil, reloader, f.servedCertificate)
+		stopReloading(nil, reloader, f.servedCertificate, &recordingLookupLoop{})
 		close(reloadsStopped)
 	}()
 

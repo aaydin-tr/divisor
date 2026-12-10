@@ -48,6 +48,12 @@ var index = `
     margin-bottom: 20px;
   }
 
+  .box-container>.title>.entry {
+    font-size: 14px;
+    color: #6b6b6b;
+    margin-top: 4px;
+  }
+
   .backend-detail {
     display: grid;
     justify-content: center;
@@ -240,7 +246,17 @@ var index = `
     },
   });
 
-  const charts = [cpuChart, ramChart, totalGoroutineChart, openConnCountChart];
+  const backendCards = new Map();
+
+  const addPoint = (chart, timestamp, values) => {
+    if (chart.data.labels.length > 50) {
+      chart.data.labels.shift();
+      chart.data.datasets.forEach((dataset) => dataset.data.shift());
+    }
+    chart.data.labels.push(timestamp);
+    values.forEach((value, datasetIndex) => chart.data.datasets[datasetIndex].data.push(value));
+    chart.update();
+  };
 
   const fetchDatas = () => {
     fetch("/stats")
@@ -248,98 +264,81 @@ var index = `
       .then(({ cpu, memory, backends, total_goroutine, open_conn_count }) => {
         const timestamp = dateFormatter(new Date());
 
-        charts.forEach((chart) => {
-          if (chart.data.labels.length > 50) {
-            chart.data.datasets.forEach(function (dataset) {
-              dataset.data.shift();
-            });
-            chart.data.labels.shift();
-          }
-          chart.data.labels.push(timestamp);
-        });
-
         cpuChart.data.datasets[0].label = "Process Percent (" + cpu.process_percent.toFixed(2) + "%)";
         cpuChart.data.datasets[1].label = "Total Percent (" + cpu.total_percent.toFixed(2) + "%)";
-
-        cpuChart.data.datasets[0].data.push(cpu.process_percent.toFixed(2));
-        cpuChart.data.datasets[1].data.push(cpu.total_percent.toFixed(2));
-
-        ramChart.data.datasets[0].data.push(memory.process_percent.toFixed(2));
-        ramChart.data.datasets[1].data.push(memory.total_percent.toFixed(2));
+        addPoint(cpuChart, timestamp, [cpu.process_percent.toFixed(2), cpu.total_percent.toFixed(2)]);
 
         ramChart.data.datasets[0].label = "Process Percent (" + memory.process_percent.toFixed(2) + "%)";
         ramChart.data.datasets[1].label = "Total Percent (" + memory.total_percent.toFixed(2) + "%)";
+        addPoint(ramChart, timestamp, [memory.process_percent.toFixed(2), memory.total_percent.toFixed(2)]);
 
-        totalGoroutineChart.data.datasets[0].data.push(total_goroutine);
-        openConnCountChart.data.datasets[0].data.push(open_conn_count);
+        addPoint(totalGoroutineChart, timestamp, [total_goroutine]);
+        addPoint(openConnCountChart, timestamp, [open_conn_count]);
 
-        backends.forEach(({ backend_hash, addr, total_req_count, avg_res_time, last_use_time, conns_count, is_host_alive }) => {
-          const { backendChart, detailDiv } = createOrGetBackend(backend_hash, addr, total_req_count, avg_res_time.toFixed(2), last_use_time)
-          backendChart.data.datasets[0].data.push(conns_count);
-          updateDetail(backend_hash, total_req_count, avg_res_time.toFixed(2), last_use_time)
-        })
-
-        charts.forEach((chart) => {
-          chart.update();
-        });
+        showBackendCards(backends, timestamp);
       });
   };
 
-  fetchDatas()
-  setInterval(() => {
-    fetchDatas();
-  }, 3000);
+  const showBackendCards = (backends, timestamp) => {
+    removeCardsOfGoneBackends(new Set(backends.map(({ backend_hash }) => backend_hash)));
 
-
-  const createOrGetBackend = (backend_hash, addr, total_req_count, avg_res_time, last_use_time) => {
-    const backendChart = document.getElementById(backend_hash + "-chart")
-    if (backendChart) {
-      return {
-        backendChart: charts[backendChart.getAttribute("data")],
-        detailDiv: document.getElementById(backend_hash + "-detail")
+    backends.forEach((backend, position) => {
+      const card = backendCards.get(backend.backend_hash) || createBackendCard(backend, position);
+      const cardAtPosition = backendsContainer.children[position];
+      if (cardAtPosition !== card.container) {
+        backendsContainer.insertBefore(card.container, cardAtPosition || null);
       }
+      addPoint(card.chart, timestamp, [backend.conns_count]);
+      updateBackendDetail(card, backend);
+    });
+  };
+
+  const removeCardsOfGoneBackends = (backendHashesInStats) => {
+    backendCards.forEach((card, backend_hash) => {
+      if (!backendHashesInStats.has(backend_hash)) {
+        card.chart.destroy();
+        card.container.remove();
+        backendCards.delete(backend_hash);
+      }
+    });
+  };
+
+  const createBackendCard = ({ backend_hash, addr, entry }, position) => {
+    const container = document.createElement("div");
+    container.classList.add("box-container");
+    container.style.paddingBottom = "15px";
+    backendsContainer.insertBefore(container, backendsContainer.children[position] || null);
+
+    const title = container.appendChild(document.createElement("div"));
+    title.classList.add("title");
+    title.textContent = addr;
+    if (entry && entry !== addr) {
+      const entryLine = title.appendChild(document.createElement("div"));
+      entryLine.classList.add("entry");
+      entryLine.textContent = entry;
     }
 
-    const backendContainer = backendsContainer.appendChild(document.createElement("div"))
-    backendContainer.classList.add("box-container")
-    backendContainer.setAttribute("id", backend_hash)
-    backendContainer.style.paddingBottom = "15px"
-    const backendTitle = backendContainer.appendChild(document.createElement("div"))
-    backendTitle.classList.add("title")
-    backendTitle.innerText = addr
-    const backendCanvas = backendContainer.appendChild(document.createElement("canvas"))
-    backendCanvas.setAttribute("id", backend_hash + "-chart")
-    const i = createBackendChart(backendCanvas)
-    backendCanvas.setAttribute("data", i)
+    const chart = createBackendChart(container.appendChild(document.createElement("canvas")));
 
-    const detailDiv = backendContainer.appendChild(document.createElement("div"))
-    detailDiv.setAttribute("id", backend_hash + "-detail")
-    detailDiv.classList.add("backend-detail")
+    const detailDiv = container.appendChild(document.createElement("div"));
+    detailDiv.classList.add("backend-detail");
+    ["Total Req Count", "Avg Res Time", "Last Use Time"].forEach((heading) => {
+      detailDiv.appendChild(document.createElement("h4")).textContent = heading;
+    });
 
-    const totalReqCountTitle = detailDiv.appendChild(document.createElement("h4"))
-    totalReqCountTitle.innerText = "Total Req Count"
-    const avgResTimeTitle = detailDiv.appendChild(document.createElement("h4"))
-    avgResTimeTitle.innerText = "Avg Res Time"
-    const lastUseTimeTitle = detailDiv.appendChild(document.createElement("h4"))
-    lastUseTimeTitle.innerText = "Last Use Time"
+    const card = {
+      container,
+      chart,
+      totalReqCount: detailDiv.appendChild(document.createElement("p")),
+      avgResTime: detailDiv.appendChild(document.createElement("p")),
+      lastUseTime: detailDiv.appendChild(document.createElement("p")),
+    };
+    backendCards.set(backend_hash, card);
+    return card;
+  };
 
-    const totalReqCount = detailDiv.appendChild(document.createElement("p"))
-    totalReqCount.setAttribute("id", backend_hash + "-total_req_count")
-    totalReqCount.innerText = total_req_count
-
-    const avgResTime = detailDiv.appendChild(document.createElement("p"))
-    avgResTime.setAttribute("id", backend_hash + "-avg_res_time")
-    avgResTime.innerText = avg_res_time
-
-    const lastUseTime = detailDiv.appendChild(document.createElement("p"))
-    lastUseTime.setAttribute("id", backend_hash + "-last_use_time")
-    lastUseTime.innerText = new Date(last_use_time).toLocaleString()
-
-    return { backendChart: charts[i], detailDiv: detailDiv }
-  }
-
-  const createBackendChart = (backendCanvas) => {
-    const backendChart = new Chart(backendCanvas, {
+  const createBackendChart = (backendCanvas) =>
+    new Chart(backendCanvas, {
       type: "line",
       data: {
         labels: [],
@@ -359,18 +358,18 @@ var index = `
           },
         },
       },
-    })
-    charts.push(backendChart)
-    return charts.length - 1
-  }
+    });
 
+  const updateBackendDetail = (card, { total_req_count, avg_res_time, last_use_time }) => {
+    card.totalReqCount.textContent = total_req_count;
+    card.avgResTime.textContent = avg_res_time.toFixed(2) + " ms";
+    card.lastUseTime.textContent = new Date(last_use_time).toLocaleString();
+  };
 
-  const updateDetail = (backend_hash, total_req_count, avg_res_time, last_use_time) => {
-    document.getElementById(backend_hash + "-total_req_count").innerText = total_req_count
-    document.getElementById(backend_hash + "-avg_res_time").innerText = avg_res_time + " ms"
-    document.getElementById(backend_hash + "-last_use_time").innerText = new Date(last_use_time).toLocaleString()
-  }
-
+  fetchDatas();
+  setInterval(() => {
+    fetchDatas();
+  }, 3000);
 </script>
 
 </html>

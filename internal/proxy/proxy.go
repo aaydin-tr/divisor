@@ -19,17 +19,24 @@ import (
 	"go.uber.org/zap"
 )
 
-type ProxyFunc func(backend *config.Backend, customHeaders map[string]string) IProxyClient
+// ProxyFunc builds the proxy client of a Backend that is dialed at dialedAddress and sent backend.Url as Host when
+// Host is per Attempt (ADR 0015); the two are equal unless the Backend came from a Resolved entry.
+type ProxyFunc func(backend *config.Backend, dialedAddress string, customHeaders map[string]string) IProxyClient
 
 // IProxyClient is one Backend's side of serving: its Attempts (CONTEXT.md), its counts and its Score.
 type IProxyClient interface {
+	// Address is the address the Backend is dialed at: its name in stats, metrics and logs.
 	Address() string
+	// HostPerAttempt is the Host the Backend is sent when Host is per Attempt (ADR 0013).
+	HostPerAttempt() string
+	// ResolvedEntry is the url of the Resolved entry the Backend came from, empty for an entry that is not resolved.
+	ResolvedEntry() string
 	// PrepareAttempt counts a request routed to the Backend, sets its $incremental headers and its Host when Host is
 	// per Attempt (ADR 0013), and returns the request's Request sequence number at the Backend.
 	PrepareAttempt(req *fasthttp.Request) (requestSequenceNumber uint64)
 	// PrepareRetry is PrepareAttempt for a Retry: it rewrites Host and $incremental headers only while they still
 	// hold the failed Attempt's values, so a Middleware's own survive.
-	PrepareRetry(req *fasthttp.Request, failedBackendAddress string, failedRequestSequenceNumber uint64) (requestSequenceNumber uint64)
+	PrepareRetry(req *fasthttp.Request, failedBackendHostPerAttempt string, failedRequestSequenceNumber uint64) (requestSequenceNumber uint64)
 	// ForwardAttempt sends a prepared request to the Backend and records the Backend's Score. A zero deadline gives
 	// it the Backend's whole proxy_timeout from now.
 	ForwardAttempt(req *fasthttp.Request, res *fasthttp.Response, attemptStartedAt, deadline time.Time) AttemptOutcome
@@ -123,7 +130,9 @@ type ProxyClient struct {
 	trialRequestState    atomic.Int32
 	incrementalHeaders   []string
 	Addr                 string
-	addrB                []byte
+	hostPerAttempt       string
+	entry                string
+	entryIsResolved      bool
 	proxyTimeout         time.Duration
 	streaming            bool
 	streamIdleTimeout    time.Duration
@@ -399,6 +408,7 @@ func (h *ProxyClient) Stat() types.ProxyStat {
 		TotalReqCount: h.TotalRequestCount(),
 		AvgResTime:    h.AvgResponseTime(),
 		Addr:          h.Addr,
+		Entry:         h.entry,
 		LastUseTime:   h.proxy.LastUseTime(),
 		ConnsCount:    h.proxy.ConnsCount(),
 	}
@@ -408,6 +418,7 @@ func (h *ProxyClient) Stat() types.ProxyStat {
 func (h *ProxyClient) Metrics() types.BackendMetrics {
 	return types.BackendMetrics{
 		Address:          h.Addr,
+		Entry:            h.entry,
 		ConnectionCount:  h.proxy.ConnsCount(),
 		RequestCounts:    h.answeredRequestCounts.answeredCodes(),
 		RequestDurations: h.answeredRequestDurations.histogram(),
@@ -491,6 +502,17 @@ func (h *ProxyClient) Address() string {
 	return h.Addr
 }
 
+func (h *ProxyClient) HostPerAttempt() string {
+	return h.hostPerAttempt
+}
+
+func (h *ProxyClient) ResolvedEntry() string {
+	if h.entryIsResolved {
+		return h.entry
+	}
+	return ""
+}
+
 func (h *ProxyClient) Close() error {
 	h.proxy.CloseIdleConnections()
 	return nil
@@ -513,18 +535,18 @@ func layerBackendDial(dialTCP fasthttp.DialFuncWithTimeout, streaming bool) fast
 	return dial
 }
 
-func NewProxyClient(backend *config.Backend, customHeaders map[string]string) IProxyClient {
+func NewProxyClient(backend *config.Backend, dialedAddress string, customHeaders map[string]string) IProxyClient {
 	if backend == nil {
 		return nil
 	}
-	return NewProxyClientDialing(backend, customHeaders, newBackendDialer(backend.DNSCacheDuration).DialTimeout)
+	return NewProxyClientDialing(backend, dialedAddress, customHeaders, newBackendDialer(backend.DNSCacheDuration).DialTimeout)
 }
 
 // NewProxyClientDialing is NewProxyClient opening the Backend's connections with dialTCP, which gives up on a dial
 // once the timeout it is passed runs out.
-func NewProxyClientDialing(backend *config.Backend, customHeaders map[string]string, dialTCP fasthttp.DialFuncWithTimeout) IProxyClient {
+func NewProxyClientDialing(backend *config.Backend, dialedAddress string, customHeaders map[string]string, dialTCP fasthttp.DialFuncWithTimeout) IProxyClient {
 	proxyClient := &fasthttp.HostClient{
-		Addr:                      backend.Url,
+		Addr:                      dialedAddress,
 		MaxConns:                  backend.MaxConnection,
 		MaxConnDuration:           backend.MaxConnDuration,
 		MaxIdleConnDuration:       backend.MaxIdleConnDuration,
@@ -538,8 +560,10 @@ func NewProxyClientDialing(backend *config.Backend, customHeaders map[string]str
 
 	return &ProxyClient{
 		proxy:                proxyClient,
-		Addr:                 backend.Url,
-		addrB:                helper.S2B(backend.Url),
+		Addr:                 dialedAddress,
+		hostPerAttempt:       backend.Url,
+		entry:                backend.Url,
+		entryIsResolved:      backend.Resolve,
 		totalRequestCount:    new(uint64),
 		totalResTime:         new(uint64),
 		measuredRequestCount: new(uint64),

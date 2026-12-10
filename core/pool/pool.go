@@ -226,7 +226,7 @@ func (p *Pool) probeConcurrently(backends []*Backend) []bool {
 	var probes sync.WaitGroup
 	for position, backend := range backends {
 		probes.Go(func() {
-			isAlive[position] = p.probe(backend.ProbeURL, backend.ExpectedProbeStatus)
+			isAlive[position] = p.probe(backend.ProbeURL, backend.ProbeHost, backend.ExpectedProbeStatus)
 		})
 	}
 	probes.Wait()
@@ -235,11 +235,11 @@ func (p *Pool) probeConcurrently(backends []*Backend) []bool {
 
 func (p *Pool) registerNewBackend(backend *Backend, isAlive bool) {
 	if !isAlive {
-		zap.S().Warnf("Backend is Down, it will join the rotation once a Probe succeeds, Addr: %s", backend.Addr)
+		zap.S().Warnf("Backend is Down, it will join the rotation once a Probe succeeds, Addr: %s", loggedName(backend))
 		return
 	}
 	p.joinRotation(backend)
-	zap.S().Infof("Backend is Alive and in rotation, Addr: %s", backend.Addr)
+	zap.S().Infof("Backend is Alive and in rotation, Addr: %s", loggedName(backend))
 }
 
 func (p *Pool) removeBackend(backend *Backend) {
@@ -247,7 +247,7 @@ func (p *Pool) removeBackend(backend *Backend) {
 		p.leaveRotation(backend)
 	}
 	closeConnections(backend)
-	zap.S().Infof("Backend removed from the Pool, Addr: %s", backend.Addr)
+	zap.S().Infof("Backend removed from the Pool, Addr: %s", loggedName(backend))
 }
 
 func (p *Pool) updateLiveness(backend *Backend, isAlive bool) {
@@ -258,12 +258,20 @@ func (p *Pool) updateLiveness(backend *Backend, isAlive bool) {
 	if isAlive {
 		closeConnections(backend)
 		p.joinRotation(backend)
-		zap.S().Infof("Backend is Alive again, Rejoining rotation, Addr: %s", backend.Addr)
+		zap.S().Infof("Backend is Alive again, Rejoining rotation, Addr: %s", loggedName(backend))
 		return
 	}
 
-	zap.S().Infof("Backend is Down, leaving rotation, Addr: %s", backend.Addr)
+	zap.S().Infof("Backend is Down, leaving rotation, Addr: %s", loggedName(backend))
 	p.leaveRotation(backend)
+}
+
+// loggedName is a Backend's address, followed by its entry for a Backend of a Resolved entry.
+func loggedName(backend *Backend) string {
+	if resolvedEntry := backend.Proxy.ResolvedEntry(); resolvedEntry != "" {
+		return backend.Addr + ", Entry: " + resolvedEntry
+	}
+	return backend.Addr
 }
 
 func (p *Pool) joinRotation(backend *Backend) {

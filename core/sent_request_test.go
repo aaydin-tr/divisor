@@ -25,12 +25,12 @@ var errConnectionRefused = &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECO
 // dialingThenRefusedAt has the Backend at address accept the dials beforeRefusal allows, then refuse the rest, as a
 // Backend that stops right after it took a request. beforeRefusal runs before every dial, counted from 1.
 func dialingThenRefusedAt(address string, beforeRefusal func(dial int64) (allowed bool)) proxy.ProxyFunc {
-	return func(backend *config.Backend, customHeaders map[string]string) proxy.IProxyClient {
+	return func(backend *config.Backend, dialedAddress string, customHeaders map[string]string) proxy.IProxyClient {
 		if backend.Url != address {
-			return proxy.NewProxyClient(backend, customHeaders)
+			return proxy.NewProxyClient(backend, dialedAddress, customHeaders)
 		}
 		var dials atomic.Int64
-		return proxy.NewProxyClientDialing(backend, customHeaders, func(addr string, timeout time.Duration) (net.Conn, error) {
+		return proxy.NewProxyClientDialing(backend, dialedAddress, customHeaders, func(addr string, timeout time.Duration) (net.Conn, error) {
 			if !beforeRefusal(dials.Add(1)) {
 				return nil, errConnectionRefused
 			}

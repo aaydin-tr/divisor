@@ -38,10 +38,14 @@ func newProbeDialer(dnsCacheDuration time.Duration) *fasthttp.TCPDialer {
 	}
 }
 
-// IsHostAlive runs one Probe; a redirect answer is judged as is, not followed.
-func (h *HttpClient) IsHostAlive(url string, expectedStatus types.ExpectedProbeStatus) bool {
+// IsHostAlive runs one Probe: it connects where url says and sends host as Host. A redirect answer is judged as
+// is, not followed.
+func (h *HttpClient) IsHostAlive(url, host string, expectedStatus types.ExpectedProbeStatus) bool {
 	req := fasthttp.AcquireRequest()
 	req.SetRequestURI(url)
+	// Without UseHostHeader fasthttp writes the URL's host as Host.
+	req.Header.SetHost(host)
+	req.UseHostHeader = true
 	req.Header.SetMethod(fasthttp.MethodGet)
 	resp := fasthttp.AcquireResponse()
 	err := h.client.DoTimeout(req, resp, h.probeTimeout)

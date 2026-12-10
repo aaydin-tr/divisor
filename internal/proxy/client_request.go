@@ -100,6 +100,7 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, firstBackend IPro
 		lastAttempt.backend.RecordAnsweredRequest(res.StatusCode(), time.Since(startedAt))
 		if accessLog != nil {
 			accessLog.Backend = lastAttempt.backend.Address()
+			accessLog.BackendEntry = lastAttempt.backend.ResolvedEntry()
 			accessLog.RequestSequence = lastAttempt.requestSequenceNumber
 			accessLog.FailedBackends = backendAddresses(failedAttempts)
 			completeAccessLogEntry(accessLog, res, shortCircuited, startedAt)

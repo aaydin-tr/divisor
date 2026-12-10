@@ -37,7 +37,7 @@ This directory contains example configurations for different use cases and deplo
 - [`production.config.yaml`](production.config.yaml) - TLS, monitoring, custom headers, optimized timeouts
 
 **Kubernetes**:
-- [`kubernetes/`](kubernetes/) - Deployment, ConfigMap and Service for divisor fronting the pods of a headless Service; probes on `/healthz`/`/ready`, and a ConfigMap edit of the Backend list Reloads without a redeploy (`kubectl apply -f examples/kubernetes/`)
+- [`kubernetes/`](kubernetes/) - Deployment, ConfigMap and Service for divisor fronting the pods of a headless Service, each pod its own Backend and scaling picked up without an edit; probes on `/healthz`/`/ready`, and a ConfigMap edit of the Backend list Reloads without a redeploy (`kubectl apply -f examples/kubernetes/`)
 
 **systemd**:
 - [`systemd/`](systemd/) - A hardened `divisor.service` unit and the `config.yaml` it starts on; installation and logs in [systemd](../docs/deployment/systemd.md)
@@ -107,8 +107,9 @@ config parser accepts, so any of them is a safe starting point.
 - **Production**: [`production.config.yaml`](production.config.yaml) - TLS,
   tuned Backend connection pools, Access log on, bounded proxy timeout
 - **Kubernetes**: [`kubernetes/configmap.yaml`](kubernetes/configmap.yaml) -
-  short `server.dns_cache_duration` for churning pod IPs, monitoring on
-  `0.0.0.0` for kubelet probes
+  `resolve: true` on a headless Service's name, so every pod address is a
+  Backend; short `server.dns_cache_duration` for pods listed by name instead;
+  monitoring on `0.0.0.0` for kubelet probes
 
 Swap `type:` in any of them to change the Balancer; the
 [configuration reference](../docs/configuration.md) lists every key.

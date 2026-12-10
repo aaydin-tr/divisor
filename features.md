@@ -22,7 +22,7 @@ High
 - [x] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
 - [x] [F4 — Request metrics: status codes and latency](#f4)
 - [x] [F5 — A load-aware least-response-time](#f5)
-- [ ] [F6 — One Backend per DNS record](#f6)
+- [x] [F6 — One Backend per DNS record](#f6)
 - [ ] [F7 — The Client IP behind a trusted proxy](#f7)
 - [ ] [F10 — WebSockets](#f10)
 
@@ -67,8 +67,8 @@ matters; this says what comes first, and why.
    `trusted_proxies` list. F3 is implemented (2026-12-06, with the list);
    F7 is next, before that release ships. Then [F8a](#f8a), which builds on
    F7's Client IP.
-5. **Kubernetes:** [F6](#f6) after F1a, with [F9](#f9) in the same change to
-   the chart.
+5. **Kubernetes:** [F6](#f6) after F1a, implemented (2026-12-10); [F9](#f9)
+   gets its own session.
 6. **Streams:** end open streams when the drain begins
    ([TODO.md](TODO.md#streaming)), then [F19](#f19) together with
    [F16](#f16) (the flip alone triples the memory of a large response), then
@@ -733,8 +733,8 @@ two can start in one process. The hot-path A/B found no measurable cost.
     `pool` label ([F13](#f13)'s hedge: a label added later is not a rename).
   - One rename, in one release, with an old-to-new table. No period of
     exporting both names.
-- **Open, for [F6](#f6)'s grilling:** whether a resolved Backend's series are
-  labeled by the config entry too, since pod addresses churn.
+- **Settled in [F6](#f6)'s grilling (2026-12-09):** every per-Backend series
+  also carries `entry`, the Backend entry's `url` (ADR 0015).
 - **Cost:** two to four days with the A/B run. Low risk in behavior.
 - **Acceptance:** the hot-path cost measured A/B with the Release benchmark
   locally, as H5 and the Access log were.
@@ -767,7 +767,10 @@ two can start in one process. The hot-path A/B found no measurable cost.
 
 Reviewed 2026-11-16: moved from Medium to High, ordered after [F1a](#f1a).
 The shape gains three rules the old entry lacked (a failed lookup, where the
-lookup runs, two levels of Backend). SRV records are cut.
+lookup runs, two levels of Backend). SRV records are cut. Implemented
+2026-12-10 (`.scratch/resolved-entries/`) for 1.2.0, as
+[ADR 0015](development/adr/0015-a-resolved-entry-yields-one-backend-per-address.md)
+decided.
 
 - **Gap:** a Backend is one `host:port`. To balance per pod, the docs require
   a StatefulSet behind a headless Service, one entry per pod
@@ -852,26 +855,46 @@ lookup runs, two levels of Backend). SRV records are cut.
 - **Cost:** about a week, moderate risk. The resolver loop is small. The work
   is the one-to-one assumption between a config entry and a Backend, in
   `ApplyReload`, `PlanReload`'s positions, the stats order and the Index.
-- **Decisions:**
-  - Config shape: the opt-in's name, the refresh interval and whether it is a
-    knob.
-  - An empty successful answer (a Service scaled to zero) is kept like a
-    failure by the rule above. Is that right, or does the entry empty after
-    some time, like HAProxy's hold times?
-  - Metric labels: pod addresses change on every rollout, so `address` series
-    churn, and [F4](#f4)'s histogram per Backend makes that many short-lived
-    series. Label by the entry too? F4 (ADR 0014) left it to this entry.
-  - How the Access log and `/stats` name the entry and the resolved address.
-  - ip-hash places resolved Backends by address (ADR 0008,
-    [bugs.md B1](bugs.md#b1)). Replicas resolve at different moments, so they
-    disagree for a few seconds while the set changes: accepted?
-  - With [F3](#f3)'s knob for the old `Host` rewrite: the entry's hostname,
-    not the resolved address?
-  - A Reload that changes or removes a resolved entry: what happens to its
-    Backends and their stats.
-  - `dns_cache_duration` no longer matters for a resolved entry, whose
-    Backends are addresses. Say so in the docs.
-  - The config shape leaves room for named Pools ([F13](#f13)'s hedge).
+- **Decisions (settled 2026-12-09, grilled; the rules and the rejected
+  options are in ADR 0015, the terms Backend entry, Resolved entry and Lookup
+  in CONTEXT.md):**
+  - Config: `resolve: true` on the entry (an IP address there is a startup
+    error) and a top-level, reloadable `resolve_interval`, 5s by default.
+    Each Lookup is bounded by 5s, a constant.
+  - Changes the Shape in two places. One address family, not "every A and
+    AAAA": IPv4 when the name has any, else IPv6, looked up separately (a
+    dual-stack pod would be two Backends). And a Lookup that finds no address
+    empties the entry after 30s of nothing but such answers (a stale pod IP
+    can be given to another app); any other failure keeps the set.
+  - An address that leaves the answer and returns is a new Backend. No hold
+    per address: a DNS service answering with a rotating subset is not
+    supported.
+  - Metrics: an `entry` label on every per-Backend series (settles
+    [F4](#f4)'s open point); the churn of `address` series is accepted.
+    `/stats` rows gain `entry`; the Access log gains `backend_entry` for a
+    resolved Backend only. The dashboard shows the entry and removes the
+    card of a Backend that is gone (today it never does, also after a
+    Reload).
+  - `Host` under `host_header: backend`, and in Probes: the entry's
+    `host:port`.
+  - ip-hash: replicas disagreeing for a few seconds after an answer changes
+    is accepted. The Backend list (entries in config order, a Resolved
+    entry's Backends by ascending IP) decides `/stats` order, the Index at
+    boot and the Address occurrence.
+  - Reload: an unchanged Resolved entry keeps its Backends; a changed one is
+    replaced with all of them, its first Lookup inside the Reload, the new
+    Backends Joining before the old Leave.
+  - Every key of the entry applies per Backend, `weight` included: weights
+    between two Resolved entries are per pod, not per entry.
+  - The Pool stays flat; `core` owns entries; the Lookup loop stops with the
+    Reloader at shutdown.
+  - Application log: `Lookup applied` on a changed set; a failing Lookup
+    logged when it starts or its error changes, and when it recovers.
+  - Chart and `examples/kubernetes` default to one Resolved entry
+    (`app:8080`) and keep `dns_cache_duration: 5s` for users who list pods.
+    [F9](#f9) gets its own session.
+  - [F13](#f13)'s hedge holds: `resolve` lives in `backends`, and `entry` is
+    independent of a later `pool` label.
 - **Docs:** docs/deployment/kubernetes.md: a Deployment behind a headless
   Service becomes the usual way, the StatefulSet list the alternative.
   `examples/kubernetes` and the chart's default config change together
@@ -1202,9 +1225,9 @@ shape.
     kinds unless it is given their schemas.
   - Every value is an interface to keep working and to cover in the dry-run:
     few values and generic pass-throughs, not a long list.
-- **Order:** with F6. The chart matters only once Kubernetes is a real
-  target, and F6 changes the chart's default config and `examples/kubernetes`
-  anyway.
+- **Order:** after F6, in a session of its own (decided in F6's grilling,
+  2026-12-09). F6 changed only the chart's default config and
+  `examples/kubernetes`.
 - **Cost:** about a day for the essentials with the dry-run test, half a day
   more for the monitoring objects because of the schemas.
 - **Decisions:**
@@ -1699,7 +1722,6 @@ file: about half a day, and it is the only item that helps users today.
       a Retry) until a Probe marks it Down: a lower `health_checker_time`,
       and [FD4](#fd4)'s way of deploying.
     - No metrics by status code ([F4](#f4)): alert from the Access log.
-    - Balancing per pod needs a StatefulSet ([F6](#f6)).
     - Behind a proxy the Client IP is that proxy, and `max_conns_per_ip`
       limits it ([F7](#f7), [F17](#f17)).
     - ip-hash behind NAT ([F8b](#f8b)).
