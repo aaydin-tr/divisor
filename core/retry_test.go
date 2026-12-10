@@ -291,8 +291,8 @@ func (p *slowlyRefusedProxyClient) ForwardAttempt(req *fasthttp.Request, res *fa
 
 // slowlyRefusedAt makes the refused Backend at address take refusalDelay to fail each Attempt.
 func slowlyRefusedAt(address string, refusalDelay time.Duration) proxy.ProxyFunc {
-	return func(backend *config.Backend, customHeaders map[string]string) proxy.IProxyClient {
-		proxyClient := proxy.NewProxyClient(backend, customHeaders)
+	return func(backend *config.Backend, dialedAddress string, customHeaders map[string]string) proxy.IProxyClient {
+		proxyClient := proxy.NewProxyClient(backend, dialedAddress, customHeaders)
 		if backend.Url == address {
 			return &slowlyRefusedProxyClient{IProxyClient: proxyClient, refusalDelay: refusalDelay}
 		}

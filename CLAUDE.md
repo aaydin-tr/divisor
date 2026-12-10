@@ -116,19 +116,19 @@ helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor -f values.yaml
   client, Alive flag), runs the Probe loop every `config.HealthCheckerTime`,
   moves Backends between Alive and Down, calls `ProbeRoundStarted()` before
   each round's Probes on a `pool.ProbeRoundBalancer`, builds `Stats()` rows
-  in config order (`BackendHash` is the Backend's Index: its config position
-  at boot, a never-used-before number for a Backend a Reload added), and closes every proxy on
-  `Shutdown()`. A round Probes every Backend concurrently
+  in Backend list order (`BackendHash` is the Backend's Index: its position in the Backend list
+  at boot, a never-used-before number for a Backend a Reload or a Lookup added; `entry` its entry's `url`), and closes every proxy on
+  `Shutdown()`. Its liveness and removal lines name a Resolved entry's Backend `Addr: ip:port, Entry: url` (`loggedName`). A round Probes every Backend concurrently
   (`probeConcurrently`, the helper a Reload's added Backends use too), then
-  applies the transitions one at a time in config order, none once shutdown
+  applies the transitions one at a time in Backend list order, none once shutdown
   began; it lasts as long as its slowest Probe. `NewPool` runs one such round
   synchronously and does not start the loop; `StartHealthChecker()` does.
   `ProbeAllBackends()` is the one Probe round, shared by the loop and by
   tests, so unit tests never race the loop. A Reload goes through `SetProbeSettings()` (only when it changes them: it restarts the loop timer) and
   `ReplaceBackends()` (added Backends Probed concurrently and Joined, removed ones Leave
   and close, survivors untouched except that a `pool.RingBalancer` re-places one whose
-  `AddressOccurrence` shifted); `transitionsMu` makes Probe rounds and
-  Reloads the Balancer's one writer. It never imports a balancer package.
+  `AddressOccurrence` shifted), and so does a Lookup pass that changed the Backend list; `transitionsMu` makes Probe rounds,
+  Reloads and Lookup passes the Balancer's one writer. It never imports a balancer package.
 - **Balancers** (one package each: `core/round-robin`, `core/w-round-robin`,
   `core/random`, `core/least-connection`, `core/least-response-time`,
   `core/ip-hash`) — selection only. Each exports `New(cfg)
@@ -160,11 +160,84 @@ helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor -f values.yaml
   Otherwise `Pick` is power of two choices without replacement over Score ×
   (Pending requests + 1), an unmeasured Backend scored at the median.
 
+The Backend entries (`core/backend_entries.go`, ADR 0015): `backendEntries` holds the
+running config's Backend entries in config order and, per entry, its config and the Backends it
+yielded: one at the entry's `url` for an ordinary entry; for a Resolved entry (`resolve: true`)
+one per address its Lookup answered, on the entry's port, deduplicated and by ascending
+address (`netip.Addr.Compare`, so `10.0.0.9` before `10.0.0.10`), none when the Lookup failed
+or found no address (a warning names the entry). `newEntries` runs the Lookups of the Resolved
+entries it builds concurrently (`lookUpResolvedEntriesConcurrently`), before any Backend exists,
+so at boot the first Probe round covers the resolved Backends; an entry added by a Reload is
+looked up the same way inside `applyReload`. After that the Lookup loop keeps it following DNS (below). It is the one place that knows which Backends
+belong to which entry: `bootBackendList()` builds the Backend list (entries in config
+order, each entry's Backends in its own order: the order of `/stats`, the boot Indexes
+`0..n-1` and the Pool's Address occurrence count), `applyReload(plan)` moves a kept entry
+with its Backends (the same `backendEntry`, Lookup state included, and no Lookup), builds an added
+entry's, and returns the next Backend list plus the `types.AppliedReload` (the Backend addresses it
+added and removed, so a Resolved entry's resolved ones, and the kept Backend count). The
+Pool gets both lists through `NewPool` and `ReplaceBackends` and knows nothing of entries.
+`loadBalancer.newBackend(entryConfig, dialedAddress)` builds each Backend: `Addr` and the
+proxy client's dialed address are the entry's `url` or `ip:port` (IPv6 bracketed; both dialers go through
+`helper.DialReachingIPv6Addresses`, since fasthttp's `DialTimeout` keeps IPv4 addresses only), the Probe asks
+`entryConfig.ProbeURLAt(dialedAddress)`, and `ProbeHost` and the `Host` per Attempt are the entry's `url`.
+
+The Lookup (`types.Lookup(hostname) types.LookupOutcome`: addresses, no address found = empty
+with nil `Err`, or failed = `Err`) is a function the prepared config carries (`Config.LookupFunc`,
+`yaml:"-"`), as `HealthCheckerFunc` is the Probe: `prepareConfig` sets `lookup.NewSystemLookup()`
+(`pkg/lookup`, `net.DefaultResolver`), tests replace it. `lookup.New(resolver)` asks `ip4`, and `ip6`
+only when the name has no IPv4 address, as two `LookupNetIP` queries under one `lookup.Timeout`
+(5s); any error but a `*net.DNSError` with `IsNotFound` is a failed Lookup, so a failed IPv4 query
+never falls back to IPv6. Tests: `pkg/lookup/lookup_test.go` (a stub resolver under `testing/synctest`,
+plus `localhost` on the system resolver) and `core/resolved_entry_test.go` (`lookupTable`, an outcome per
+hostname, through `NewBalancer`).
+
+The Lookup loop (`core/lookup_loop.go`): one ticker for every Resolved entry, every top-level
+`resolve_interval` (`Config.ResolveInterval`: 5s when unset or zero, negative is
+`ErrInvalidResolveInterval`; reloadable: `ApplyReload` calls `setLookupInterval` only when the plan's
+`ResolveIntervalChanged`, which restarts the ticker through a size-1 `lookupIntervalChanged` signal as
+`Pool.SetProbeSettings` does, so frequent Reloads leaving it alone never starve the passes), started by
+`NewBalancer`. Each tick runs one pass,
+`LoadBalancer.LookUpResolvedEntries()`, callable on its own as `Pool.ProbeAllBackends` is, so tests never
+race the loop. A pass holds `lookupPassMu` (one pass at a time: an entry's Lookups never overlap, and a
+tick that comes while one blocks is dropped), snapshots the entries and the Lookup under
+`backendSetChangesMu`, looks every Resolved entry up concurrently with no lock held (a blocked Lookup holds
+up no Probe round, request or Reload), then takes `backendSetChangesMu` again to apply the answers
+(`backendEntries.applyLookupOutcomes`, skipping an entry a Reload removed meanwhile) and, when the list
+changed, hands it to `Pool.ReplaceBackends`, which Probes and Joins the added Backends with never-used
+Indexes before the removed ones Leave (their requests in flight finish). `backendSetChangesMu` is the
+one-at-a-time lock between a Lookup pass's apply and `ApplyReload`'s apply: `ApplyReload` looks its added
+entries up first with no lock held (`backendEntries.newAddedEntries`; an added Resolved entry whose Lookup fails
+starts with the addresses of a removed Resolved entry at the same `url`, read under the lock beforehand:
+`addressesOfRemovedResolvedEntries`), then takes it for `applyReload` and the Pool's replace. `applyLookupOutcome` is where an outcome meets an entry: an answer with addresses
+makes the entry's Backends that set (an address already there keeps its Backend, a new one gets one, a
+returning one is a new Backend) and logs info `Lookup applied` (`entry`, `added`, `removed` addresses) only
+when the set changed; a failed one or one finding no address follows the next paragraph. The Lookup used is the last
+applied config's (`backendEntries.lookup`, replaced by `applyReload`). `StopLookupLoop()` closes the loop under
+`backendSetChangesMu` (so it waits for any pass applying, one called directly included) and waits for the loop's
+pass in flight; no pass applies its answers once the stop began (each checks under the lock before applying).
+Tests: `core/lookup_loop_test.go` (`lookUpResolvedEntries(b)`, `blockingLookup`, `testing/synctest` for the
+interval and the stop).
+
+DNS trouble (`applyLookupOutcome`, per-entry state on `backendEntry`): a failed Lookup keeps the entry's
+Backends as they are however long it keeps failing (Probes still decide liveness); one finding no address keeps
+them too until an unbroken run of such outcomes has lasted `noAddressRunThatEmptiesTheEntry` (30s, a constant,
+timed by `time.Now()` at apply, `noAddressSince`), then the entry has no Backends (removed through
+`ReplaceBackends` as a Reload removes them). Any other outcome ends the run, so a failure inside it restarts the
+30s. The log tells each state once: warn `Lookup failed, divisor keeps the entry's Backends` (`entry`, `error`)
+when a failure starts or changes (`lookup.FailureOf`: a `*net.DNSError` compares its name, server, flags and
+error text after its last `": "`, since Go's resolver writes the query's source port into the text; any other error
+its text; the line logs the full text), info `Lookup succeeded again` (`entry`) on the first outcome that
+is not a failure (no address found counts: the DNS answered), warn `Lookup found no address for 30 seconds, the
+entry has no Backends` (`entry`, `removed`) once when it empties an entry that had Backends. A failed boot (or
+Reload) Lookup already counts as failing, so the same error after it logs nothing new. Tests:
+`core/lookup_failure_test.go` (`testing/synctest`, direct passes with `time.Sleep` between them).
+
 `core.NewBalancer(cfg, middlewareExecutor, proxyFunc)` is the only wiring:
-it turns `cfg.Backends` into Backends, picks the balancer by `cfg.Type`,
+it turns `cfg.Backends` into Backend entries and their Backends, picks the balancer by `cfg.Type`,
 builds the Pool with `cfg.HealthCheckerFunc`, returns nil only if the type is
-unknown, starts the loop and returns a `core.LoadBalancer`
-(`types.IBalancer`'s `Serve`/`Stats`/`Shutdown` plus `ApplyReload` and `Metrics`) — the
+unknown, starts the Probe loop and the Lookup loop and returns a `core.LoadBalancer`
+(`types.IBalancer`'s `Serve`/`Stats`/`Shutdown` plus `ApplyReload`, `Metrics`, `LookUpResolvedEntries` and
+`StopLookupLoop`; `Shutdown` stops the Lookup loop too) — the
 Pool plus the balancer as the rest of the process sees them. Zero Alive Backends at boot is a served state (a warning
 is logged, requests get 503, Backends Rejoin via Probes), so divisor can
 start before its Backends. `Serve` answers 503 (`proxy.NoAliveBackends`)
@@ -200,11 +273,12 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 - `Host` (ADR 0013): `prepareClientRequest` sets `req.UseHostHeader` (fasthttp writes the Host header, else the
   URI's host) when the client sent a `Host` under `server.host_header: client` (the default), or when a
   `custom_headers` key names `Host` (`customHeadersSetHost`); then `Host` is once per client request. Otherwise it is
-  per Attempt: `PrepareAttempt`/`PrepareRetry` set the URI's host to the Backend address only while
+  per Attempt: `PrepareAttempt`/`PrepareRetry` set the URI's host to the Backend's `Host` (`IProxyClient.HostPerAttempt()`, below) only while
   `!req.UseHostHeader` (`backend`, or a request without `Host`). Under `client`, `runOnRequest` snapshots the URI's
   host and, after `OnRequest`, `sendTheHostOnRequestSet` copies a changed one into the Host header and recomputes
   `UseHostHeader`, so `Request.SetHost` and `Header.SetHost` both reach the Backend; under `backend` (no custom
-  `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` and always send the Backend address
+  `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` (`types.IsHostAlive(url, host, expectedStatus)`): one connects where its URL
+  says and always sends the `Host` it is given, the Backend's `pool.Backend.ProbeHost` (its `Host` per Attempt)
 - Forwarding headers (`setForwardingHeaders`, after `appendForwardedFor`, before custom headers so those win):
   from a peer that is not a Trusted proxy, every Forwarding header is deleted (`deleteForwardingHeaders`, one
   name scan, no allocation): `isAForwardingHeader` matches any `X-Forwarded-*` but `X-Forwarded-For`, plus `Forwarded`,
@@ -234,6 +308,14 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   (`fasthttp.ErrConnectionClosed`) or reset (errno, `connection_reset_*.go`), closes that Backend's idle pooled
   connections (`HostClient.CloseIdleConnections`, never those in use; ADR 0011); a timeout closes nothing
 - `ProxyClient` wraps `fasthttp.HostClient` for each backend
+- A Backend's dialed address and its `Host` are two values (ADR 0015): `proxy.ProxyFunc(entryConfig, dialedAddress, customHeaders)`
+  builds a proxy client that opens its connections to `dialedAddress` (`Address()`: the name in `/stats`, `/metrics`, the
+  Access log's `backend`/`failed_backends` and the failure log lines; Request sequence number and Score belong to it)
+  and sends `entryConfig.Url` as `Host` when `Host` is per Attempt (`HostPerAttempt()`; a Retry compares against the failed
+  Backend's `HostPerAttempt()`, never its address). They are equal for an ordinary entry's Backend; a Resolved entry's
+  Backend is dialed at its resolved `ip:port` and sends the entry's `url`. `internal/proxy/dialed_address_and_host_test.go` builds clients where they differ.
+  `Stat()`/`Metrics()` carry the entry's `url` as `Entry`; `ResolvedEntry()` is that `url` only for a Resolved entry's
+  Backend (the Access log's `backend_entry`, the Pool's log lines), else empty
 - Removes hop-by-hop headers (Connection, Keep-Alive, etc.)
 - Appends the Client IP to `X-Forwarded-For` (a chain, not a Forwarding header)
 - Forwards headers as the client sent them: no default `Content-Type` or `User-Agent`; URI userinfo becomes `Authorization: Basic` in `prepareClientRequest` (a client Authorization header wins)
@@ -277,8 +359,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 
 `pkg/config`:
 - YAML-based configuration with validation in `PrepareConfig()`; decoding is strict (`KnownFields`), so an unknown or removed key is a startup error
-- Auto-sets defaults if not specified (e.g., `health_checker_time: 5s`, `type: round-robin`)
+- Auto-sets defaults if not specified (e.g., `health_checker_time: 5s`, `resolve_interval: 5s`, `type: round-robin`)
 - Backend `url` is normalized to a dialable Backend address (`host:port`): optional `http://` and bare trailing slash stripped, missing port defaults to 80; path/query/userinfo and `https://` are rejected at startup (ADR 0004: backends are plaintext-only)
+- Backend `resolve` (bool, ADR 0015) makes the entry a Resolved entry (see Core); on a `url` whose host is an IP address it is `ErrResolveOnAnIPAddress`, naming the entry's index. Every other key of the entry applies to each Backend it yields, `weight` included (weights count per Backend under w-round-robin)
 - HTTP/2 requires TLS (cert_file + key_file must be provided); on any `http_version`, one of the two set without the other is a startup error naming the missing key
 - Backend `health_check_path` must start with `/` (startup error naming the Backend's index)
 - Weighted round-robin with a single Backend stays `w-round-robin` (its unset `weight` defaults to 1), so a Reload can cross one Backend in either direction
@@ -289,9 +372,12 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   parses and prepares the new config, rejects it as invalid
   (`ErrReloadInvalidConfig`) or for changed restart-only keys
   (`*RestartRequiredError`, every key named, found by reflecting over yaml
-  tags), else returns a `ReloadPlan` (kept/added/removed Backends by
-  position). Only `backends`, `health_checker_time` and
-  `health_checker_timeout` are reloadable; a new key is restart-only by default.
+  tags), else returns a `ReloadPlan` naming Backend entries, not Backends
+  (`KeptEntries`, `AddedEntryNextPositions`, `RemovedEntryRunningPositions`, by
+  position in `backends`; an entry differing in any key, `resolve` included, is a
+  removal plus an addition), plus `ProbeSettingsChanged` and `ResolveIntervalChanged`.
+  Only `backends`, `health_checker_time`, `health_checker_timeout` and
+  `resolve_interval` are reloadable; a new key is restart-only by default.
   It prepares with `skipCertificateFiles` (ADR 0012): a Reload never reads the
   certificate files (no existence check, no pair load), so one landing mid-renewal
   is still applied; boot's `PrepareConfig` reads them (`readCertificateFiles`).
@@ -310,7 +396,8 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   `logger.AccessLogEnabled()`. One line per client request: `backend` and
   `request_seq` are the last Attempt's, `failed_backends` (`AccessLogEntry.FailedBackends`,
   omitted when empty, so a line without a Retry is unchanged) the earlier ones in Attempt order
-  (`Attempt.earlierFailedAttempts`). The Application log gets one Info line per failed Attempt
+  (`Attempt.earlierFailedAttempts`), all addresses; `backend_entry` (`AccessLogEntry.BackendEntry`) is written only
+  when the last Attempt's Backend came from a Resolved entry, so every other line is unchanged. The Application log gets one Info line per failed Attempt
   (`logAttemptFailure`), the last one included, written in Attempt order once the last Attempt
   returns and before `OnResponse`, whatever `OnResponse` then does
 
@@ -318,15 +405,18 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 
 `internal/monitoring`:
 - Separate HTTP server for metrics (default: localhost:8001); the dashboard (`index.go`) loads only what it serves itself: Chart.js is vendored at `assets/chart.umd.js` (`go:embed`, served at `/assets/chart.umd.js`), system fonts; `monitoring.disabled: true` (restart-only) never starts it: `main.go` keeps a nil `*monitoring.Server` and graceful shutdown skips its steps
-- `/stats` and the dashboard: CPU, RAM, goroutines, open connections (`statsCollector`, gopsutil) and `Stats()` rows
+- `/stats` and the dashboard: CPU, RAM, goroutines, open connections (`statsCollector`, gopsutil) and `Stats()` rows;
+  the dashboard keeps one card per row (keyed by `backend_hash`, in row order, the `entry` under the address when they
+  differ) and at each poll removes a card whose row is gone, destroying its chart. No automated test: checked by hand (each with `entry`)
 - `/metrics` (`prometheus.go`): one `metricsCollector` builds every `divisor_*` series but the certificate gauge (below) as constant metrics at
-  scrape time from `LoadBalancer.Metrics()` (read through `monitoring.StatsAndMetricsSource`; the read beside `Stats()`: per Backend its address, Index,
+  scrape time from `LoadBalancer.Metrics()` (read through `monitoring.StatsAndMetricsSource`; the read beside `Stats()`: per Backend its address, entry, Index,
   liveness, connections, status-code counts, histogram and failure counts, plus the no-Alive-Backend 503
   count) and the listener's `ClientConnectionsCount()` (`measured` false on the HTTP/2 stack, so
   `divisor_client_connections` is absent there). No poller: a removed Backend's series just stop. Each
   server has its own registry, gathered beside the default one (`go_*`, `process_*`, `promhttp_*`), so
-  more than one Monitoring server runs in a test process. Names and rules: ADR 0014; the old-to-new
-  table: `docs/observability.md`
+  more than one Monitoring server runs in a test process. Every per-Backend series is labeled `address`, `entry`
+  (the entry's `url`: `address` itself for an entry that is not resolved, empty on the no-Alive-Backend 503 series)
+  and `index`. Names and rules: ADR 0014 (`entry`: ADR 0015); the old-to-new table: `docs/observability.md`
 - `divisor_tls_certificate_expiry_timestamp_seconds` (ADR 0012): a `GaugeFunc` reading
   `ServedCertificate.NotAfter()` at scrape time, so it follows every Certificate reload; registered only
   when main hands `monitoring.Start` a non-nil `*certificate.ServedCertificate` (TLS on)
@@ -344,8 +434,8 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 1. Start watching the config file → `reload.WatchConfigFile()` (before the read, so an edit during startup is queued, not missed; a watch failure is logged, not fatal)
 2. Parse config file → `config.ParseConfigFile()`
 3. Prepare/validate config → `config.PrepareConfig()`
-4. Create the Pool + balancer → `core.NewBalancer()` (first Probe round runs synchronously here)
-5. The Probe loop starts inside `NewBalancer` (`Pool.StartHealthChecker()`)
+4. Create the Pool + balancer → `core.NewBalancer()` (every Resolved entry's first Lookup, then the first Probe round, run synchronously here; a Lookup can add up to 5s)
+5. The Probe loop and the Lookup loop start inside `NewBalancer` (`Pool.StartHealthChecker()`, `startLookupLoop`)
 6. With TLS on, the first load of the served certificate → `certificate.LoadServedCertificate()` (`loadServedCertificate` in `main.go`; a pair that does not load is fatal), which starts the Certificate file check and the Certificate reload's SIGHUP consumer (`reloadCertificateOnEverySignal`, its own `notifyOnSIGHUP` channel)
 7. Bind the client-facing address via `internal/server.Listen()` (the Monitoring server binds through it too: a port in use is fatal, never shared; an IPv4 `host` binds `tcp4`, so `0.0.0.0` stays IPv4-only; `config.GetAddr()` brackets an IPv6 `host`) and start the server via `internal/server.Start()` (fasthttp serving `proxy.NewFasthttpHandler` for HTTP/1.1, net/http serving `proxy.NetHttpAdapter` for HTTP/2; with TLS on, both get a `tls.Config` whose `GetCertificate` is the `server.GetCertificateFunc` main passes, nil with TLS off, and `ServeTLS(ln, "", "")`, so they read no certificate file); it returns a stack-agnostic `Server` plus a channel that reports a Serve failure
 8. Unless `monitoring.disabled`, start the monitoring server via `monitoring.Start()` (binds synchronously; a bind failure is fatal; `/metrics` is built at scrape time from `LoadBalancer.Metrics()`, no poller)
@@ -357,11 +447,15 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 `internal/reload.Reloader.Reload(trigger)` is the one entry point every
 Reload trigger calls (SIGHUP and the config file watch): it re-reads the config file, runs
 `config.PlanReload` against the last applied config, applies an accepted plan
-via `LoadBalancer.ApplyReload`, and logs `Reload applied` (added/removed
-Backend addresses) or `Reload rejected, divisor keeps serving the running
+via `LoadBalancer.ApplyReload` (the Backend entries turn it into the next Backend list for
+`Pool.ReplaceBackends`; an added Resolved entry is looked up there first, a failed Lookup leaving it
+empty for the loop to fill, never rejecting the Reload; a changed `resolve_interval` restarts the Lookup
+timer), and logs `Reload applied` with the `types.AppliedReload` `ApplyReload` returns (the Backend
+addresses actually added and removed, a Resolved entry's resolved ones, and `kept_backends`, a Backend
+count; `reload.Target` reports it because only the load balancer knows the addresses) or `Reload rejected, divisor keeps serving the running
 config` (with the error naming the keys). Calls are serialized; `Close()`
 (graceful shutdown calls it right after `/ready` flips) waits for one in flight and refuses later
-ones. `/metrics` labels each Backend's series by `address` and `index` (its Index) and drops a removed Backend's series.
+ones. `/metrics` labels each Backend's series by `address`, `entry` and `index` (its Index) and drops a removed Backend's series.
 
 `reload.ConfigFileWatch` (fsnotify) watches the config file's directory, not
 the file: an event naming the config path (Chmod-only ignored), or the config
@@ -403,9 +497,10 @@ result; with TLS off SIGHUP runs only the Reload. The config file watch never tr
 Implemented in `performGracefulShutdown()`:
 - Flips the monitoring server's `/ready` to 503 first, before anything waits,
   so orchestrators stop routing new traffic during the drain
-- Closes the `ServedCertificate` first (cheap), then the config file watch and the Reloader
+- Closes the `ServedCertificate` first (cheap), then stops the Lookup loop (`LoadBalancer.StopLookupLoop`,
+  waiting for its pass in flight, whose answers are dropped), then the config file watch and the Reloader
   (`stopReloading`), waiting for a Reload in flight (it may be Probing the Backends it adds), so no
-  Reload touches the Pool and no Certificate reload swaps the certificate during shutdown
+  Reload or Lookup touches the Pool and no Certificate reload swaps the certificate during shutdown
 - Stops accepting new connections; every response written during the drain carries `Connection: close`
   (fasthttp's `CloseOnShutdown` in `internal/server`; net/http does it by itself)
 - Waits for in-flight requests to complete
@@ -508,7 +603,8 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
 
 - Tests use the test doubles in `mocks/mocks.go`: `MockProxy` (counts the requests routed to it in `PrepareAttempt`, as `TotalRequestCount`/`Stat` report them; every Attempt it forwards succeeds), `MockBalancer`, `NewBackends(n)`, `RecordingBalancer` (records Join/Leave), `ProbeTable` (per-Backend Probe answers), `RequestFrom(ip)`
 - `core/pool/pool_test.go` drives the Pool through `NewPool` + `ProbeAllBackends` with a `RecordingBalancer` (the real ip-hash Balancer where ring placement after a Reload is the point); each balancer package has a selection-only `*_test.go` that feeds `Join`/`Leave` and asserts `Pick`; `core/balancer_test.go` covers `NewBalancer`, `Serve` (forward vs 503) and `Pick` and `PickUntried` racing a Probe round for every balancer
-- Config validation tested in `pkg/config/config_test.go`; the Reload classifier in `pkg/config/reload_test.go` (YAML tables through `PlanReload`)
+- Config validation tested in `pkg/config/config_test.go`; the Reload classifier in `pkg/config/reload_test.go` (YAML tables through `PlanReload`), with Resolved entries in `reload_resolved_entries_test.go`
+- Resolved entries are tested through `NewBalancer` with an injected Lookup (`lookupTable` in `core/resolved_entry_test.go`) and direct passes (`lookUpResolvedEntries(b)`): `resolved_entry_test.go` (boot), `lookup_loop_test.go`, `lookup_failure_test.go`, `reload_resolved_entries_test.go` (`heldProbes`, `applyReloadWhileServing`: requests served throughout a Reload) and `entry_names_test.go` (Access log `backend_entry`, the Pool's lines); `MockProxy.ResolvedEntryURL` is set for a Resolved entry's Backend. `internal/monitoring/entry_label_test.go` scrapes the `entry` label and `/stats` `entry` (`answeredLookup`), `internal/reload/reload_resolved_entries_test.go` the `Reload applied` addresses
 - `internal/certificate/served_certificate_test.go` drives the `ServedCertificate` through real temp files
   (`testcert.Generate` makes a pair with a chosen expiry) and an observed zap logger, asserting the
   certificate `GetCertificate` returns and the log lines; the Certificate file check's step is called
@@ -573,7 +669,17 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
   the Certificate reload — `certificate_reload_test.go` replaces the pair inside the container with
   a second one from the Scenario's CA (`certBundle.issueServerCertificate`) and sends SIGHUP: a fresh
   TLS client (no session to resume) is handed the new certificate and proxied, and
-  `divisor_tls_certificate_expiry_timestamp_seconds` reports its expiry.)
+  `divisor_tls_certificate_expiry_timestamp_seconds` reports its expiry;
+  the Resolved entry — `resolved_entry_test.go`: `ScenarioSpec.ResolvedEntryName` starts every Echo
+  backend on Docker's default bridge (dockertest joins a network with no alias) and connects it to the
+  Scenario network under that one network alias (`joinTheScenarioNetworkUnderTheName`, which records
+  `Echo.ScenarioNetworkIP`), and renders `backends` as one `resolve: true` entry at it, with
+  `ScenarioSpec.ResolveInterval` as `resolve_interval`; Docker's DNS answers the alias with every
+  connected container's address. Under `host_header: backend`: every Echo backend serves, `/stats` lists
+  them by address in ascending order, one started later (`addBackend`) joins with no Reload, one killed
+  leaves `/stats` while a load whose answers carry `Connection: close` (no pooled connection to the
+  killed one, so every request to it fails to connect and is Retried) gets only 200s, and the echoed
+  `host` is the entry's name and port.)
 
 ## Agent skills
 

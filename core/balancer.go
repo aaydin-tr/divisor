@@ -1,6 +1,7 @@
 package core
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,9 +35,18 @@ type LoadBalancer interface {
 	types.IBalancer
 	// Metrics is the read beside Stats that /metrics takes on every scrape.
 	Metrics() types.Metrics
-	// ApplyReload swaps in an accepted Reload's Backend set and Probe
-	// settings; calls must not overlap.
-	ApplyReload(plan *config.ReloadPlan)
+	// ApplyReload swaps in an accepted Reload's Backend entries, Probe
+	// settings and Lookup interval; calls must not overlap.
+	ApplyReload(plan *config.ReloadPlan) types.AppliedReload
+	// LookUpResolvedEntries runs one Lookup pass now, as the loop does every resolve_interval.
+	LookUpResolvedEntries()
+	LookupLoop
+}
+
+// LookupLoop is the Lookup loop as graceful shutdown sees it.
+type LookupLoop interface {
+	// StopLookupLoop stops the Lookup loop, waiting for a pass in flight; graceful shutdown calls it first.
+	StopLookupLoop()
 }
 
 // A client request gets at most this many Retries: 3 Attempts cover a rolling deploy with two Backends
@@ -46,13 +56,25 @@ const maxRetries = 2
 type loadBalancer struct {
 	pool                 *pool.Pool
 	balancer             pool.Balancer
-	newBackendProxy      func(*config.Backend) proxy.IProxyClient
+	newBackendProxy      func(entryConfig *config.Backend, dialedAddress string) proxy.IProxyClient
 	clientRequestHandler *proxy.ClientRequestHandler
 	retryDisabled        bool
 	// proxyTimeout is the budget a client request's Attempts share. PrepareConfig never leaves it zero; a test config
 	// that skips PrepareConfig does, and then a Retry gets no deadline.
 	proxyTimeout               time.Duration
 	noAliveBackendRequestCount atomic.Uint64
+
+	// backendSetChangesMu applies a Reload and a Lookup pass's answers one at a time, the Pool's replace included;
+	// it guards backendEntries.
+	backendSetChangesMu sync.Mutex
+	backendEntries      *backendEntries
+	// lookupPassMu runs one Lookup pass at a time, so an entry's Lookups never overlap.
+	lookupPassMu          sync.Mutex
+	lookupInterval        atomic.Int64
+	lookupIntervalChanged chan struct{}
+	stopLookupLoop        chan struct{}
+	lookupLoopDone        chan struct{}
+	stopLookupLoopOnce    sync.Once
 }
 
 // NewBalancer wires the config into Backends, a Balancer and a Pool. It
@@ -73,58 +95,61 @@ func NewBalancer(cfg *config.Config, middlewareExecutor *middleware.Executor, pr
 		TrustedProxies:           cfg.Server.TrustedProxyList,
 	}
 	poolAndBalancer := &loadBalancer{
-		newBackendProxy: func(backendConfig *config.Backend) proxy.IProxyClient {
-			return proxyFunc(backendConfig, cfg.CustomHeaders)
+		newBackendProxy: func(entryConfig *config.Backend, dialedAddress string) proxy.IProxyClient {
+			return proxyFunc(entryConfig, dialedAddress, cfg.CustomHeaders)
 		},
-		clientRequestHandler: proxy.NewClientRequestHandler(clientRequestPreparation, middlewareExecutor),
-		retryDisabled:        cfg.Server.DisableRetry,
-		proxyTimeout:         cfg.Server.ProxyTimeout,
+		clientRequestHandler:  proxy.NewClientRequestHandler(clientRequestPreparation, middlewareExecutor),
+		retryDisabled:         cfg.Server.DisableRetry,
+		proxyTimeout:          cfg.Server.ProxyTimeout,
+		lookupIntervalChanged: make(chan struct{}, 1),
+		stopLookupLoop:        make(chan struct{}),
+		lookupLoopDone:        make(chan struct{}),
 	}
-	backends := make([]*pool.Backend, 0, len(cfg.Backends))
-	for i := range cfg.Backends {
-		backend := poolAndBalancer.newBackend(&cfg.Backends[i])
-		backend.Index = i
-		backends = append(backends, backend)
-	}
+	poolAndBalancer.backendEntries = newBackendEntries(cfg.Backends, cfg.LookupFunc, poolAndBalancer.newBackend)
 
 	poolAndBalancer.balancer = newBalancer(cfg)
-	poolAndBalancer.pool = pool.NewPool(backends, cfg.HealthCheckerFunc, cfg.HealthCheckerTime, poolAndBalancer.balancer)
+	poolAndBalancer.pool = pool.NewPool(poolAndBalancer.backendEntries.bootBackendList(), cfg.HealthCheckerFunc, cfg.HealthCheckerTime, poolAndBalancer.balancer)
 	if poolAndBalancer.pool.AliveBackendCount() == 0 {
 		zap.S().Warn("No Backend is Alive at startup; serving 503 until a Probe succeeds")
 	}
 	poolAndBalancer.pool.StartHealthChecker()
+	poolAndBalancer.startLookupLoop(cfg.ResolveInterval)
 
 	return poolAndBalancer
 }
 
-func (l *loadBalancer) newBackend(backendConfig *config.Backend) *pool.Backend {
+// newBackend is a Backend of the entry at dialedAddress: the entry's url, or one of its resolved addresses. Its Probe
+// connects there and sends the entry's url as Host.
+func (l *loadBalancer) newBackend(entryConfig *config.Backend, dialedAddress string) *pool.Backend {
 	return &pool.Backend{
-		Addr:                backendConfig.Url,
-		Weight:              backendConfig.Weight,
-		ProbeURL:            backendConfig.GetHealthCheckURL(),
-		ExpectedProbeStatus: backendConfig.HealthCheckStatus,
-		Proxy:               l.newBackendProxy(backendConfig),
+		Addr:                dialedAddress,
+		Weight:              entryConfig.Weight,
+		ProbeURL:            entryConfig.ProbeURLAt(dialedAddress),
+		ProbeHost:           entryConfig.Url,
+		ExpectedProbeStatus: entryConfig.HealthCheckStatus,
+		Proxy:               l.newBackendProxy(entryConfig, dialedAddress),
 	}
 }
 
-// ApplyReload relies on the Pool listing its Backends in the running config's
-// order, which holds while Reloads do not overlap.
-func (l *loadBalancer) ApplyReload(plan *config.ReloadPlan) {
+func (l *loadBalancer) ApplyReload(plan *config.ReloadPlan) types.AppliedReload {
+	l.backendSetChangesMu.Lock()
+	addressesOfRemovedResolvedEntries := l.backendEntries.addressesOfRemovedResolvedEntries(plan)
+	l.backendSetChangesMu.Unlock()
+	addedEntries := l.backendEntries.newAddedEntries(plan, addressesOfRemovedResolvedEntries)
+	l.backendSetChangesMu.Lock()
+	defer l.backendSetChangesMu.Unlock()
 	nextConfig := plan.NextConfig
-	runningBackends := l.pool.Backends()
-	nextBackends := make([]*pool.Backend, len(nextConfig.Backends))
-	for _, kept := range plan.KeptBackends {
-		nextBackends[kept.NextPosition] = runningBackends[kept.RunningPosition]
-	}
-	for _, nextPosition := range plan.AddedBackendNextPositions {
-		nextBackends[nextPosition] = l.newBackend(&nextConfig.Backends[nextPosition])
-	}
+	nextBackends, appliedReload := l.backendEntries.applyReload(plan, addedEntries)
 
-	// Setting them restarts the Probe loop's timer: frequent Reloads would starve its rounds.
+	// Setting them restarts the Probe loop's and the Lookup loop's timers: frequent Reloads would starve them.
 	if plan.ProbeSettingsChanged {
 		l.pool.SetProbeSettings(nextConfig.HealthCheckerFunc, nextConfig.HealthCheckerTime)
 	}
+	if plan.ResolveIntervalChanged {
+		l.setLookupInterval(nextConfig.ResolveInterval)
+	}
 	l.pool.ReplaceBackends(nextBackends)
+	return appliedReload
 }
 
 func (l *loadBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
@@ -181,5 +206,6 @@ func (l *loadBalancer) Metrics() types.Metrics {
 }
 
 func (l *loadBalancer) Shutdown() error {
+	l.StopLookupLoop()
 	return l.pool.Shutdown()
 }

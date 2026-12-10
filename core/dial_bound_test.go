@@ -26,11 +26,11 @@ func blackHoledDial(_ string, timeout time.Duration) (net.Conn, error) {
 
 // blackHolingAt makes every dial to the Backend at address black-holed.
 func blackHolingAt(address string) proxy.ProxyFunc {
-	return func(backend *config.Backend, customHeaders map[string]string) proxy.IProxyClient {
+	return func(backend *config.Backend, dialedAddress string, customHeaders map[string]string) proxy.IProxyClient {
 		if backend.Url == address {
-			return proxy.NewProxyClientDialing(backend, customHeaders, blackHoledDial)
+			return proxy.NewProxyClientDialing(backend, dialedAddress, customHeaders, blackHoledDial)
 		}
-		return proxy.NewProxyClient(backend, customHeaders)
+		return proxy.NewProxyClient(backend, dialedAddress, customHeaders)
 	}
 }
 

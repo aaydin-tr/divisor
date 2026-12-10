@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/pkg/helper"
 	"github.com/aaydin-tr/divisor/pkg/http"
+	"github.com/aaydin-tr/divisor/pkg/lookup"
 	"github.com/aaydin-tr/divisor/pkg/trustedproxy"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap/zapcore"
@@ -42,6 +44,7 @@ var (
 	ErrBackendUrlUserinfo               = errors.New("Backend url must not contain userinfo")
 	ErrBackendUrlNotHostPort            = errors.New("Backend url must be host:port only, divisor cannot forward to a path")
 	ErrBackendUrlNoHost                 = errors.New("Backend url has no host")
+	ErrResolveOnAnIPAddress             = errors.New("resolve needs a hostname, the url's host is an IP address")
 	ErrMiddlewareNameRequired           = errors.New("middleware name is required")
 	ErrMiddlewareCodeAndFileEmpty       = errors.New("middleware needs either code or file")
 	ErrMiddlewareCodeAndFileBothSet     = errors.New("middleware cannot specify both code and file, choose one")
@@ -54,6 +57,7 @@ var (
 	ErrInvalidDNSCacheDuration          = errors.New("server.dns_cache_duration must not be negative")
 	ErrInvalidHTTP2MaxConcurrentStreams = errors.New("server.http2.max_concurrent_streams must not exceed 2147483647")
 	ErrInvalidHealthCheckerTimeout      = errors.New("health_checker_timeout must not be negative")
+	ErrInvalidResolveInterval           = errors.New("resolve_interval must not be negative")
 	ErrInvalidHealthCheckPath           = errors.New("health_check_path must start with /")
 	ErrInvalidHealthCheckStatus         = errors.New("health_check_status must be a final HTTP status (200-599)")
 	ErrInvalidStreamIdleTimeout         = errors.New("server.stream_idle_timeout must not be negative")
@@ -80,6 +84,8 @@ const (
 
 	DefaultHealthCheckerTime    = time.Second * 5
 	DefaultHealthCheckerTimeout = time.Second * 5
+
+	DefaultResolveInterval = time.Second * 5
 
 	// No "unlimited" setting exists; see development/adr/0003-bounded-proxy-timeout.md.
 	DefaultProxyTimeout = time.Second * 60
@@ -141,6 +147,7 @@ type Middleware struct {
 
 type Backend struct {
 	Url                       string                    `yaml:"url"`
+	Resolve                   bool                      `yaml:"resolve"`
 	HealthCheckPath           string                    `yaml:"health_check_path"`
 	HealthCheckStatus         types.ExpectedProbeStatus `yaml:"health_check_status"`
 	Weight                    uint                      `yaml:"weight,omitempty"`
@@ -155,8 +162,15 @@ type Backend struct {
 	StreamIdleTimeout         time.Duration             `yaml:"-"`
 }
 
-func (b *Backend) GetHealthCheckURL() string {
-	return "http://" + b.Url + b.HealthCheckPath
+// ProbeURLAt is the URL a Probe of the entry's Backend at dialedAddress asks.
+func (b *Backend) ProbeURLAt(dialedAddress string) string {
+	return "http://" + dialedAddress + b.HealthCheckPath
+}
+
+// HostAndPort splits the entry's url, a host:port once the config is prepared.
+func (b *Backend) HostAndPort() (host, port string) {
+	host, port, _ = net.SplitHostPort(b.Url)
+	return host, port
 }
 
 type Monitoring struct {
@@ -237,6 +251,7 @@ func (s *Server) TLSMinVersionValue() uint16 {
 type Config struct {
 	CustomHeaders        map[string]string `yaml:"custom_headers"`
 	HealthCheckerFunc    types.IsHostAlive `yaml:"-"`
+	LookupFunc           types.Lookup      `yaml:"-"`
 	HashFunc             types.HashFunc    `yaml:"-"`
 	Monitoring           Monitoring        `yaml:"monitoring"`
 	Type                 string            `yaml:"type"`
@@ -248,6 +263,7 @@ type Config struct {
 	Logging              Logging           `yaml:"logging"`
 	HealthCheckerTime    time.Duration     `yaml:"health_checker_time"`
 	HealthCheckerTimeout time.Duration     `yaml:"health_checker_timeout"`
+	ResolveInterval      time.Duration     `yaml:"resolve_interval"`
 }
 
 func (c *Config) GetAddr() string {
@@ -347,6 +363,13 @@ func (c *Config) prepareConfig(certificateFiles certificateFileChecks) error {
 		c.HealthCheckerTimeout = DefaultHealthCheckerTimeout
 	}
 
+	if c.ResolveInterval < 0 {
+		return fmt.Errorf("%w, got %v", ErrInvalidResolveInterval, c.ResolveInterval)
+	}
+	if c.ResolveInterval == 0 {
+		c.ResolveInterval = DefaultResolveInterval
+	}
+
 	if c.Monitoring.Host == "" {
 		c.Monitoring.Host = "localhost"
 	}
@@ -378,6 +401,7 @@ func (c *Config) prepareConfig(certificateFiles certificateFileChecks) error {
 	// TODO make more flexible
 	c.HashFunc = helper.HashFunc
 	c.HealthCheckerFunc = http.NewHttpClient(c.Server.DNSCacheDuration, c.HealthCheckerTimeout).IsHostAlive
+	c.LookupFunc = lookup.NewSystemLookup()
 
 	return c.prepareBackends()
 }
@@ -391,6 +415,9 @@ func (c *Config) prepareBackends() error {
 			return err
 		}
 		b.Url = addr
+		if host, _ := b.HostAndPort(); b.Resolve && isIPAddress(host) {
+			return fmt.Errorf("%w: backend at index %d, got %q", ErrResolveOnAnIPAddress, i, addr)
+		}
 
 		if c.Type == WeightedRoundRobinType {
 			if b.Weight == 0 {
@@ -447,10 +474,11 @@ func (c *Config) prepareBackends() error {
 // The gcd of every configured weight divides the gcd of any Alive subset, so weight/gcd bounds a Backend's slots.
 func (c *Config) checkWeightedRoundRobinSlots() error {
 	weightGreatestCommonDivisor := uint(0)
-	for _, b := range c.Backends {
-		weightGreatestCommonDivisor = helper.GreatestCommonDivisor(weightGreatestCommonDivisor, b.Weight)
+	for i := range c.Backends {
+		weightGreatestCommonDivisor = helper.GreatestCommonDivisor(weightGreatestCommonDivisor, c.Backends[i].Weight)
 	}
-	for i, b := range c.Backends {
+	for i := range c.Backends {
+		b := &c.Backends[i]
 		slots := b.Weight / weightGreatestCommonDivisor
 		if slots <= MaxBackendWeight {
 			continue
@@ -462,6 +490,11 @@ func (c *Config) checkWeightedRoundRobinSlots() error {
 			ErrBackendWeightTooLarge, i, b.Weight, slots, weightGreatestCommonDivisor)
 	}
 	return nil
+}
+
+func isIPAddress(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }
 
 func isFinalHTTPStatus(status int) bool {

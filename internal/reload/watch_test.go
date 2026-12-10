@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,7 +19,10 @@ const fourBackendsYAML = "port: 8000\nbackends:\n  - url: a:8080\n  - url: b:808
 // planReceivingTarget hands every applied Reload to the test goroutine.
 type planReceivingTarget chan *config.ReloadPlan
 
-func (target planReceivingTarget) ApplyReload(plan *config.ReloadPlan) { target <- plan }
+func (target planReceivingTarget) ApplyReload(plan *config.ReloadPlan) types.AppliedReload {
+	target <- plan
+	return types.AppliedReload{}
+}
 
 func receiveAppliedPlan(t *testing.T, target planReceivingTarget) *config.ReloadPlan {
 	t.Helper()
@@ -74,7 +78,7 @@ func TestConfigFileWatchReloadsAnEditedConfigFile(t *testing.T) {
 
 	writeConfigFile(t, configPath, threeBackendsYAML)
 
-	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedBackendNextPositions)
+	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedEntryNextPositions)
 	// The watch goroutine logs after ApplyReload hands the plan to this one.
 	require.Eventually(t, func() bool { return logs.FilterMessage("Reload applied").Len() == 1 }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "config file change", logs.FilterMessage("Reload applied").All()[0].ContextMap()["trigger"])
@@ -92,7 +96,7 @@ func TestConfigFileWatchReloadsOnceForABurstOfEdits(t *testing.T) {
 	writeConfigFile(t, configPath, twoBackendsYAML)
 	writeConfigFile(t, configPath, threeBackendsYAML)
 
-	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedBackendNextPositions, "the burst Reloads once, with the last edit")
+	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedEntryNextPositions, "the burst Reloads once, with the last edit")
 	// A Reload split off a burst spread over up to one quiet period fires up to one quiet period later.
 	assertNoReloadAppliedWithin(t, target, 2*ConfigFileQuietPeriod)
 }
@@ -112,7 +116,7 @@ func TestConfigFileWatchReloadsAConfigMapUpdate(t *testing.T) {
 	require.NoError(t, os.Rename(filepath.Join(volume, "..data_tmp"), filepath.Join(volume, "..data")))
 	require.NoError(t, os.RemoveAll(filepath.Join(volume, "..2026_10_29_10_00_00.1")))
 
-	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedBackendNextPositions)
+	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedEntryNextPositions)
 	assertNoReloadApplied(t, target)
 }
 
@@ -139,7 +143,7 @@ func TestConfigFileWatchIgnoresOtherFilesInTheDirectory(t *testing.T) {
 	assertNoReloadApplied(t, target)
 
 	writeConfigFile(t, configPath, threeBackendsYAML)
-	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedBackendNextPositions, "the watch is still running")
+	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedEntryNextPositions, "the watch is still running")
 }
 
 // An edit landing while divisor starts (after the watch began, before the
@@ -154,7 +158,7 @@ func TestConfigFileWatchReloadsAnEditMadeDuringStartup(t *testing.T) {
 	writeConfigFile(t, configPath, threeBackendsYAML)
 	target := startReloadingUntilTestEnds(t, watch, configPath, running)
 
-	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedBackendNextPositions)
+	assert.Equal(t, []int{2}, receiveAppliedPlan(t, target).AddedEntryNextPositions)
 }
 
 func TestConfigFileWatchStopsReloadingOnceClosed(t *testing.T) {

@@ -19,11 +19,13 @@ import (
 // (Pending, ResTime in ms); Stat counts the requests routed to it, and every
 // Attempt it forwards gets a response.
 type MockProxy struct {
-	Addr        string
-	ResTime     float64
-	Pending     int
-	IsCalled    bool
-	CloseCalled bool
+	Addr string
+	// ResolvedEntryURL is the Resolved entry the Backend came from; empty, its entry is Addr.
+	ResolvedEntryURL string
+	ResTime          float64
+	Pending          int
+	IsCalled         bool
+	CloseCalled      bool
 	// Guards ResTime in the methods: the Probe loop resets it while
 	// selection reads it, and the real ProxyClient is atomic there.
 	resTimeMu       sync.Mutex
@@ -34,6 +36,17 @@ type MockProxy struct {
 }
 
 func (m *MockProxy) Address() string { return m.Addr }
+
+func (m *MockProxy) HostPerAttempt() string { return m.Addr }
+
+func (m *MockProxy) ResolvedEntry() string { return m.ResolvedEntryURL }
+
+func (m *MockProxy) entry() string {
+	if m.ResolvedEntryURL != "" {
+		return m.ResolvedEntryURL
+	}
+	return m.Addr
+}
 
 func (m *MockProxy) PrepareAttempt(*fasthttp.Request) uint64 {
 	return m.requestCount.Add(1)
@@ -58,12 +71,13 @@ func (m *MockProxy) RecordAnsweredRequest(int, time.Duration) {}
 func (m *MockProxy) Stat() types.ProxyStat {
 	return types.ProxyStat{
 		Addr:          m.Addr,
+		Entry:         m.entry(),
 		TotalReqCount: m.TotalRequestCount(),
 	}
 }
 
 func (m *MockProxy) Metrics() types.BackendMetrics {
-	return types.BackendMetrics{Address: m.Addr}
+	return types.BackendMetrics{Address: m.Addr, Entry: m.entry()}
 }
 
 func (m *MockProxy) TotalRequestCount() uint64 {
@@ -111,8 +125,12 @@ func (m *MockProxy) Close() error {
 	return nil
 }
 
-func CreateNewMockProxy(b *config.Backend, _ map[string]string) proxy.IProxyClient {
-	return &MockProxy{Addr: b.Url}
+func CreateNewMockProxy(entryConfig *config.Backend, dialedAddress string, _ map[string]string) proxy.IProxyClient {
+	mockProxy := &MockProxy{Addr: dialedAddress}
+	if entryConfig.Resolve {
+		mockProxy.ResolvedEntryURL = entryConfig.Url
+	}
+	return mockProxy
 }
 
 // MockBalancer satisfies types.IBalancer with a no-op handler, for tests that
@@ -131,7 +149,7 @@ func NewBackends(n int) []*pool.Backend {
 	backends := make([]*pool.Backend, n)
 	for i := range backends {
 		addr := fmt.Sprintf("localhost:%d", firstBackendPort+i)
-		backends[i] = &pool.Backend{Index: i, Addr: addr, Weight: 1, ProbeURL: "http://" + addr + "/", Proxy: &MockProxy{Addr: addr}}
+		backends[i] = &pool.Backend{Index: i, Addr: addr, Weight: 1, ProbeURL: "http://" + addr + "/", ProbeHost: addr, Proxy: &MockProxy{Addr: addr}}
 	}
 	return backends
 }
@@ -139,7 +157,7 @@ func NewBackends(n int) []*pool.Backend {
 // NewBackend is one Backend at addr as a Reload hands it to the Pool: the
 // Pool, not the caller, gives it its Index.
 func NewBackend(addr string) *pool.Backend {
-	return &pool.Backend{Addr: addr, Weight: 1, ProbeURL: "http://" + addr + "/", Proxy: &MockProxy{Addr: addr}}
+	return &pool.Backend{Addr: addr, Weight: 1, ProbeURL: "http://" + addr + "/", ProbeHost: addr, Proxy: &MockProxy{Addr: addr}}
 }
 
 func MockProxyOf(b *pool.Backend) *MockProxy { return b.Proxy.(*MockProxy) }
@@ -238,7 +256,7 @@ func (p *ProbeTable) SetAnsweredStatus(b *pool.Backend, status int) {
 	p.answeredStatuses[b.ProbeURL] = status
 }
 
-func (p *ProbeTable) Probe(url string, expectedStatus types.ExpectedProbeStatus) bool {
+func (p *ProbeTable) Probe(url, _ string, expectedStatus types.ExpectedProbeStatus) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	answeredStatus, ok := p.answeredStatuses[url]

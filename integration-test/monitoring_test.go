@@ -62,7 +62,7 @@ func fetchBackendStats(s *Scenario) ([]backendStatsRow, error) {
 }
 
 // scrapeMetrics reads /metrics as a Prometheus scraper would and returns
-// every sample keyed by its series, e.g. `divisor_backend_alive{address="x:8080",index="0"}`.
+// every sample keyed by its series, e.g. `divisor_backend_alive{address="x:8080",entry="x:8080",index="0"}`.
 func scrapeMetrics(s *Scenario) (map[string]float64, error) {
 	resp, body, err := getMonitoringOK(s, "/metrics")
 	if err != nil {
@@ -98,9 +98,10 @@ func parsePrometheusText(body []byte) (map[string]float64, error) {
 }
 
 // backendSeries names a Backend's series as promhttp writes it, labels sorted:
-// address, then Index, which is the Backend's config position at boot.
+// address, entry (the address itself: the harness resolves no entry), then
+// Index, which is the Backend's config position at boot.
 func backendSeries(s *Scenario, metricName string, backend *Echo) string {
-	return fmt.Sprintf("%s{address=%q,index=\"%d\"}", metricName, backendAddress(backend), bootIndex(s, backend))
+	return fmt.Sprintf("%s{address=%q,entry=%q,index=\"%d\"}", metricName, backendAddress(backend), backendAddress(backend), bootIndex(s, backend))
 }
 
 func bootIndex(s *Scenario, backend *Echo) int {
@@ -118,12 +119,12 @@ func backendAddress(backend *Echo) string { return backend.Name + ":" + containe
 
 // requestsSeries names a Backend's divisor_requests_total series for one status code.
 func requestsSeries(s *Scenario, backend *Echo, code int) string {
-	return fmt.Sprintf("divisor_requests_total{address=%q,code=\"%d\",index=\"%d\"}", backendAddress(backend), code, bootIndex(s, backend))
+	return fmt.Sprintf("divisor_requests_total{address=%q,code=\"%d\",entry=%q,index=\"%d\"}", backendAddress(backend), code, backendAddress(backend), bootIndex(s, backend))
 }
 
 // backendFailuresSeries names a Backend's divisor_backend_failures_total series for one reason.
 func backendFailuresSeries(s *Scenario, backend *Echo, reason string) string {
-	return fmt.Sprintf("divisor_backend_failures_total{address=%q,index=\"%d\",reason=%q}", backendAddress(backend), bootIndex(s, backend), reason)
+	return fmt.Sprintf("divisor_backend_failures_total{address=%q,entry=%q,index=\"%d\",reason=%q}", backendAddress(backend), backendAddress(backend), bootIndex(s, backend), reason)
 }
 
 func requireBackendGauge(s *Scenario, samples map[string]float64, metricName string, backend *Echo, want float64) error {

@@ -10,10 +10,11 @@ import (
 
 const (
 	addressLabel = "address"
+	entryLabel   = "entry"
 	indexLabel   = "index"
 )
 
-var backendLabels = []string{addressLabel, indexLabel}
+var backendLabels = []string{addressLabel, entryLabel, indexLabel}
 
 var (
 	clientConnectionsDescription = prometheus.NewDesc("divisor_client_connections",
@@ -24,14 +25,14 @@ var (
 		"1 while the Backend is Alive, 0 while it is Down", backendLabels, nil)
 
 	requestsDescription = prometheus.NewDesc("divisor_requests_total",
-		"Requests answered, by the Backend picked and the status the client got; empty address and index: no Backend was Alive",
-		[]string{addressLabel, indexLabel, "code"}, nil)
+		"Requests answered, by the Backend picked and the status the client got; empty address, entry and index: no Backend was Alive",
+		[]string{addressLabel, entryLabel, indexLabel, "code"}, nil)
 	requestDurationDescription = prometheus.NewDesc("divisor_request_duration_seconds",
 		"Time from divisor starting on a request until it had the response it sends (a Streamed response's headers), by the Backend picked",
 		backendLabels, nil)
 	backendFailuresDescription = prometheus.NewDesc("divisor_backend_failures_total",
 		"Attempts that got no response from the Backend, by reason: connect, timeout, no_free_connection or other",
-		[]string{addressLabel, indexLabel, "reason"}, nil)
+		[]string{addressLabel, entryLabel, indexLabel, "reason"}, nil)
 )
 
 var everyDivisorSeriesDescriptions = []*prometheus.Desc{
@@ -65,18 +66,18 @@ func (c *metricsCollector) Collect(metrics chan<- prometheus.Metric) {
 	}
 
 	scraped := c.statsAndMetrics.Metrics()
-	counter(requestsDescription, scraped.NoAliveBackendRequests.Count, "", "", statusCodeLabel(scraped.NoAliveBackendRequests.StatusCode))
+	counter(requestsDescription, scraped.NoAliveBackendRequests.Count, "", "", "", statusCodeLabel(scraped.NoAliveBackendRequests.StatusCode))
 	for backendPosition := range scraped.Backends {
 		backend := &scraped.Backends[backendPosition]
-		address, index := backend.Address, strconv.Itoa(backend.Index)
-		gauge(backendConnectionsDescription, float64(backend.ConnectionCount), address, index)
-		gauge(backendAliveDescription, aliveAsGaugeValue(backend.IsAlive), address, index)
+		address, entry, index := backend.Address, backend.Entry, strconv.Itoa(backend.Index)
+		gauge(backendConnectionsDescription, float64(backend.ConnectionCount), address, entry, index)
+		gauge(backendAliveDescription, aliveAsGaugeValue(backend.IsAlive), address, entry, index)
 		for _, requestCount := range backend.RequestCounts {
-			counter(requestsDescription, requestCount.Count, address, index, statusCodeLabel(requestCount.StatusCode))
+			counter(requestsDescription, requestCount.Count, address, entry, index, statusCodeLabel(requestCount.StatusCode))
 		}
-		metrics <- requestDurationHistogram(backend.RequestDurations, address, index)
+		metrics <- requestDurationHistogram(backend.RequestDurations, address, entry, index)
 		for reason, failureCount := range backend.Failures {
-			counter(backendFailuresDescription, failureCount, address, index, types.BackendFailureReason(reason).String())
+			counter(backendFailuresDescription, failureCount, address, entry, index, types.BackendFailureReason(reason).String())
 		}
 	}
 }
@@ -97,12 +98,12 @@ func statusCodeLabel(statusCode int) string {
 	return strconv.Itoa(statusCode)
 }
 
-func requestDurationHistogram(histogram types.RequestDurationHistogram, address, index string) prometheus.Metric {
+func requestDurationHistogram(histogram types.RequestDurationHistogram, backendLabelValues ...string) prometheus.Metric {
 	cumulativeCountByUpperBound := make(map[float64]uint64, len(histogram.Buckets))
 	for _, bucket := range histogram.Buckets {
 		cumulativeCountByUpperBound[bucket.UpperBoundSeconds] = bucket.CumulativeCount
 	}
-	return prometheus.MustNewConstHistogram(requestDurationDescription, histogram.Count, histogram.SumSeconds, cumulativeCountByUpperBound, address, index)
+	return prometheus.MustNewConstHistogram(requestDurationDescription, histogram.Count, histogram.SumSeconds, cumulativeCountByUpperBound, backendLabelValues...)
 }
 
 func aliveAsGaugeValue(isAlive bool) float64 {

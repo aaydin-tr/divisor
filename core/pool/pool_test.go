@@ -186,7 +186,7 @@ func TestShutdownClosesEveryBackend(t *testing.T) {
 func TestShutdownStopsHealthChecker(t *testing.T) {
 	backends := mocks.NewBackends(2)
 	var checks atomic.Int64
-	probe := func(string, types.ExpectedProbeStatus) bool { checks.Add(1); return true }
+	probe := func(string, string, types.ExpectedProbeStatus) bool { checks.Add(1); return true }
 	p := pool.NewPool(backends, probe, 5*time.Millisecond, &mocks.RecordingBalancer{})
 	p.StartHealthChecker()
 
@@ -206,7 +206,7 @@ func TestStatsConcurrentWithProbeRound(t *testing.T) {
 	backends := mocks.NewBackends(1)
 	var alive atomic.Bool
 	alive.Store(true)
-	p := pool.NewPool(backends, func(string, types.ExpectedProbeStatus) bool { return alive.Load() }, time.Hour, &mocks.RecordingBalancer{})
+	p := pool.NewPool(backends, func(string, string, types.ExpectedProbeStatus) bool { return alive.Load() }, time.Hour, &mocks.RecordingBalancer{})
 	defer p.Shutdown() //nolint:errcheck
 
 	done := make(chan struct{})
@@ -256,7 +256,7 @@ func TestReplaceBackendsProbesAddedBackendsAndJoinsTheAliveOnes(t *testing.T) {
 
 func TestReplaceBackendsProbesAddedBackendsConcurrently(t *testing.T) {
 	const probeDuration = 200 * time.Millisecond
-	slowProbe := func(string, types.ExpectedProbeStatus) bool {
+	slowProbe := func(string, string, types.ExpectedProbeStatus) bool {
 		time.Sleep(probeDuration)
 		return true
 	}
@@ -278,7 +278,7 @@ func TestReplaceBackendsProbesAddedBackendsConcurrently(t *testing.T) {
 func TestProbeRoundProbesEveryBackendConcurrently(t *testing.T) {
 	const probeDuration = 200 * time.Millisecond
 	var probesAreSlow atomic.Bool
-	probe := func(string, types.ExpectedProbeStatus) bool {
+	probe := func(string, string, types.ExpectedProbeStatus) bool {
 		if probesAreSlow.Load() {
 			time.Sleep(probeDuration)
 		}
@@ -297,7 +297,7 @@ func TestProbeRoundProbesEveryBackendConcurrently(t *testing.T) {
 
 func TestNewPoolProbesEveryBackendConcurrently(t *testing.T) {
 	const probeDuration = 200 * time.Millisecond
-	slowProbe := func(string, types.ExpectedProbeStatus) bool {
+	slowProbe := func(string, string, types.ExpectedProbeStatus) bool {
 		time.Sleep(probeDuration)
 		return true
 	}
@@ -310,11 +310,27 @@ func TestNewPoolProbesEveryBackendConcurrently(t *testing.T) {
 	assert.Equal(t, 5, p.AliveBackendCount())
 }
 
+func TestAProbeIsGivenTheBackendsProbeURLAndProbeHost(t *testing.T) {
+	backend := mocks.NewBackend("10.0.0.7:8080")
+	backend.ProbeHost = "app.internal:8080"
+	type probeTarget struct{ url, host string }
+	var probed []probeTarget
+	recordingProbe := func(url, host string, _ types.ExpectedProbeStatus) bool {
+		probed = append(probed, probeTarget{url, host})
+		return true
+	}
+
+	p := pool.NewPool([]*pool.Backend{backend}, recordingProbe, time.Hour, &mocks.RecordingBalancer{})
+	defer p.Shutdown() //nolint:errcheck
+
+	assert.Equal(t, []probeTarget{{"http://10.0.0.7:8080/", "app.internal:8080"}}, probed)
+}
+
 func TestProbeRoundAppliesTransitionsInConfigOrderWhateverOrderProbesReturn(t *testing.T) {
 	backends := mocks.NewBackends(2)
 	var probesSucceed atomic.Bool
 	probesSucceed.Store(true)
-	earlierBackendAnswersLast := func(url string, _ types.ExpectedProbeStatus) bool {
+	earlierBackendAnswersLast := func(url, _ string, _ types.ExpectedProbeStatus) bool {
 		if url == backends[0].ProbeURL {
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -339,7 +355,7 @@ func TestSlowProbeDoesNotDelayAnotherBackendsProbe(t *testing.T) {
 	var roundsHang atomic.Bool
 	releaseHangingProbe := make(chan struct{})
 	laterBackendProbed := make(chan struct{}, 1)
-	probe := func(url string, _ types.ExpectedProbeStatus) bool {
+	probe := func(url, _ string, _ types.ExpectedProbeStatus) bool {
 		if !roundsHang.Load() {
 			return true
 		}
@@ -374,7 +390,7 @@ func TestShutdownDuringProbeRoundAppliesNoTransition(t *testing.T) {
 	var roundsHang atomic.Bool
 	probeSent := make(chan struct{})
 	releaseProbe := make(chan struct{})
-	probe := func(string, types.ExpectedProbeStatus) bool {
+	probe := func(string, string, types.ExpectedProbeStatus) bool {
 		if !roundsHang.Load() {
 			return true
 		}
@@ -404,7 +420,7 @@ func TestShutdownDuringProbeRoundAppliesNoTransition(t *testing.T) {
 func TestProbeRoundStartedAfterShutdownSendsNoProbe(t *testing.T) {
 	backends := mocks.NewBackends(2)
 	var probesSent atomic.Int64
-	probe := func(string, types.ExpectedProbeStatus) bool { probesSent.Add(1); return true }
+	probe := func(string, string, types.ExpectedProbeStatus) bool { probesSent.Add(1); return true }
 	p := pool.NewPool(backends, probe, time.Hour, &mocks.RecordingBalancer{})
 	assert.NoError(t, p.Shutdown())
 	probesSentBeforeTheRound := probesSent.Load()
@@ -572,7 +588,7 @@ func TestSetProbeSettingsAppliesToTheNextRoundAndRestartsTheLoopTimer(t *testing
 	p.StartHealthChecker()
 
 	var checks atomic.Int64
-	p.SetProbeSettings(func(string, types.ExpectedProbeStatus) bool { checks.Add(1); return true }, 5*time.Millisecond)
+	p.SetProbeSettings(func(string, string, types.ExpectedProbeStatus) bool { checks.Add(1); return true }, 5*time.Millisecond)
 
 	assert.Eventually(t, func() bool { return checks.Load() > 2 },
 		time.Second, time.Millisecond, "the new interval replaces the old one without waiting out the hour")

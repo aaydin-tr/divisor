@@ -58,7 +58,7 @@ func BenchmarkPick(b *testing.B) {
 func poolOfProxyClients(b *testing.B, backendAddress string, poolSize, unmeasuredCount int) pool.Balancer {
 	lrt := New(nil)
 	for i := range poolSize {
-		proxyClient := proxy.NewProxyClient(&config.Backend{Url: backendAddress}, nil)
+		proxyClient := proxy.NewProxyClient(&config.Backend{Url: backendAddress}, backendAddress, nil)
 		b.Cleanup(func() { proxyClient.Close() }) //nolint:errcheck
 		lrt.Join(&pool.Backend{Index: i, Addr: backendAddress, Weight: 1, Proxy: proxyClient})
 		if i < poolSize-unmeasuredCount {

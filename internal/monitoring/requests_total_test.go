@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const noAliveBackendRequestsSeries = `divisor_requests_total{address="",code="503",index=""}`
+const noAliveBackendRequestsSeries = `divisor_requests_total{address="",code="503",entry="",index=""}`
 
 func requestsSeries(address string, index int, code string) string {
 	return backendSeries("divisor_requests_total", address, index, seriesLabel{"code", code})

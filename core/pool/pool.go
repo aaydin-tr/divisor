@@ -90,7 +90,7 @@ func NewPool(backends []*Backend, probe types.IsHostAlive, healthCheckInterval t
 	return pool
 }
 
-// Backends returns every registered Backend in config order; callers must not
+// Backends returns every registered Backend in Backend list order; callers must not
 // mutate the slice.
 func (p *Pool) Backends() []*Backend {
 	return *p.backends.Load()
@@ -131,7 +131,7 @@ func (p *Pool) currentHealthCheckInterval() time.Duration {
 }
 
 // ProbeAllBackends Probes every Backend concurrently, then applies the
-// transitions in config order; a no-op after Shutdown.
+// transitions in Backend list order; a no-op after Shutdown.
 func (p *Pool) ProbeAllBackends() {
 	p.transitionsMu.Lock()
 	defer p.transitionsMu.Unlock()
@@ -165,11 +165,11 @@ func (p *Pool) SetProbeSettings(probe types.IsHostAlive, healthCheckInterval tim
 	}
 }
 
-// ReplaceBackends makes backendsInConfigOrder the registered set (a Reload):
+// ReplaceBackends makes backendList the registered set (a Reload or a Lookup pass):
 // survivors keep their Index, liveness and stats, added Backends get a
 // never-used Index and a Probe, removed ones Leave and close. A no-op after
 // Shutdown.
-func (p *Pool) ReplaceBackends(backendsInConfigOrder []*Backend) {
+func (p *Pool) ReplaceBackends(backendList []*Backend) {
 	p.transitionsMu.Lock()
 	defer p.transitionsMu.Unlock()
 	if helper.IsClosed(p.stopHealthChecker) {
@@ -179,8 +179,8 @@ func (p *Pool) ReplaceBackends(backendsInConfigOrder []*Backend) {
 	runningBackends := p.Backends()
 	var addedBackends []*Backend
 	var aliveBackendShifts []AddressOccurrenceShift
-	for position, addressOccurrence := range addressOccurrencesOf(backendsInConfigOrder) {
-		backend := backendsInConfigOrder[position]
+	for position, addressOccurrence := range addressOccurrencesOf(backendList) {
+		backend := backendList[position]
 		switch {
 		case !slices.Contains(runningBackends, backend):
 			backend.Index = p.nextBackendIndex
@@ -200,7 +200,7 @@ func (p *Pool) ReplaceBackends(backendsInConfigOrder []*Backend) {
 
 	// Removed Backends Leave only after the added ones Joined, so replacing
 	// every Backend never empties the rotation in between.
-	nextBackends := slices.Clone(backendsInConfigOrder)
+	nextBackends := slices.Clone(backendList)
 	p.backends.Store(&nextBackends)
 	for _, backend := range runningBackends {
 		if !slices.Contains(nextBackends, backend) {
@@ -209,10 +209,10 @@ func (p *Pool) ReplaceBackends(backendsInConfigOrder []*Backend) {
 	}
 }
 
-func addressOccurrencesOf(backendsInConfigOrder []*Backend) []int {
-	occurrences := make([]int, len(backendsInConfigOrder))
+func addressOccurrencesOf(backendList []*Backend) []int {
+	occurrences := make([]int, len(backendList))
 	seenPerAddress := map[string]int{}
-	for position, backend := range backendsInConfigOrder {
+	for position, backend := range backendList {
 		occurrences[position] = seenPerAddress[backend.Addr]
 		seenPerAddress[backend.Addr]++
 	}
@@ -226,7 +226,7 @@ func (p *Pool) probeConcurrently(backends []*Backend) []bool {
 	var probes sync.WaitGroup
 	for position, backend := range backends {
 		probes.Go(func() {
-			isAlive[position] = p.probe(backend.ProbeURL, backend.ExpectedProbeStatus)
+			isAlive[position] = p.probe(backend.ProbeURL, backend.ProbeHost, backend.ExpectedProbeStatus)
 		})
 	}
 	probes.Wait()
@@ -235,11 +235,11 @@ func (p *Pool) probeConcurrently(backends []*Backend) []bool {
 
 func (p *Pool) registerNewBackend(backend *Backend, isAlive bool) {
 	if !isAlive {
-		zap.S().Warnf("Backend is Down, it will join the rotation once a Probe succeeds, Addr: %s", backend.Addr)
+		zap.S().Warnf("Backend is Down, it will join the rotation once a Probe succeeds, Addr: %s", loggedName(backend))
 		return
 	}
 	p.joinRotation(backend)
-	zap.S().Infof("Backend is Alive and in rotation, Addr: %s", backend.Addr)
+	zap.S().Infof("Backend is Alive and in rotation, Addr: %s", loggedName(backend))
 }
 
 func (p *Pool) removeBackend(backend *Backend) {
@@ -247,7 +247,7 @@ func (p *Pool) removeBackend(backend *Backend) {
 		p.leaveRotation(backend)
 	}
 	closeConnections(backend)
-	zap.S().Infof("Backend removed from the Pool, Addr: %s", backend.Addr)
+	zap.S().Infof("Backend removed from the Pool, Addr: %s", loggedName(backend))
 }
 
 func (p *Pool) updateLiveness(backend *Backend, isAlive bool) {
@@ -258,12 +258,20 @@ func (p *Pool) updateLiveness(backend *Backend, isAlive bool) {
 	if isAlive {
 		closeConnections(backend)
 		p.joinRotation(backend)
-		zap.S().Infof("Backend is Alive again, Rejoining rotation, Addr: %s", backend.Addr)
+		zap.S().Infof("Backend is Alive again, Rejoining rotation, Addr: %s", loggedName(backend))
 		return
 	}
 
-	zap.S().Infof("Backend is Down, leaving rotation, Addr: %s", backend.Addr)
+	zap.S().Infof("Backend is Down, leaving rotation, Addr: %s", loggedName(backend))
 	p.leaveRotation(backend)
+}
+
+// loggedName is a Backend's address, followed by its entry for a Backend of a Resolved entry.
+func loggedName(backend *Backend) string {
+	if resolvedEntry := backend.Proxy.ResolvedEntry(); resolvedEntry != "" {
+		return backend.Addr + ", Entry: " + resolvedEntry
+	}
+	return backend.Addr
 }
 
 func (p *Pool) joinRotation(backend *Backend) {
@@ -298,7 +306,7 @@ func (p *Pool) Stats() []types.ProxyStat {
 	return stats
 }
 
-// BackendMetrics lists every Backend in config order, as Stats does.
+// BackendMetrics lists every Backend in Backend list order, as Stats does.
 func (p *Pool) BackendMetrics() []types.BackendMetrics {
 	backends := p.Backends()
 	metrics := make([]types.BackendMetrics, len(backends))

@@ -3,7 +3,8 @@
 Divisor gives you three signals:
 
 - **Application logs** on stderr: what divisor itself is doing (startup,
-  Backends going Down and Rejoining, Reloads, Certificate reloads, shutdown).
+  Backends going Down and Rejoining, Reloads, DNS lookups, Certificate
+  reloads, shutdown).
 - **The Access log** on stdout, opt-in: one JSON line per request divisor
   answers.
 - **The Monitoring server**, a separate HTTP listener: a dashboard, JSON
@@ -41,11 +42,36 @@ Lines worth alerting on:
 | `The served TLS certificate has expired` | `warn` | Divisor serves an expired certificate: the one it started with, or one a Certificate reload applied |
 | `Graceful shutdown timeout reached, forcing shutdown` | `warn` | Shutdown hit `server.graceful_shutdown_timeout`; divisor exits `1` |
 
+For a Backend of a `resolve: true` entry (see
+[Backends from DNS](configuration.md#backends-from-dns)), the Backend lines
+name the entry after the address:
+`Backend is Down, leaving rotation, Addr: 10.0.0.7:8080, Entry: app:8080`.
+
 When a Backend gives no response, divisor logs `error when proxying the
 request: ` and the error at `info` level, once for every attempt that failed:
 a request [Retried](configuration.md#retry) on another Backend has a line
 for each Backend that failed, whatever answer the client then got, a
 Middleware's included.
+
+### DNS lookups
+
+A `resolve: true` entry logs each change its lookups make, and each change of
+their state, once. Every line has the entry's `url` in `entry`:
+
+```json
+{"level":"info","time":"2026-12-10T19:03:01.897Z","msg":"Lookup applied","entry":"whoami:80","added":["172.21.0.6:80"],"removed":[]}
+{"level":"warn","time":"2026-12-10T19:03:20.894Z","msg":"Lookup failed, divisor keeps the entry's Backends","entry":"whoami:80","error":"lookup whoami: i/o timeout"}
+```
+
+| Message | Level | When |
+| --- | --- | --- |
+| `Lookup applied` | `info` | The answer changed the entry's Backends; `added` and `removed` list their addresses. A Backend added this way then logs whether it is Alive, like one a Reload adds |
+| `Lookup failed, divisor keeps the entry's Backends` | `warn` | Lookups of the entry started failing, or fail with another `error` than before. The entry keeps its Backends |
+| `Lookup succeeded again` | `info` | The first lookup after failures that got an answer, with or without addresses |
+| `Lookup found no address for 30 seconds, the entry has no Backends` | `warn` | Every lookup for 30 seconds found no address: the entry's Backends, listed in `removed`, are removed |
+| `Lookup failed, the entry starts with no Backends` | `warn` | At startup, or when a Reload adds the entry: its first lookup failed (`error`) |
+| `Lookup failed, the entry keeps the addresses of the entry it replaces` | `warn` | A Reload changed the entry, keeping its `url`, and its first lookup failed (`error`): it starts with the old entry's addresses |
+| `Lookup found no address, the entry starts with no Backends` | `warn` | At startup, or when a Reload adds the entry: its first lookup found no address |
 
 At `debug` level divisor also logs every Streamed response's end
 (`Streamed response ended`, with its `backend`, `cause` and
@@ -63,6 +89,7 @@ stream. Off, it costs the request path one disabled-check.
 {"time":"2026-10-29T16:45:12.020Z","client_ip":"172.20.0.1","method":"GET","path":"/admin","status":403,"backend":"whoami-2:80","request_seq":7,"duration_ms":0.031,"bytes_out":21,"short_circuit":true}
 {"time":"2026-10-29T16:45:30.718Z","client_ip":"172.20.0.1","method":"POST","path":"/orders","status":201,"backend":"whoami-1:80","request_seq":9,"failed_backends":["whoami-2:80"],"duration_ms":1.204,"bytes_out":198}
 {"time":"2026-10-29T16:45:47.134Z","client_ip":"172.20.0.1","method":"GET","path":"/down","status":503,"duration_ms":0,"bytes_out":35}
+{"time":"2026-12-10T19:01:04.849Z","client_ip":"172.20.0.1","method":"GET","path":"/","status":200,"backend":"10.0.0.7:8080","request_seq":1,"backend_entry":"app:8080","duration_ms":0.436978,"bytes_out":24}
 ```
 
 A line is written when the response is ready: for a buffered response, once
@@ -87,6 +114,7 @@ oversized header (`431`) or a read timeout (`408`).
 | `status` | number | always | The status divisor sent: the Backend's, `502` for a Backend that failed or that divisor could not connect to (after any [Retry](configuration.md#retry)), `504` when `server.proxy_timeout` expired, `500` when a Middleware returned an error, a Short-circuit's own status, or `503` with no Alive Backend. A Streamed response cut short keeps the status it started with |
 | `backend` | string | omitted only on the `503` no-Alive-Backend line | The address of the Backend the request's last attempt went to: the one that served it, the last one that failed, or the one a Middleware short-circuited (a Short-circuit from `OnRequest` names the Backend that was picked). The Backends tried before it are in `failed_backends` |
 | `request_seq` | number | with `backend` | The Request sequence number of the last attempt: its position among all requests routed to the Backend in `backend` since start, the value its `$incremental` custom header carries. A short-circuited request consumes one too, and so does each failed attempt at its own Backend |
+| `backend_entry` | string | only for a Backend of a `resolve: true` entry | The entry the Backend in `backend` comes from, its `url` (`app:8080`). Pod and container addresses change; this names the app. Every other line is as without `resolve` |
 | `failed_backends` | array of strings | only when the request was [Retried](configuration.md#retry) | The addresses of the Backends divisor could not connect to before the one in `backend`, in the order it tried them: one or two. A line without it was not Retried |
 | `duration_ms` | number | always | Milliseconds from the request reaching divisor's proxy to the response being ready, Middlewares and every attempt included; for a Streamed response, until the stream ended. `0` on the `503` no-Alive-Backend line |
 | `bytes_out` | number | always | Response body bytes, headers excluded; for a Streamed response, the bytes forwarded to the client before it ended. A body a Middleware sets as a stream logs `0` |
@@ -107,7 +135,7 @@ off, probe endpoints included.
 
 | Path | Serves |
 | --- | --- |
-| `/` | A dashboard: CPU and RAM usage, goroutines, open connections, and a row per Backend. It needs no internet access: divisor serves everything it loads |
+| `/` | A dashboard: CPU and RAM usage, goroutines, open connections, and a card per Backend, showing its address and, for a `resolve: true` entry, the entry under it. A Backend that is gone loses its card. It needs no internet access: divisor serves everything it loads |
 | `/stats` | The same data as JSON, read at request time |
 | `/metrics` | Prometheus metrics, read at scrape time |
 | `/healthz` | Liveness: `200` whenever the process runs |
@@ -123,7 +151,7 @@ probes.
 ```json
 {
   "backends": [
-    {"addr": "whoami-1:80", "total_req_count": 3, "avg_res_time": 1.667, "last_use_time": "2026-10-29T16:44:56Z", "conns_count": 1, "is_host_alive": true, "backend_hash": 0}
+    {"addr": "whoami-1:80", "entry": "whoami-1:80", "total_req_count": 3, "avg_res_time": 1.667, "last_use_time": "2026-10-29T16:44:56Z", "conns_count": 1, "is_host_alive": true, "backend_hash": 0}
   ],
   "memory": {"process_percent": 0.16, "total_percent": 9.31, "process_mb": 26.43},
   "cpu": {"process_percent": 0.39, "total_percent": 1.16},
@@ -132,17 +160,19 @@ probes.
 }
 ```
 
-`backends` has one row per Backend, in config order, Down Backends included:
+`backends` has one row per Backend, in config order (a `resolve: true`
+entry's Backends by ascending IP address), Down Backends included:
 
 | Field | Meaning |
 | --- | --- |
-| `addr` | The Backend address |
+| `addr` | The Backend address: for a `resolve: true` entry, one of its IP addresses with the entry's port |
+| `entry` | The entry the Backend comes from, its `url`: the same as `addr` for an entry without `resolve` |
 | `total_req_count` | Requests routed to the Backend since start, failed and short-circuited ones included (its latest `request_seq`). It counts every attempt at the Backend, a [Retried](configuration.md#retry) request's failed attempt included, where `divisor_requests_total` counts each client request once, under the Backend of its last attempt, so the two can differ |
 | `avg_res_time` | Lifetime average response time of the Backend's successful requests, in milliseconds; a Streamed response counts its time to the first response byte |
 | `last_use_time` | The last time divisor used a connection to the Backend |
 | `conns_count` | Open connections from divisor to the Backend, busy and idle |
 | `is_host_alive` | `true` while the Backend is Alive, `false` while it is Down |
-| `backend_hash` | The Backend's Index: its config position at boot, a number never used before for a Backend a Reload added |
+| `backend_hash` | The Backend's Index: its position in this list at boot, and a number never used before for a Backend added later, by a Reload or by a DNS lookup |
 
 `cpu` and `memory` are read from the operating system: `cpu.process_percent`
 is the CPU the divisor process used since the previous reading (at least one
@@ -160,21 +190,34 @@ a request is in the very next scrape:
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `divisor_requests_total` | `address`, `index`, `code` | Counter of the requests divisor answered, by the Backend of the last attempt and the status the client got (see [Request counts](#request-counts)) |
-| `divisor_request_duration_seconds` | `address`, `index` | Histogram of how long divisor took to answer those requests, in seconds, by the Backend of the last attempt (see [Request latency](#request-latency)) |
-| `divisor_backend_failures_total` | `address`, `index`, `reason` | Counter of the attempts at a Backend that got no response, by why: `connect`, `timeout`, `no_free_connection` or `other` (see [Backend failures](#backend-failures)) |
-| `divisor_backend_alive` | `address`, `index` | Gauge: `1` while the Backend is Alive, `0` while it is Down |
-| `divisor_backend_connections` | `address`, `index` | Gauge of the open connections from divisor to the Backend, busy and idle |
+| `divisor_requests_total` | `address`, `entry`, `index`, `code` | Counter of the requests divisor answered, by the Backend of the last attempt and the status the client got (see [Request counts](#request-counts)) |
+| `divisor_request_duration_seconds` | `address`, `entry`, `index` | Histogram of how long divisor took to answer those requests, in seconds, by the Backend of the last attempt (see [Request latency](#request-latency)) |
+| `divisor_backend_failures_total` | `address`, `entry`, `index`, `reason` | Counter of the attempts at a Backend that got no response, by why: `connect`, `timeout`, `no_free_connection` or `other` (see [Backend failures](#backend-failures)) |
+| `divisor_backend_alive` | `address`, `entry`, `index` | Gauge: `1` while the Backend is Alive, `0` while it is Down |
+| `divisor_backend_connections` | `address`, `entry`, `index` | Gauge of the open connections from divisor to the Backend, busy and idle |
 | `divisor_client_connections` | | Gauge of the open client connections on the HTTP/1.1 listener. Absent with `server.http_version: http2`, where divisor does not count them, rather than a misleading `0` |
 | `divisor_tls_certificate_expiry_timestamp_seconds` | | Gauge: when the TLS certificate divisor serves expires, in Unix seconds. Absent without TLS (see [Certificate expiry](#certificate-expiry)) |
 
-The `address` label is the Backend address and `index` its Index, the
-number `/stats` shows as `backend_hash`, so each Backend has its own series,
-even two listing the same address. When a Reload removes a Backend, its
-series disappear. The endpoint also serves the Prometheus Go client's standard
+The `address` label is the Backend address, `entry` the entry it comes from
+(its `url`, as in `/stats`), and `index` its Index, the number `/stats` shows
+as `backend_hash`, so each Backend has its own series, even two listing the
+same address. When a Reload or a DNS lookup removes a Backend, its series
+disappear. The endpoint also serves the Prometheus Go client's standard
 `go_*` runtime metrics (`go_goroutines`, memory and garbage collection),
 `process_*` metrics (on Linux: CPU seconds, resident memory, open file
 descriptors) and `promhttp_*` metrics about `/metrics` itself.
+
+For an entry without `resolve`, `entry` equals `address`. For a
+`resolve: true` entry, the per-Backend series come and go with the addresses:
+each pod or container gets its own series when it appears, starting at `0`,
+and they disappear when it leaves the answer, so a rollout ends every old
+pod's series and starts new ones. Sum by `entry` to follow the app across
+them:
+
+```promql
+# Requests per second per entry, whatever pods served them
+sum by (entry) (rate(divisor_requests_total{entry!=""}[5m]))
+```
 
 Some starting points; the sections below have more:
 
@@ -187,6 +230,10 @@ sum(divisor_backend_alive) == 0
 
 # Requests per second per Backend address, summing Backends that share one
 sum by (address) (rate(divisor_requests_total{address!=""}[5m]))
+
+# Share of each entry's requests answered with a 5xx, e.g. a canary Deployment against the main one
+sum by (entry) (rate(divisor_requests_total{code=~"5..", entry!=""}[5m]))
+  / sum by (entry) (rate(divisor_requests_total{entry!=""}[5m]))
 
 # Share of requests answered with a 5xx
 sum(rate(divisor_requests_total{code=~"5.."}[5m])) / sum(rate(divisor_requests_total[5m]))
@@ -215,11 +262,11 @@ that line's `status` as `code` and its `backend` as `address` and `index`
 - A request a Middleware answered or failed on counts under the Backend its
   Access log line names: the picked one for `OnRequest`, the last attempt's
   for `OnResponse`.
-- The `503` divisor answers when no Backend is Alive counts with `address=""`
-  and `index=""`. A Backend's own `503` carries that Backend's labels, so
-  `{code="503", address=""}` means exactly "no Alive Backend". This series is
-  there at `0` from startup; any other `code` series appears with its first
-  request.
+- The `503` divisor answers when no Backend is Alive counts with
+  `address=""`, `entry=""` and `index=""`. A Backend's own `503` carries that
+  Backend's labels, so `{code="503", address=""}` means exactly "no Alive
+  Backend". This series is there at `0` from startup; any other `code` series
+  appears with its first request.
 - A [Streamed response](configuration.md#streamed-responses) counts when its
   headers arrive, not when its stream ends, so a long event stream is in the
   request rate from its start (its Access log line comes at the end).
@@ -348,7 +395,7 @@ left when it renews.
 1.2.0 renamed every divisor series once, gave each the `divisor_` prefix,
 and removed divisor's own copies of process metrics. No series is exported
 under both names. Every per-Backend series keeps its `address` and `index`
-labels.
+labels and gains `entry`.
 
 | Before 1.2.0 | Since 1.2.0 |
 | --- | --- |
@@ -364,7 +411,7 @@ labels.
 | `total_cpu_percent` | Removed, no replacement on `/metrics`: use node_exporter |
 | `total_memory_percent` | Removed, no replacement on `/metrics`: use node_exporter |
 
-`/stats` and the dashboard did not change.
+`/stats` kept its fields, its rows gaining `entry`, and the dashboard its panels.
 
 ## Shipping logs to Loki
 

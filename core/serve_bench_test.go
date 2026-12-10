@@ -13,8 +13,8 @@ import (
 )
 
 func benchConfig(t string) *config.Config {
-	cfg := &config.Config{Type: t, HealthCheckerTime: time.Hour, HashFunc: helper.HashFunc,
-		HealthCheckerFunc: func(string, types.ExpectedProbeStatus) bool { return true }}
+	cfg := &config.Config{Type: t, HealthCheckerTime: time.Hour, ResolveInterval: time.Hour, HashFunc: helper.HashFunc,
+		HealthCheckerFunc: func(string, string, types.ExpectedProbeStatus) bool { return true }}
 	for _, a := range []string{"localhost:8080", "localhost:8081", "localhost:8082"} {
 		cfg.Backends = append(cfg.Backends, config.Backend{Url: a, Weight: 2})
 	}

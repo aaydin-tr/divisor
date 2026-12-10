@@ -10,6 +10,7 @@ import (
 	"github.com/aaydin-tr/divisor/internal/testcert"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -165,7 +166,7 @@ func TestPrepareBackends(t *testing.T) {
 		}
 	})
 
-	t.Run("GetHealthCheckURL", func(t *testing.T) {
+	t.Run("ProbeURLAt", func(t *testing.T) {
 		basic, err := ParseConfigFile("../../examples/basic.config.yaml")
 		assert.Equal(t, "round-robin", basic.Type)
 		assert.Nil(t, err)
@@ -173,8 +174,7 @@ func TestPrepareBackends(t *testing.T) {
 		basic.prepareBackends()
 
 		for _, b := range basic.Backends {
-			url := b.GetHealthCheckURL()
-			assert.Equal(t, "http://"+b.Url+"/", url)
+			assert.Equal(t, "http://10.0.0.1:8080/", b.ProbeURLAt("10.0.0.1:8080"))
 
 		}
 	})
@@ -217,7 +217,52 @@ func TestPrepareBackends(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Len(t, config.Backends, 2)
 	})
+}
 
+func TestResolveOnAnIPAddressIsAStartupErrorNamingTheEntry(t *testing.T) {
+	for _, ipAddress := range []string{"10.0.0.1:8080", "http://10.0.0.1", "[::1]:8080", "[fe80::1%25eth0]:8080"} {
+		t.Run(ipAddress, func(t *testing.T) {
+			config := Config{Backends: []Backend{{Url: "app:8080", Resolve: true}, {Url: ipAddress, Resolve: true}}, Port: "8000"}
+
+			err := config.PrepareConfig()
+
+			require.ErrorIs(t, err, ErrResolveOnAnIPAddress)
+			assert.Contains(t, err.Error(), "backend at index 1")
+		})
+	}
+}
+
+func TestAnEntryWithAHostnameMayBeResolved(t *testing.T) {
+	config := Config{Backends: []Backend{{Url: "app:8080", Resolve: true}, {Url: "10.0.0.1:8080"}}, Port: "8000"}
+
+	require.NoError(t, config.PrepareConfig())
+
+	assert.True(t, config.Backends[0].Resolve)
+	assert.False(t, config.Backends[1].Resolve, "an entry without resolve stays as it was")
+	assert.NotNil(t, config.LookupFunc, "the real Lookup, as HealthCheckerFunc is the real Probe")
+}
+
+func TestResolveInterval(t *testing.T) {
+	t.Run("unset means the 5s default", func(t *testing.T) {
+		config := oneBackendConfig()
+		require.NoError(t, config.PrepareConfig())
+		assert.Equal(t, 5*time.Second, config.ResolveInterval)
+	})
+
+	t.Run("an explicit value is kept as written", func(t *testing.T) {
+		config, err := ParseConfig([]byte("port: \"8000\"\nresolve_interval: 2s\nbackends:\n  - url: app:8080\n    resolve: true\n"))
+		require.NoError(t, err)
+		require.NoError(t, config.PrepareConfig())
+		assert.Equal(t, 2*time.Second, config.ResolveInterval)
+	})
+
+	t.Run("a negative value fails naming the key", func(t *testing.T) {
+		config := oneBackendConfig()
+		config.ResolveInterval = -time.Second
+		err := config.PrepareConfig()
+		assert.ErrorIs(t, err, ErrInvalidResolveInterval)
+		assert.Contains(t, err.Error(), "resolve_interval")
+	})
 }
 
 func TestNormalizeBackendAddress(t *testing.T) {

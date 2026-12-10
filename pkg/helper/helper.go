@@ -4,8 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"net"
+	"net/netip"
 	"os"
+	"time"
 	"unsafe"
+
+	"github.com/valyala/fasthttp"
 )
 
 func Contains(s []string, str string) bool {
@@ -68,4 +73,17 @@ func IsFileExist(file string) error {
 		return errors.New("Provided a dir not file")
 	}
 	return nil
+}
+
+// DialReachingIPv6Addresses dials an IPv6 address with fasthttp's dual-stack dial: its plain dial keeps only the IPv4
+// addresses a host resolves to, so it can never reach one. A hostname keeps the plain, IPv4-only dial.
+func DialReachingIPv6Addresses(dialer *fasthttp.TCPDialer) fasthttp.DialFuncWithTimeout {
+	return func(address string, timeout time.Duration) (net.Conn, error) {
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+				return dialer.DialDualStackTimeout(address, timeout)
+			}
+		}
+		return dialer.DialTimeout(address, timeout)
+	}
 }

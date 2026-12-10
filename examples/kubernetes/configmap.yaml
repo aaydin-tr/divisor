@@ -1,4 +1,4 @@
-# Editing only backends or health_checker_* is a Reload about a minute after `kubectl apply` (kubelet syncs
+# Editing only backends, resolve_interval or health_checker_* is a Reload about a minute after `kubectl apply` (kubelet syncs
 # the volume), no restart; any other change waits for `kubectl rollout restart deployment/divisor`.
 apiVersion: v1
 kind: ConfigMap
@@ -11,15 +11,16 @@ data:
     type: round-robin
     port: 8080
 
-    # One pod of a StatefulSet `app` behind a headless Service `app` per Backend: a stable DNS name
-    # per pod, re-resolved when a replaced pod comes back with a new IP.
+    # Expects a headless Service `app` (clusterIP: None) in front of your app's pods: divisor looks it up
+    # every resolve_interval (5s) and makes each ready pod's address a Backend. A Service with a cluster IP
+    # resolves to that one IP, so one Backend. Scaling the app needs no edit here.
     backends:
-      - url: app-0.app:8080
-      - url: app-1.app:8080
-      - url: app-2.app:8080
+      - url: app:8080
+        resolve: true
 
     server:
-      # Pod IPs churn; stop dialing a replaced pod's old IP within seconds.
+      # Only matters for a Backend listed by hostname, such as a StatefulSet pod `app-0.app:8080`: pod IPs
+      # churn, so stop dialing a replaced pod's old IP within seconds. A `resolve: true` entry dials pod IPs.
       dns_cache_duration: 5s
 
     # kubelet probes /healthz and /ready on the pod IP, so the monitoring

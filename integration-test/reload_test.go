@@ -63,7 +63,7 @@ func (s *Scenario) ReloadDivisor(t *testing.T) {
 
 func (s *Scenario) addBackend(t *testing.T, b BackendSpec) {
 	t.Helper()
-	s.Backends = append(s.Backends, startEcho(t, s.Spec.Name, b, s.Network))
+	s.Backends = append(s.Backends, startEcho(t, s, b))
 	s.Spec.Backends = append(s.Spec.Backends, b)
 }
 

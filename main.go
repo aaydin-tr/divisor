@@ -127,7 +127,7 @@ func main() {
 		zap.S().Fatalf("Divisor server stopped serving: %s", err)
 	}
 
-	stopReloads := func() { stopReloading(configFileWatch, reloader, servedCertificate) }
+	stopReloads := func() { stopReloading(configFileWatch, reloader, servedCertificate, proxies) }
 	if err := performGracefulShutdown(srv, monitoringServer, stopReloads, proxies, config.Server.GracefulShutdownTimeout); err != nil {
 		zap.S().Errorf("Error during graceful shutdown: %s", err)
 		os.Exit(1)
@@ -174,11 +174,13 @@ func reloadCertificateOnEverySignal(certificateReloadRequested <-chan os.Signal,
 }
 
 // The certificate closes first: a Reload in flight may be Probing the Backends
-// it adds, and the certificate must stay put meanwhile.
-func stopReloading(configFileWatch *reload.ConfigFileWatch, reloader *reload.Reloader, servedCertificate *certificate.ServedCertificate) {
+// it adds, and the certificate must stay put meanwhile. No Lookup pass changes
+// the Backend set once this returns.
+func stopReloading(configFileWatch *reload.ConfigFileWatch, reloader *reload.Reloader, servedCertificate *certificate.ServedCertificate, lookups core.LookupLoop) {
 	if servedCertificate != nil {
 		servedCertificate.Close()
 	}
+	lookups.StopLookupLoop()
 	if configFileWatch != nil {
 		configFileWatch.Close()
 	}

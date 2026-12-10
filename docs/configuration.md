@@ -38,6 +38,7 @@ little more than that.
 | `type` | string | `round-robin` | 0.1.0 | no | The Balancer: `round-robin`, `w-round-robin`, `ip-hash`, `random`, `least-connection` or `least-response-time`; any other value is a startup error |
 | `health_checker_time` | duration | `5s` | 0.1.0 | yes | Interval between Probe rounds; each round Probes every Backend, Alive and Down, all at the same time. `0` or negative means the default (30s before 1.2.0) |
 | `health_checker_timeout` | duration | `5s` | 1.0.0 | yes | Bound on each Probe as a whole (connect, send, answer); a slower answer is a failed Probe. `0` means the default; negative is a startup error |
+| `resolve_interval` | duration | `5s` | 1.2.0 | yes | Interval between DNS lookups of every `resolve: true` entry (see [Backends from DNS](#backends-from-dns)); each lookup that answers with addresses makes the entry's Backends that set. `0` means the default; negative is a startup error |
 
 The [examples README](../examples/README.md#choosing-the-right-algorithm) has
 a table for choosing a Balancer.
@@ -45,15 +46,17 @@ a table for choosing a Balancer.
 ## Backend settings
 
 Each `backends` entry is one Backend, with its own Probe, connection pool and
-stats row.
+stats row. An entry with `resolve: true` is one Backend per address its
+hostname resolves to instead: see [Backends from DNS](#backends-from-dns).
 
 | Key | Type | Default | Since | Reload | Description |
 | --- | --- | --- | --- | --- | --- |
 | `backends` | list | required | 0.1.0 | yes | The Backends; at least one |
 | `backends[].url` | string | required | 0.1.0 | yes | The Backend address, `host:port`; see [Validation rules](#validation-rules) for what is accepted |
+| `backends[].resolve` | bool | `false` | 1.2.0 | yes | `true` looks the `url`'s hostname up in DNS at startup and every `resolve_interval`, and makes every address in the answer a Backend of its own on the `url`'s port, each with its own health checks and stats; every other key of the entry applies to each of them. Takes the IPv4 addresses, or the IPv6 ones when the name has none. A lookup that fails keeps the entry's Backends; one that finds no address keeps them for 30 seconds. See [Backends from DNS](#backends-from-dns). On a `url` whose host is an IP address it is a startup error |
 | `backends[].health_check_path` | string | `/` | 0.1.0 | yes | Path each Probe requests with a `GET`; it must start with `/`, anything else is a startup error. Redirects are not followed |
 | `backends[].health_check_status` | int | any 2xx or 3xx | 1.0.0 | yes | The exact status a Probe must answer (e.g. `204`); any other status is a failed Probe. Must be 200-599; `0` means unset |
-| `backends[].weight` | int | - | 0.1.0 | yes | Share of traffic under `w-round-robin`, which requires a positive weight on every Backend (a single Backend may leave it unset: it defaults to `1`); only the ratio counts, so `100` and `200` share traffic like `1` and `2`. Above `1000` once every weight is divided by their greatest common divisor is a startup error. Other Balancers ignore it |
+| `backends[].weight` | int | - | 0.1.0 | yes | Share of traffic under `w-round-robin`, which requires a positive weight on every Backend (a single Backend may leave it unset: it defaults to `1`); only the ratio counts, so `100` and `200` share traffic like `1` and `2`. Above `1000` once every weight is divided by their greatest common divisor is a startup error. On a `resolve: true` entry it is the weight of each of its Backends, so the entry's share grows with its number of addresses. Other Balancers ignore it |
 | `backends[].max_conn` | int | `512` | 0.1.0 | yes | Max connections divisor opens to this Backend; an open Streamed response holds one. `0` or negative means the default |
 | `backends[].max_conn_timeout` | duration | `30s` | 0.1.0 | yes | How long a request waits for a free connection when all `max_conn` are busy. `0` or negative means the default |
 | `backends[].max_conn_duration` | duration | `10s` | 0.1.0 | yes | A connection to the Backend is closed once it has been open this long. `0` or negative means the default |
@@ -61,7 +64,109 @@ stats row.
 | `backends[].max_idemponent_call_attempts` | int | `5` | 0.1.0 | yes | How many times divisor sends an idempotent request (`GET`, `HEAD`, `PUT`) to this same Backend, the first send included, when its connection fails once the request is on it. These sends again, Repeats, never go to another Backend: that is the [Retry](#retry), for a request divisor could not connect to its Backend at all. The key is spelled `idemponent`. `0` or negative means the default |
 
 A Reload compares entries as a whole: an entry left as it was keeps its
-Backend, while a changed entry is a new Backend.
+Backends, while a changed entry gets new ones.
+
+### Backends from DNS
+
+One hostname can stand for several servers: the pods of a Kubernetes
+Deployment behind a headless Service, or the containers of a Docker Compose
+service scaled with `--scale`. Listed as an ordinary entry, such a name is one
+Backend: divisor spreads that Backend's connections over the addresses, with
+one health check, one liveness and one stats row for all of them, so the
+Balancer cannot choose among the servers. With `resolve: true`, divisor looks
+the name up itself, a **lookup**, and makes every address in the answer a
+Backend of its own:
+
+```yaml
+backends:
+  - url: app:8080
+    resolve: true
+```
+
+- **One Backend per address**, at that address and the entry's port, with its
+  own health checks, liveness, connections, `/stats` row and metric series.
+  The Balancer picks among them like among listed Backends. An address listed
+  twice in one answer is one Backend.
+- **Every key of the entry applies to each of its Backends**:
+  `health_check_path`, `health_check_status`, the connection keys and
+  `weight`. Under `w-round-robin` the weight counts per Backend, not per
+  entry: two entries with the same weight, one resolving to three addresses
+  and the other to one, split traffic 3 to 1.
+- **The Backends follow the answer**, with no Reload: divisor looks the name
+  up again every `resolve_interval` (5s by default). A new address is
+  health-checked first and gets traffic once a health check succeeds. An
+  address the answer no longer holds is removed at once; the requests it is
+  serving finish. An address that comes back later is a new Backend, with
+  fresh stats and a new `backend_hash`. Each change is logged as
+  `Lookup applied`, with the addresses added and removed.
+- **One address family**: divisor takes the name's IPv4 addresses, and its
+  IPv6 addresses only when it has no IPv4 one, so a server with both is one
+  Backend. A name with only IPv6 addresses works too.
+- **A lookup that fails keeps the Backends**: no answer within 5 seconds, a
+  DNS server that cannot be reached or answers with an error. The entry keeps
+  the Backends it has, however long the failures last, and health checks
+  still decide which of them get traffic. A failed IPv4 query is a failed
+  lookup: divisor never switches to the IPv6 addresses because of it. The log
+  has `Lookup failed, divisor keeps the entry's Backends`, with the `error`,
+  when the failures start and when the error changes, and
+  `Lookup succeeded again` when they stop.
+- **No address for 30 seconds empties the entry**: an answer that the name
+  does not exist, or has no address, keeps the Backends too at first, so a
+  moment when every server fails its readiness at once does not turn into
+  `503`s. Once every lookup for 30 seconds in a row has found no address, the
+  entry has no Backends, and the log has
+  `Lookup found no address for 30 seconds, the entry has no Backends`, with
+  the addresses `removed`. A failed lookup in between starts the 30 seconds
+  again. The next answer with addresses fills the entry. Without this rule a
+  stale address could stay for ever, and a platform may give it to another
+  app.
+- **At startup** divisor looks every `resolve: true` entry up before it
+  serves, so its first health checks cover the addresses; a DNS server that
+  does not answer delays startup by up to 5 seconds. An entry whose lookup
+  fails, or finds no address, starts with no Backends, with a warning
+  (`Lookup failed, the entry starts with no Backends` or
+  `Lookup found no address, the entry starts with no Backends`), and the first
+  lookup that finds addresses fills it. Until then, with no other Backend
+  Alive, divisor answers `503`.
+- **`Host`**: wherever divisor would send a Backend's own address as `Host`
+  (under `server.host_header: backend`, for a request that came without a
+  `Host`, and in every health check), a Backend of a `resolve: true` entry
+  gets the entry's `host:port` (`app:8080`), not its IP address. Turning
+  `resolve` on changes nothing the Backends see.
+- **`server.dns_cache_duration` does nothing** for such an entry: its
+  Backends are addresses, which divisor never resolves again. It still
+  applies to every Backend listed by hostname.
+- **Reload**: `resolve_interval` and every key of the entry are reloadable.
+  An entry left as it was keeps its Backends, their liveness and stats, and
+  the Reload does not look it up. A changed entry, `resolve` turned on or off
+  included, is a new entry: the Reload looks its name up, its Backends are
+  health-checked and join before the old entry's Backends leave, so there is
+  no moment without them. When that lookup fails the Reload is still applied:
+  if the changed entry has the same `url` as the one it replaces, it keeps
+  that entry's addresses (Backends with the new settings, health-checked
+  before they get traffic) until a lookup answers; otherwise it starts with
+  no Backends, and the next lookups fill it.
+  `Reload applied` lists the Backend addresses added and removed. A changed
+  `resolve_interval` takes effect at once: the next lookup comes one new
+  interval after the Reload.
+- **Not supported**: a DNS service that answers with a different subset of
+  its addresses each time. Each address that drops out of an answer is
+  removed and comes back as a new Backend, so the Backends and their stats
+  would churn on every lookup. Kubernetes and Docker answer with every
+  address.
+- Divisor asks the operating system's resolver (on Linux, `/etc/resolv.conf`
+  and `/etc/hosts`). There is no key to choose a DNS server, the address
+  family or the 5-second limit, and the records' TTL is not used:
+  `resolve_interval` decides how often divisor asks.
+- `resolve: true` on a `url` whose host is an IP address is a startup error
+  naming the entry's index.
+
+A server that stops without warning stays in the answer until it is gone
+from DNS and divisor has looked the name up again, and gets requests
+meanwhile, until a health check marks it Down. When divisor cannot connect to
+it, it sends the request to another Backend (a [Retry](#retry)), but a request
+already sent on a connection divisor had open to it gets `502`, as for any
+Backend that stops.
 
 ## Monitoring settings
 
@@ -126,7 +231,7 @@ no effect under `http_version: http2`.
 | `server.proxy_timeout` | duration | `60s` | 1.0.0 | no | Bound on the time a request spends at its Backends (connecting and the full round trip); expiry answers `504`. One bound covers every attempt: a [Retry](#retry) gets only what is left of it, so a request never outlasts it by being Retried. Connecting to a Backend also ends after 3 seconds, which counts as a failed connection (`502`, or a Retry); a connection attempt this bound cuts short answers `504`. For a Streamed response it bounds the time to the status and headers. `0` or negative means the default: there is no unlimited setting, so a hung Backend cannot hold a connection forever |
 | `server.max_request_body_size` | int | `4194304` (4 MiB) | 1.0.0 | no | Max request body in bytes; a larger body is answered `413` and never reaches a Backend. `0` or negative means the default |
 | `server.graceful_shutdown_timeout` | duration | `30s` | 1.0.0 | no | Budget for draining in-flight requests on `SIGINT`/`SIGTERM`; hitting it makes divisor exit with status 1. `0` means the default; negative is a startup error |
-| `server.dns_cache_duration` | duration | `60s` | 1.0.0 | no | How long a resolved Backend IP is reused, by the proxy and by Probes, before resolving again. Set a few seconds when Backend IPs churn, e.g. Kubernetes pods. `0` means the default; negative is a startup error |
+| `server.dns_cache_duration` | duration | `60s` | 1.0.0 | no | How long the IP address of a Backend listed by hostname is reused, by the proxy and by Probes, before resolving again. Set a few seconds when Backend IPs churn, e.g. Kubernetes pods listed by name. Does nothing for a `resolve: true` entry, whose Backends are addresses (see [Backends from DNS](#backends-from-dns)). `0` means the default; negative is a startup error |
 
 ### Streaming
 
@@ -166,7 +271,7 @@ its own address. `server.host_header: backend` brings the old `Host` back.
 
 | Key | Type | Default | Since | Reload | Description |
 | --- | --- | --- | --- | --- | --- |
-| `server.host_header` | string | `client` | 1.2.0 | no | The `Host` a Backend receives: `client` forwards the `Host` the client sent, its port included (on HTTP/2, the client's `:authority`); `backend` replaces it with the Backend's address, as divisor 1.0 and 1.1 did. A request that arrives without a `Host` (HTTP/1.0) gets the Backend's address under both. Health checks always send the Backend's address. Any other value is a startup error |
+| `server.host_header` | string | `client` | 1.2.0 | no | The `Host` a Backend receives: `client` forwards the `Host` the client sent, its port included (on HTTP/2, the client's `:authority`); `backend` replaces it with the Backend's address, as divisor 1.0 and 1.1 did. A request that arrives without a `Host` (HTTP/1.0) gets the Backend's address under both. Health checks always send the Backend's address. For a Backend of a `resolve: true` entry, the Backend's address here is the entry's `host:port`, not its IP address. Any other value is a startup error |
 | `server.trusted_proxies` | list of strings | `[]` (trusts nobody) | 1.2.0 | no | The trusted proxies: the addresses of the proxies in front of divisor, as CIDRs (`10.0.0.0/8`, `fd00::/8`) or bare IPv4/IPv6 addresses (one address). A request whose connection comes from one of them keeps the forwarding headers it carries (every `X-Forwarded-*` header but `X-Forwarded-For`, plus `Forwarded`, `Front-End-Https` and `X-Url-Scheme`); divisor sets `X-Forwarded-Proto` or `X-Forwarded-Host` only where it sent none with a value. From any other address divisor removes them all and sets its own two. An entry that does not parse is a startup error naming its index |
 
 ### What a Backend receives
@@ -177,7 +282,9 @@ its own address. `server.host_header: backend` brings the old `Host` back.
   Backend's own address (`host:port`, as in `backends[].url`), as in 1.0 and
   1.1, and for a [Retry](#retry) the address of the Backend it goes to. A
   request without a `Host`, which only HTTP/1.0 allows, gets the Backend's
-  address under both values.
+  address under both values. A Backend of a `resolve: true` entry gets the
+  entry's `host:port` instead of its IP address (see
+  [Backends from DNS](#backends-from-dns)).
 - **`X-Forwarded-Proto`**: `https` when divisor was started with `cert_file`
   and `key_file`, else `http`. It depends on how divisor was started, not on
   the request, so on `http_version: http2` it is always `https`.
@@ -266,8 +373,8 @@ proxy sent, to which divisor appends.
 ### Health checks and host allow-lists
 
 A Probe is divisor's own request, not a client's: it always sends the
-Backend's address as `Host`, under both `host_header` values, and no
-forwarding headers. An app that accepts only the hostnames it knows (Django
+Backend's address as `Host` (the entry's `host:port` for a `resolve: true`
+entry), under both `host_header` values, and no forwarding headers. An app that accepts only the hostnames it knows (Django
 `ALLOWED_HOSTS`, for one) now accepts proxied requests, which carry the
 client's `Host`, but still rejects the Probe, which keeps the Backend Down.
 Exempt its health path (`backends[].health_check_path`) from that check, or
@@ -342,7 +449,9 @@ except that it does not read the certificate files; a
 - **Forwarding**: `server.host_header` must be `client` or `backend`, and each
   `server.trusted_proxies` entry a CIDR or a single IP address; an invalid
   entry is named by its index
-- **Negative durations**: `health_checker_timeout`,
+- **Backends from DNS**: `resolve: true` needs a hostname in `url`, not an IP
+  address; the entry is named by its index
+- **Negative durations**: `health_checker_timeout`, `resolve_interval`,
   `server.read_header_timeout`, `server.idle_timeout`,
   `server.graceful_shutdown_timeout`, `server.dns_cache_duration` and
   `server.stream_idle_timeout` reject a negative value instead of falling back
@@ -353,13 +462,16 @@ except that it does not read the certificate files; a
 Divisor applies an edited config file without a restart when it receives
 `SIGHUP` or notices the file change (a Kubernetes ConfigMap update included).
 Only the keys marked `yes` in the Reload column may change: `backends`,
-`health_checker_time` and `health_checker_timeout`. An edit touching any other
-key, or an invalid new config, is rejected as a whole; divisor keeps serving
-the running config and logs why, naming every restart-only key that changed.
-Writing out a default explicitly is no change. A Backend entry left as it was
-keeps its liveness and stats, even if it moved in the list. A rejected edit
-changes nothing rather than applying only its reloadable part, so divisor never
-runs a mix of the old and the new file.
+`health_checker_time`, `health_checker_timeout` and `resolve_interval`. An
+edit touching any other key, or an invalid new config, is rejected as a whole;
+divisor keeps serving the running config and logs why, naming every
+restart-only key that changed. Writing out a default explicitly is no change.
+A Backend entry left as it was keeps its Backends, their liveness and stats,
+even if it moved in the list. A rejected edit changes nothing rather than
+applying only its reloadable part, so divisor never runs a mix of the old and
+the new file. A `resolve: true` entry needs no Reload to follow its name's
+addresses; what a Reload does to one is in
+[Backends from DNS](#backends-from-dns).
 
 With TLS on, `SIGHUP` also re-reads the certificate and key: a
 [Certificate reload](#certificate-reload), a separate step with its own log
@@ -478,7 +590,8 @@ turns it off, and changing that key needs a restart.
   `$uuid` keep one value. So does `Host`: the client's, or the one a
   Middleware set. Under `server.host_header: backend`, and for a request that
   came without a `Host`, `Host` is instead the address of the Backend each
-  attempt goes to, unless a Middleware set its own. `$incremental` is set per
+  attempt goes to (for a Backend of a `resolve: true` entry, the entry's
+  `host:port`), unless a Middleware set its own. `$incremental` is set per
   attempt, to the Request sequence number at the Backend it goes to.
 - **Counting**: every attempt counts in its Backend's request count and
   consumes a Request sequence number there, so a Backend that failed counts a

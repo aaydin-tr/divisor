@@ -114,7 +114,7 @@ func newTestProxy(backend *config.Backend, customHeaders map[string]string, midd
 
 func newTestProxyWithPreparation(backend *config.Backend, preparation ClientRequestPreparation, middlewareExecutor *middlewarePkg.Executor) *testProxy {
 	return &testProxy{
-		ProxyClient:    NewProxyClient(backend, preparation.CustomHeaders).(*ProxyClient),
+		ProxyClient:    NewProxyClient(backend, backend.Url, preparation.CustomHeaders).(*ProxyClient),
 		clientRequests: NewClientRequestHandler(preparation, middlewareExecutor),
 	}
 }
@@ -161,7 +161,7 @@ var protocolRegex = regexp.MustCompile(`(^https?://)`)
 func TestNewProxyClient(t *testing.T) {
 
 	customHeaders := make(map[string]string)
-	p := NewProxyClient(&backend, customHeaders)
+	p := NewProxyClient(&backend, backend.Url, customHeaders)
 	assert.IsType(t, &ProxyClient{}, p)
 	assert.Equal(t, backend.Url, p.(*ProxyClient).Addr)
 }

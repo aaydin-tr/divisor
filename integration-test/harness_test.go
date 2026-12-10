@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -122,6 +123,14 @@ type ScenarioSpec struct {
 	// TrustTheScenarioNetwork lists the Scenario network's subnets in
 	// server.trusted_proxies, so the test client counts as a Trusted proxy.
 	TrustTheScenarioNetwork bool
+	// ResolvedEntryName starts every Echo backend under this one name on the
+	// Scenario network (a network alias: Docker's DNS answers it with every
+	// such container's address) and renders `backends` as one Resolved entry
+	// at it, so divisor Probes and balances each address it looks up.
+	ResolvedEntryName string
+	// ResolveInterval renders resolve_interval: how often divisor looks a
+	// Resolved entry up.
+	ResolveInterval time.Duration
 }
 
 type Echo struct {
@@ -129,6 +138,9 @@ type Echo struct {
 	Name     string // container name == DNS name on the suite network
 	Resource *dockertest.Resource
 	HostAddr string // host-mapped address for direct control from tests
+	// ScenarioNetworkIP is the address a Lookup of the Scenario's
+	// ResolvedEntryName finds for this Echo backend; set only under one.
+	ScenarioNetworkIP netip.Addr
 }
 
 func (e *Echo) url(path string) string { return "http://" + e.HostAddr + path }
@@ -232,7 +244,7 @@ func startScenario(t *testing.T, spec ScenarioSpec) *Scenario {
 	t.Cleanup(func() { network.Close() })
 
 	for _, b := range spec.Backends {
-		s.Backends = append(s.Backends, startEcho(t, spec.Name, b, network))
+		s.Backends = append(s.Backends, startEcho(t, s, b))
 	}
 
 	env := []string{}
@@ -338,10 +350,10 @@ func startScenario(t *testing.T, spec ScenarioSpec) *Scenario {
 	return s
 }
 
-func startEcho(t *testing.T, scenarioName string, b BackendSpec, network *dockertest.Network) *Echo {
+func startEcho(t *testing.T, s *Scenario, b BackendSpec) *Echo {
 	t.Helper()
 
-	name := namePrefix + scenarioName + "-" + strings.ToLower(b.ID)
+	name := namePrefix + s.Spec.Name + "-" + strings.ToLower(b.ID)
 	if err := removeContainerExact(name); err != nil {
 		t.Fatalf("removing stale container %s: %v", name, err)
 	}
@@ -352,14 +364,19 @@ func startEcho(t *testing.T, scenarioName string, b BackendSpec, network *docker
 	if b.ResponseDelay > 0 {
 		env = append(env, "RESPONSE_DELAY="+b.ResponseDelay.String())
 	}
-	res, err := pool.RunWithOptions(&dockertest.RunOptions{
+	runOptions := &dockertest.RunOptions{
 		Name:         name,
 		Repository:   echoImage,
 		Tag:          imageTag,
 		Env:          env,
 		ExposedPorts: []string{containerPort + "/tcp"},
-		Networks:     []*dockertest.Network{network},
-	}, publishPorts)
+		Networks:     []*dockertest.Network{s.Network},
+	}
+	if s.Spec.ResolvedEntryName != "" {
+		// dockertest joins a network with no alias: start on Docker's default bridge, then join under the name.
+		runOptions.Networks = nil
+	}
+	res, err := pool.RunWithOptions(runOptions, publishPorts)
 	if err != nil {
 		t.Fatalf("starting echo backend %s: %v", b.ID, err)
 	}
@@ -368,6 +385,9 @@ func startEcho(t *testing.T, scenarioName string, b BackendSpec, network *docker
 	e := &Echo{ID: b.ID, Name: name, Resource: res, HostAddr: res.GetHostPort(containerPort + "/tcp")}
 	if e.HostAddr == "" {
 		t.Fatalf("echo backend %s has no mapped port", b.ID)
+	}
+	if s.Spec.ResolvedEntryName != "" {
+		e.ScenarioNetworkIP = joinTheScenarioNetworkUnderTheName(t, s, res, s.Spec.ResolvedEntryName)
 	}
 	// Ready means "the HTTP server answers" -- a StartDown backend answers
 	// /health with 503, which is still ready.
@@ -402,6 +422,32 @@ func removeContainerExact(name string) error {
 		}
 	}
 	return nil
+}
+
+// joinTheScenarioNetworkUnderTheName connects a running container to the
+// Scenario network with name as its alias and returns its address there.
+func joinTheScenarioNetworkUnderTheName(t *testing.T, s *Scenario, res *dockertest.Resource, name string) netip.Addr {
+	t.Helper()
+	err := pool.Client.ConnectNetwork(s.Network.Network.ID, dc.NetworkConnectionOptions{
+		Container:      res.Container.ID,
+		EndpointConfig: &dc.EndpointConfig{Aliases: []string{name}},
+	})
+	if err != nil {
+		t.Fatalf("joining %s to the Scenario network as %s: %v", res.Container.Name, name, err)
+	}
+	container, err := pool.Client.InspectContainer(res.Container.ID)
+	if err != nil {
+		t.Fatalf("inspecting %s: %v", res.Container.Name, err)
+	}
+	endpoint, ok := container.NetworkSettings.Networks[s.Network.Network.Name]
+	if !ok {
+		t.Fatalf("%s is not on the Scenario network %s", res.Container.Name, s.Network.Network.Name)
+	}
+	ip, err := netip.ParseAddr(endpoint.IPAddress)
+	if err != nil {
+		t.Fatalf("%s has no address on the Scenario network: %v", res.Container.Name, err)
+	}
+	return ip
 }
 
 // pollBackends fires n sequential GETs and tallies which Backend served
@@ -441,6 +487,13 @@ func renderConfig(t *testing.T, s *Scenario) (string, string) {
 			b["weight"] = w
 		}
 		backends = append(backends, b)
+	}
+	if s.Spec.ResolvedEntryName != "" {
+		backends = []map[string]any{{
+			"url":               s.Spec.ResolvedEntryName + ":" + containerPort,
+			"resolve":           true,
+			"health_check_path": "/health",
+		}}
 	}
 
 	monitoringHost := "127.0.0.1"
@@ -511,6 +564,9 @@ func renderConfig(t *testing.T, s *Scenario) (string, string) {
 	// the default itself keeps the container reachable.
 	if !s.Spec.OmitHost {
 		cfg["host"] = "0.0.0.0"
+	}
+	if s.Spec.ResolveInterval > 0 {
+		cfg["resolve_interval"] = s.Spec.ResolveInterval.String()
 	}
 	if len(s.Spec.CustomHeaders) > 0 {
 		cfg["custom_headers"] = s.Spec.CustomHeaders
