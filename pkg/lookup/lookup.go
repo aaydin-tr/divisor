@@ -70,13 +70,13 @@ func FailureOf(lookupError error) Failure {
 		isTimeout:   dnsError.IsTimeout,
 		isTemporary: dnsError.IsTemporary,
 		isNotFound:  dnsError.IsNotFound,
-		errorText:   afterTheLastSeparator(dnsError.Err),
+		errorText:   innermostErrorText(dnsError.Err),
 	}
 }
 
-// afterTheLastSeparator drops a socket error's operation and addresses: "read udp 10.0.0.2:41000->10.0.0.53:53: i/o
+// innermostErrorText drops a socket error's operation and addresses: "read udp 10.0.0.2:41000->10.0.0.53:53: i/o
 // timeout" is "i/o timeout".
-func afterTheLastSeparator(errorText string) string {
+func innermostErrorText(errorText string) string {
 	if separator := strings.LastIndex(errorText, ": "); separator >= 0 {
 		return errorText[separator+len(": "):]
 	}

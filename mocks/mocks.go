@@ -125,10 +125,10 @@ func (m *MockProxy) Close() error {
 	return nil
 }
 
-func CreateNewMockProxy(backend *config.Backend, dialedAddress string, _ map[string]string) proxy.IProxyClient {
+func CreateNewMockProxy(entryConfig *config.Backend, dialedAddress string, _ map[string]string) proxy.IProxyClient {
 	mockProxy := &MockProxy{Addr: dialedAddress}
-	if backend.Resolve {
-		mockProxy.ResolvedEntryURL = backend.Url
+	if entryConfig.Resolve {
+		mockProxy.ResolvedEntryURL = entryConfig.Url
 	}
 	return mockProxy
 }

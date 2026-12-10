@@ -19,9 +19,9 @@ import (
 	"go.uber.org/zap"
 )
 
-// ProxyFunc builds the proxy client of a Backend that is dialed at dialedAddress and sent backend.Url as Host when
+// ProxyFunc builds the proxy client of a Backend that is dialed at dialedAddress and sent entryConfig.Url as Host when
 // Host is per Attempt (ADR 0015); the two are equal unless the Backend came from a Resolved entry.
-type ProxyFunc func(backend *config.Backend, dialedAddress string, customHeaders map[string]string) IProxyClient
+type ProxyFunc func(entryConfig *config.Backend, dialedAddress string, customHeaders map[string]string) IProxyClient
 
 // IProxyClient is one Backend's side of serving: its Attempts (CONTEXT.md), its counts and its Score.
 type IProxyClient interface {
@@ -535,43 +535,43 @@ func layerBackendDial(dialTCP fasthttp.DialFuncWithTimeout, streaming bool) fast
 	return dial
 }
 
-func NewProxyClient(backend *config.Backend, dialedAddress string, customHeaders map[string]string) IProxyClient {
-	if backend == nil {
+func NewProxyClient(entryConfig *config.Backend, dialedAddress string, customHeaders map[string]string) IProxyClient {
+	if entryConfig == nil {
 		return nil
 	}
-	return NewProxyClientDialing(backend, dialedAddress, customHeaders, newBackendDialer(backend.DNSCacheDuration).DialTimeout)
+	return NewProxyClientDialing(entryConfig, dialedAddress, customHeaders, newBackendDialer(entryConfig.DNSCacheDuration).DialTimeout)
 }
 
 // NewProxyClientDialing is NewProxyClient opening the Backend's connections with dialTCP, which gives up on a dial
 // once the timeout it is passed runs out.
-func NewProxyClientDialing(backend *config.Backend, dialedAddress string, customHeaders map[string]string, dialTCP fasthttp.DialFuncWithTimeout) IProxyClient {
+func NewProxyClientDialing(entryConfig *config.Backend, dialedAddress string, customHeaders map[string]string, dialTCP fasthttp.DialFuncWithTimeout) IProxyClient {
 	proxyClient := &fasthttp.HostClient{
 		Addr:                      dialedAddress,
-		MaxConns:                  backend.MaxConnection,
-		MaxConnDuration:           backend.MaxConnDuration,
-		MaxIdleConnDuration:       backend.MaxIdleConnDuration,
-		MaxIdemponentCallAttempts: backend.MaxIdemponentCallAttempts,
+		MaxConns:                  entryConfig.MaxConnection,
+		MaxConnDuration:           entryConfig.MaxConnDuration,
+		MaxIdleConnDuration:       entryConfig.MaxIdleConnDuration,
+		MaxIdemponentCallAttempts: entryConfig.MaxIdemponentCallAttempts,
 		RetryIfErr:                repeatIdempotentRequestNotingItReachedAConnection,
-		MaxConnWaitTimeout:        backend.MaxConnWaitTimeout,
+		MaxConnWaitTimeout:        entryConfig.MaxConnWaitTimeout,
 		NoDefaultUserAgentHeader:  true,
 		// DialTimeout, not Dial: fasthttp passes only DialTimeout what is left of the request's timeout.
-		DialTimeout: layerBackendDial(dialTCP, backend.Streaming),
+		DialTimeout: layerBackendDial(dialTCP, entryConfig.Streaming),
 	}
 
 	return &ProxyClient{
 		proxy:                proxyClient,
 		Addr:                 dialedAddress,
-		hostPerAttempt:       backend.Url,
-		entry:                backend.Url,
-		entryIsResolved:      backend.Resolve,
+		hostPerAttempt:       entryConfig.Url,
+		entry:                entryConfig.Url,
+		entryIsResolved:      entryConfig.Resolve,
 		totalRequestCount:    new(uint64),
 		totalResTime:         new(uint64),
 		measuredRequestCount: new(uint64),
 		recentResTime:        new(uint64),
 		incrementalHeaders:   incrementalHeaderKeys(customHeaders),
-		proxyTimeout:         backend.ProxyTimeout,
-		streaming:            backend.Streaming,
-		streamIdleTimeout:    backend.StreamIdleTimeout,
+		proxyTimeout:         entryConfig.ProxyTimeout,
+		streaming:            entryConfig.Streaming,
+		streamIdleTimeout:    entryConfig.StreamIdleTimeout,
 	}
 }
 

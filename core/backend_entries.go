@@ -158,10 +158,7 @@ func (entry *backendEntry) emptyOnceNoAddressFoundForTheWholeRun(now time.Time) 
 		return false
 	}
 
-	removedAddresses := make([]string, len(entry.yieldedBackends))
-	for i, backend := range entry.yieldedBackends {
-		removedAddresses[i] = backend.Addr
-	}
+	removedAddresses := addressesOf(entry.yieldedBackends)
 	entry.yieldedBackends = nil
 	zap.S().Warnw("Lookup found no address for 30 seconds, the entry has no Backends", "entry", entry.entryConfig.Url, "removed", removedAddresses)
 	return true
@@ -185,12 +182,7 @@ func (e *backendEntries) makeTheAnsweredAddressesTheBackends(entry *backendEntry
 		}
 		nextBackends = append(nextBackends, backend)
 	}
-	removedAddresses := []string{}
-	for _, backend := range entry.yieldedBackends {
-		if !slices.Contains(nextBackends, backend) {
-			removedAddresses = append(removedAddresses, backend.Addr)
-		}
-	}
+	removedAddresses := addressesOfBackendsMissingFrom(entry.yieldedBackends, nextBackends)
 	if len(addedAddresses) == 0 && len(removedAddresses) == 0 {
 		return false
 	}
@@ -250,6 +242,14 @@ func (e *backendEntries) applyReload(plan *config.ReloadPlan, addedEntries []*ba
 		RemovedBackendAddresses: addressesOfBackendsMissingFrom(runningBackends, nextBackends),
 		KeptBackendCount:        len(nextBackends) - len(addedBackendAddresses),
 	}
+}
+
+func addressesOf(backends []*pool.Backend) []string {
+	addresses := make([]string, len(backends))
+	for i, backend := range backends {
+		addresses[i] = backend.Addr
+	}
+	return addresses
 }
 
 func addressesOfBackendsMissingFrom(backends, otherBackends []*pool.Backend) []string {
