@@ -206,8 +206,9 @@ up no Probe round, request or Reload), then takes `backendSetChangesMu` again to
 changed, hands it to `Pool.ReplaceBackends`, which Probes and Joins the added Backends with never-used
 Indexes before the removed ones Leave (their requests in flight finish). `backendSetChangesMu` is the
 one-at-a-time lock between a Lookup pass's apply and `ApplyReload`'s apply: `ApplyReload` looks its added
-entries up first with no lock held (`backendEntries.newAddedEntries`), then takes it for `applyReload` and the
-Pool's replace. `applyLookupOutcome` is where an outcome meets an entry: an answer with addresses
+entries up first with no lock held (`backendEntries.newAddedEntries`; an added Resolved entry whose Lookup fails
+starts with the addresses of a removed Resolved entry at the same `url`, read under the lock beforehand:
+`addressesOfRemovedResolvedEntries`), then takes it for `applyReload` and the Pool's replace. `applyLookupOutcome` is where an outcome meets an entry: an answer with addresses
 makes the entry's Backends that set (an address already there keeps its Backend, a new one gets one, a
 returning one is a new Backend) and logs info `Lookup applied` (`entry`, `added`, `removed` addresses) only
 when the set changed; a failed one or one finding no address follows the next paragraph. The Lookup used is the last

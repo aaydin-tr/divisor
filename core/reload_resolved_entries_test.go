@@ -173,6 +173,38 @@ func TestAReloadChangingAResolvedEntryReplacesItsBackendsAndIPHashKeepsTheirClie
 	}
 }
 
+func TestAReloadChangingAResolvedEntryWhoseLookupFailsKeepsTheReplacedEntrysAddresses(t *testing.T) {
+	lookups := &lookupTable{}
+	lookups.answer("app", "10.0.0.1", "10.0.0.2")
+	b := NewBalancer(resolvedConfig(config.WeightedRoundRobinType, alwaysAlive, lookups, []string{"app:8080", "other:8080"}, 0), nil, mocks.CreateNewMockProxy)
+	defer b.Shutdown() //nolint:errcheck
+	lookups.fail("app", errors.New("server misbehaving"))
+	applicationLog := observeApplicationLog(t)
+	nextConfig := resolvedConfig(config.WeightedRoundRobinType, alwaysAlive, lookups, []string{"app:8080", "other:8080"}, 0)
+	nextConfig.Backends[0].Weight = 3
+
+	b.ApplyReload(&config.ReloadPlan{
+		NextConfig:                   nextConfig,
+		KeptEntries:                  []config.KeptEntry{{RunningPosition: 1, NextPosition: 1}},
+		AddedEntryNextPositions:      []int{0},
+		RemovedEntryRunningPositions: []int{0},
+	})
+
+	require.Equal(t, []string{"10.0.0.1:8080", "10.0.0.2:8080", "other:8080"}, statAddresses(b), "the replaced entry's addresses, while DNS fails")
+	assert.Equal(t, []uint32{3, 4, 2}, statIndexes(b), "new Backends, under the changed entry")
+	assert.Equal(t, uint(3), backendsOf(b)[0].Weight, "the changed weight")
+	warnings := applicationLog.FilterMessage("Lookup failed, the entry keeps the addresses of the entry it replaces").All()
+	require.Len(t, warnings, 1)
+	assert.Equal(t, "app:8080", warnings[0].ContextMap()["entry"])
+
+	b.LookUpResolvedEntries()
+	assert.Equal(t, []string{"10.0.0.1:8080", "10.0.0.2:8080", "other:8080"}, statAddresses(b), "later failing Lookups keep them")
+	assert.Empty(t, applicationLog.FilterMessage("Lookup failed, divisor keeps the entry's Backends").All(), "the same failure, already logged")
+	lookups.answer("app", "10.0.0.3")
+	b.LookUpResolvedEntries()
+	assert.Equal(t, []string{"10.0.0.3:8080", "other:8080"}, statAddresses(b), "the first answer takes over")
+}
+
 func TestAReloadAddingAResolvedEntryWhoseLookupFailsIsAppliedAndALaterPassFillsIt(t *testing.T) {
 	lookups := &lookupTable{}
 	lookups.fail("app", errors.New("server misbehaving"))

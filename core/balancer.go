@@ -132,7 +132,10 @@ func (l *loadBalancer) newBackend(entryConfig *config.Backend, dialedAddress str
 }
 
 func (l *loadBalancer) ApplyReload(plan *config.ReloadPlan) types.AppliedReload {
-	addedEntries := l.backendEntries.newAddedEntries(plan)
+	l.backendSetChangesMu.Lock()
+	addressesOfRemovedResolvedEntries := l.backendEntries.addressesOfRemovedResolvedEntries(plan)
+	l.backendSetChangesMu.Unlock()
+	addedEntries := l.backendEntries.newAddedEntries(plan, addressesOfRemovedResolvedEntries)
 	l.backendSetChangesMu.Lock()
 	defer l.backendSetChangesMu.Unlock()
 	nextConfig := plan.NextConfig

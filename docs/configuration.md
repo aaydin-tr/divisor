@@ -142,7 +142,10 @@ backends:
   included, is a new entry: the Reload looks its name up, its Backends are
   health-checked and join before the old entry's Backends leave, so there is
   no moment without them. When that lookup fails the Reload is still applied:
-  the entry starts with no Backends, and the next lookups fill it.
+  if the changed entry has the same `url` as the one it replaces, it keeps
+  that entry's addresses (Backends with the new settings, health-checked
+  before they get traffic) until a lookup answers; otherwise it starts with
+  no Backends, and the next lookups fill it.
   `Reload applied` lists the Backend addresses added and removed. A changed
   `resolve_interval` takes effect at once: the next lookup comes one new
   interval after the Reload.
