@@ -3,6 +3,8 @@ package core
 import (
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -129,6 +131,33 @@ func TestAnIPv6AddressIsDialedBracketed(t *testing.T) {
 	defer b.Shutdown() //nolint:errcheck
 
 	assert.Equal(t, []string{"[fd00::1]:8080", "[fd00::2]:8080"}, statAddresses(b))
+}
+
+func TestABackendAtAnIPv6AddressIsProbedAndServed(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback here: %v", err)
+	}
+	backend := &recordingBackend{}
+	backend.server = httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	backend.server.Listener = listener
+	backend.server.Start()
+	t.Cleanup(backend.server.Close)
+	_, port, err := net.SplitHostPort(backend.address())
+	require.NoError(t, err)
+	cfg := preparedConfigWithServerKey(t, "host_header: backend", "app.internal:"+port)
+	cfg.Backends[0].Resolve = true
+	lookups := &lookupTable{}
+	lookups.answer("app.internal", "::1")
+	cfg.LookupFunc = lookups.lookup
+
+	balancer := NewBalancer(cfg, nil, proxy.NewProxyClient)
+	defer balancer.Shutdown() //nolint:errcheck
+	require.Equal(t, []string{"[::1]:" + port}, statAddresses(balancer))
+	ctx := mocks.RequestFrom("10.0.0.7")
+	balancer.Serve()(ctx)
+
+	assert.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode(), "the Probe found it Alive and the request was dialed")
 }
 
 func TestTheSameAddressFromTwoEntriesIsTwoBackends(t *testing.T) {

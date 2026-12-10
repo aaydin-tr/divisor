@@ -2,9 +2,12 @@ package helper_test
 
 import (
 	"bytes"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/aaydin-tr/divisor/pkg/helper"
+	"github.com/valyala/fasthttp"
 )
 
 func TestContains(t *testing.T) {
@@ -133,5 +136,26 @@ func TestGreatestCommonDivisor(t *testing.T) {
 		if got := helper.GreatestCommonDivisor(tc.a, tc.b); got != tc.want {
 			t.Errorf("GreatestCommonDivisor(%d, %d) = %d, want %d", tc.a, tc.b, got, tc.want)
 		}
+	}
+}
+
+func TestDialReachingIPv6AddressesReachesAnIPv6AddressAndKeepsAHostnameOnIPv4(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback here: %v", err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	dial := helper.DialReachingIPv6Addresses(&fasthttp.TCPDialer{})
+
+	conn, err := dial("[::1]:"+port, time.Second)
+	if err != nil {
+		t.Fatalf("an IPv6 address was not reached: %v", err)
+	}
+	conn.Close()
+
+	if conn, err := dial("localhost:"+port, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("a hostname was dialed beyond IPv4: only [::1] listens on this port")
 	}
 }

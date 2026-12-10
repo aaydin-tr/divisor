@@ -177,7 +177,8 @@ entry's, and returns the next Backend list plus the `types.AppliedReload` (the B
 added and removed, so a Resolved entry's resolved ones, and the kept Backend count). The
 Pool gets both lists through `NewPool` and `ReplaceBackends` and knows nothing of entries.
 `loadBalancer.newBackend(entryConfig, dialedAddress)` builds each Backend: `Addr` and the
-proxy client's dialed address are the entry's `url` or `ip:port` (IPv6 bracketed), the Probe asks
+proxy client's dialed address are the entry's `url` or `ip:port` (IPv6 bracketed; both dialers go through
+`helper.DialReachingIPv6Addresses`, since fasthttp's `DialTimeout` keeps IPv4 addresses only), the Probe asks
 `entryConfig.ProbeURLAt(dialedAddress)`, and `ProbeHost` and the `Host` per Attempt are the entry's `url`.
 
 The Lookup (`types.Lookup(hostname) types.LookupOutcome`: addresses, no address found = empty
@@ -306,10 +307,10 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   (`fasthttp.ErrConnectionClosed`) or reset (errno, `connection_reset_*.go`), closes that Backend's idle pooled
   connections (`HostClient.CloseIdleConnections`, never those in use; ADR 0011); a timeout closes nothing
 - `ProxyClient` wraps `fasthttp.HostClient` for each backend
-- A Backend's dialed address and its `Host` are two values (ADR 0015): `proxy.ProxyFunc(backend, dialedAddress, customHeaders)`
+- A Backend's dialed address and its `Host` are two values (ADR 0015): `proxy.ProxyFunc(entryConfig, dialedAddress, customHeaders)`
   builds a proxy client that opens its connections to `dialedAddress` (`Address()`: the name in `/stats`, `/metrics`, the
   Access log's `backend`/`failed_backends` and the failure log lines; Request sequence number and Score belong to it)
-  and sends `backend.Url` as `Host` when `Host` is per Attempt (`HostPerAttempt()`; a Retry compares against the failed
+  and sends `entryConfig.Url` as `Host` when `Host` is per Attempt (`HostPerAttempt()`; a Retry compares against the failed
   Backend's `HostPerAttempt()`, never its address). They are equal for an ordinary entry's Backend; a Resolved entry's
   Backend is dialed at its resolved `ip:port` and sends the entry's `url`. `internal/proxy/dialed_address_and_host_test.go` builds clients where they differ.
   `Stat()`/`Metrics()` carry the entry's `url` as `Entry`; `ResolvedEntry()` is that `url` only for a Resolved entry's

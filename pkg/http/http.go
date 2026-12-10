@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/aaydin-tr/divisor/core/types"
+	"github.com/aaydin-tr/divisor/pkg/helper"
 	"github.com/valyala/fasthttp"
 )
 
@@ -15,7 +16,7 @@ type HttpClient struct {
 // NewHttpClient's probeTimeout bounds each whole Probe (dial, write and read)
 // with one deadline.
 func NewHttpClient(dnsCacheDuration, probeTimeout time.Duration) *HttpClient {
-	return newProbeClient(newProbeDialer(dnsCacheDuration).DialTimeout, probeTimeout)
+	return newProbeClient(helper.DialReachingIPv6Addresses(newProbeDialer(dnsCacheDuration)), probeTimeout)
 }
 
 func newProbeClient(dialBackend fasthttp.DialFuncWithTimeout, probeTimeout time.Duration) *HttpClient {

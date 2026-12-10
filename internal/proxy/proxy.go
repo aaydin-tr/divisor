@@ -539,7 +539,7 @@ func NewProxyClient(entryConfig *config.Backend, dialedAddress string, customHea
 	if entryConfig == nil {
 		return nil
 	}
-	return NewProxyClientDialing(entryConfig, dialedAddress, customHeaders, newBackendDialer(entryConfig.DNSCacheDuration).DialTimeout)
+	return NewProxyClientDialing(entryConfig, dialedAddress, customHeaders, helper.DialReachingIPv6Addresses(newBackendDialer(entryConfig.DNSCacheDuration)))
 }
 
 // NewProxyClientDialing is NewProxyClient opening the Backend's connections with dialTCP, which gives up on a dial
