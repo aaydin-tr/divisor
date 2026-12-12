@@ -11,10 +11,11 @@ New to divisor? Start with [Getting started](getting-started.md).
 - [Middleware](middleware.md): writing a Middleware, the hooks, Short-circuit,
   and the rules every Middleware must follow
 - Deployment
-  - [Docker](deployment/docker.md): the official image, config mount, ports
-    and log streams
-  - [Kubernetes and Helm](deployment/kubernetes.md): the example manifests,
-    the Helm chart, probes, Reload via ConfigMap
+  - [Docker](deployment/docker.md): the official image, config mount, ports,
+    Compose with `--scale` and log streams
+  - [Kubernetes and Helm](deployment/kubernetes.md): balancing a
+    Deployment's pods, the example manifests, the Helm chart, probes, Reload
+    via ConfigMap
   - [systemd](deployment/systemd.md): running divisor on a traditional host
 - [Observability](observability.md): Application logs, the Access log, the
   Monitoring server, Prometheus metrics

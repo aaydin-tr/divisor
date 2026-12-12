@@ -309,14 +309,14 @@ func TestHealthCheckPath(t *testing.T) {
 	t.Run("unset probes the root path", func(t *testing.T) {
 		config := oneBackendConfig()
 		assert.NoError(t, config.PrepareConfig())
-		assert.Equal(t, "http://localhost:8080/", config.Backends[0].GetHealthCheckURL())
+		assert.Equal(t, "http://localhost:8080/", config.Backends[0].ProbeURLAt(config.Backends[0].Url))
 	})
 
 	t.Run("accepts a path starting with a slash", func(t *testing.T) {
 		config := oneBackendConfig()
 		config.Backends[0].HealthCheckPath = "/health"
 		assert.NoError(t, config.PrepareConfig())
-		assert.Equal(t, "http://localhost:8080/health", config.Backends[0].GetHealthCheckURL())
+		assert.Equal(t, "http://localhost:8080/health", config.Backends[0].ProbeURLAt(config.Backends[0].Url))
 	})
 
 	t.Run("rejects a path without a leading slash naming the key and the backend index", func(t *testing.T) {

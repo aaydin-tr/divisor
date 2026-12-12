@@ -34,7 +34,7 @@ func TestPlanReloadAppliesBackendSetChanges(t *testing.T) {
 		name            string
 		running         string
 		next            string
-		kept            []KeptBackend
+		kept            []KeptEntry
 		added           []int
 		removed         []int
 		probeSettingsUp bool
@@ -42,7 +42,7 @@ func TestPlanReloadAppliesBackendSetChanges(t *testing.T) {
 		{
 			name:    "unchanged config is a no-op",
 			next:    runningConfigYAML,
-			kept:    []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept:    []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 			added:   nil,
 			removed: nil,
 		},
@@ -56,7 +56,7 @@ backends:
   - url: b:8080
   - url: c:8080
 `,
-			kept:  []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept:  []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 			added: []int{2},
 		},
 		{
@@ -67,7 +67,7 @@ health_checker_time: 30s
 backends:
   - url: b:8080
 `,
-			kept:    []KeptBackend{{RunningPosition: 1, NextPosition: 0}},
+			kept:    []KeptEntry{{RunningPosition: 1, NextPosition: 0}},
 			removed: []int{0},
 		},
 		{
@@ -80,7 +80,7 @@ backends:
   - url: b:8080
     health_check_path: /health
 `,
-			kept:    []KeptBackend{{RunningPosition: 0, NextPosition: 0}},
+			kept:    []KeptEntry{{RunningPosition: 0, NextPosition: 0}},
 			added:   []int{1},
 			removed: []int{1},
 		},
@@ -93,7 +93,7 @@ backends:
   - url: b:8080
   - url: a:8080
 `,
-			kept: []KeptBackend{{RunningPosition: 1, NextPosition: 0}, {RunningPosition: 0, NextPosition: 1}},
+			kept: []KeptEntry{{RunningPosition: 1, NextPosition: 0}, {RunningPosition: 0, NextPosition: 1}},
 		},
 		{
 			name: "an entry spelled differently but normalizing the same is kept",
@@ -104,7 +104,7 @@ backends:
   - url: http://a:8080/
   - url: b:8080
 `,
-			kept: []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept: []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 		},
 		{
 			name: "a second copy of a listed address is one more Backend",
@@ -116,7 +116,7 @@ backends:
   - url: b:8080
   - url: a:8080
 `,
-			kept:  []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept:  []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 			added: []int{2},
 		},
 		{
@@ -128,7 +128,7 @@ backends:
   - url: a:8080
   - url: b:8080
 `,
-			kept:            []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept:            []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 			probeSettingsUp: true,
 		},
 		{
@@ -141,7 +141,7 @@ backends:
   - url: a:8080
   - url: b:8080
 `,
-			kept:            []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept:            []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 			probeSettingsUp: true,
 		},
 		{
@@ -154,7 +154,7 @@ backends:
   - url: a:8080
   - url: b:8080
 `,
-			kept:            []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept:            []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 			probeSettingsUp: true,
 		},
 		{
@@ -171,7 +171,7 @@ backends:
   - url: a:8080
   - url: b:8080
 `,
-			kept: []KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
+			kept: []KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 1, NextPosition: 1}},
 		},
 		{
 			name: "w-round-robin grows from one Backend to several",
@@ -190,7 +190,7 @@ backends:
   - url: b:8080
     weight: 2
 `,
-			kept:  []KeptBackend{{RunningPosition: 0, NextPosition: 0}},
+			kept:  []KeptEntry{{RunningPosition: 0, NextPosition: 0}},
 			added: []int{1},
 		},
 		{
@@ -210,7 +210,7 @@ type: w-round-robin
 backends:
   - url: a:8080
 `,
-			kept:    []KeptBackend{{RunningPosition: 0, NextPosition: 0}},
+			kept:    []KeptEntry{{RunningPosition: 0, NextPosition: 0}},
 			removed: []int{1},
 		},
 	}
@@ -226,9 +226,9 @@ backends:
 			plan, err := PlanReload(runningConfig(t, running), []byte(tt.next))
 
 			require.NoError(t, err)
-			assert.Equal(t, tt.kept, plan.KeptBackends)
-			assert.Equal(t, tt.added, plan.AddedBackendNextPositions)
-			assert.Equal(t, tt.removed, plan.RemovedBackendRunningPositions)
+			assert.Equal(t, tt.kept, plan.KeptEntries)
+			assert.Equal(t, tt.added, plan.AddedEntryNextPositions)
+			assert.Equal(t, tt.removed, plan.RemovedEntryRunningPositions)
 			assert.Equal(t, tt.probeSettingsUp, plan.ProbeSettingsChanged)
 			require.NotNil(t, plan.NextConfig)
 			assert.NotNil(t, plan.NextConfig.HealthCheckerFunc, "the next config comes back prepared")
@@ -487,8 +487,8 @@ func TestPlanReloadAppliesBackendChangesWhateverTheCertificateFilesHold(t *testi
 			plan, err := PlanReload(running, []byte(tlsConfigYAML(certPath, keyPath, "a:8080", "b:8080")))
 
 			require.NoError(t, err)
-			assert.Equal(t, []KeptBackend{{RunningPosition: 0, NextPosition: 0}}, plan.KeptBackends)
-			assert.Equal(t, []int{1}, plan.AddedBackendNextPositions)
+			assert.Equal(t, []KeptEntry{{RunningPosition: 0, NextPosition: 0}}, plan.KeptEntries)
+			assert.Equal(t, []int{1}, plan.AddedEntryNextPositions)
 		})
 	}
 }

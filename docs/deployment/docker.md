@@ -104,6 +104,65 @@ With [`examples/quickstart.config.yaml`](../../examples/quickstart.config.yaml)
 saved as `divisor/config.yaml`, `docker compose up -d` balances the two
 `whoami` Backends.
 
+### Scaling a service with `--scale`
+
+To balance across the replicas of one Compose service, run one service
+instead of one per Backend, and give divisor its name once, with
+`resolve: true` (divisor 1.2.0 or later):
+
+```yaml
+services:
+  divisor:
+    image: ghcr.io/aaydin-tr/divisor:v1.2.0
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - ./divisor:/etc/divisor:ro
+    read_only: true
+    restart: unless-stopped
+    stop_grace_period: 40s
+  whoami:
+    image: traefik/whoami
+```
+
+```yaml
+# divisor/config.yaml
+port: 8080
+backends:
+  - url: whoami:80
+    resolve: true
+monitoring:
+  host: 0.0.0.0
+```
+
+```bash
+docker compose up -d --scale whoami=3
+```
+
+Docker's DNS answers a service's name with the address of every running
+container of the service, so divisor makes each container a Backend, with its
+own health checks and its own row in `/stats`. Scale the service up or down
+(`docker compose up -d --scale whoami=5`) and divisor follows within seconds:
+it looks the name up every `resolve_interval` (5s by default), with no
+Reload. A scaled service cannot set `container_name`. The rules are in
+[Configuration](../configuration.md#backends-from-dns).
+
+- **A container that stops** leaves the answer at once, and divisor removes
+  its Backend at its next lookup. Until then, when divisor cannot connect to
+  it, it sends the request to another Backend, but a request already sent on
+  a connection divisor had open to it gets `502`, as for any Backend that
+  stops (see [Retry](../configuration.md#retry)).
+- **Scaled to zero**: on Docker Desktop, a name no running container holds
+  got no answer at all (the lookup timed out after 5 seconds) rather than "no
+  such name". Divisor then counts every lookup as failed: it keeps the
+  Backends it had, health checks mark them Down, it answers `503`, and it logs
+  `Lookup failed, divisor keeps the entry's Backends` with
+  `lookup whoami: i/o timeout`. A DNS that answers "no such name" instead
+  empties the entry after 30 seconds. Either way, the next lookup after the
+  service is scaled up again adds its containers. While the lookups fail, the
+  old addresses stay, guarded only by the health checks.
+
 ## Stopping
 
 `docker stop` sends `SIGTERM`: divisor flips `/ready` to `503` first, then
@@ -115,7 +174,8 @@ is only 10 seconds before it sends `SIGKILL`, so give it more:
 ## Reload
 
 A Reload applies an edited config without a restart: only `backends`,
-`health_checker_time` and `health_checker_timeout` may change. An edit touching
+`resolve_interval`, `health_checker_time` and `health_checker_timeout` may
+change. An edit touching
 any other key is rejected as a whole, the log names the keys, and divisor keeps
 serving the running config; apply such an edit with `docker restart divisor`.
 The rules are in [Configuration](../configuration.md#reload).

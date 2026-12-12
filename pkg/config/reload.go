@@ -28,28 +28,30 @@ var reloadableKeys = map[string]bool{
 	"backends":               true,
 	"health_checker_time":    true,
 	"health_checker_timeout": true,
+	"resolve_interval":       true,
 }
 
-// KeptBackend is a Backend the Reload keeps, with its live state: an entry
-// identical in both configs, possibly at another position.
-type KeptBackend struct {
+// KeptEntry is a Backend entry identical in both configs, possibly at another
+// position: the Reload keeps the Backends it yielded, with their live state.
+type KeptEntry struct {
 	RunningPosition int
 	NextPosition    int
 }
 
 // ReloadPlan is an accepted Reload: the prepared next config and how its
-// Backend set differs from the running one.
+// Backend entries differ from the running one's, by position in `backends`.
 type ReloadPlan struct {
-	NextConfig                     *Config
-	KeptBackends                   []KeptBackend
-	AddedBackendNextPositions      []int
-	RemovedBackendRunningPositions []int
-	ProbeSettingsChanged           bool
+	NextConfig                   *Config
+	KeptEntries                  []KeptEntry
+	AddedEntryNextPositions      []int
+	RemovedEntryRunningPositions []int
+	ProbeSettingsChanged         bool
+	ResolveIntervalChanged       bool
 }
 
 // PlanReload decides whether nextConfigYAML can replace the running (prepared)
-// config without a restart. A changed backends entry is a new Backend: its old
-// entry is removed and the new one added.
+// config without a restart. A changed Backend entry is a new entry: the old
+// one is removed and the new one added.
 func PlanReload(running *Config, nextConfigYAML []byte) (*ReloadPlan, error) {
 	next, err := ParseConfig(nextConfigYAML)
 	if err != nil {
@@ -67,28 +69,29 @@ func PlanReload(running *Config, nextConfigYAML []byte) (*ReloadPlan, error) {
 		NextConfig: next,
 		ProbeSettingsChanged: running.HealthCheckerTime != next.HealthCheckerTime ||
 			running.HealthCheckerTimeout != next.HealthCheckerTimeout,
+		ResolveIntervalChanged: running.ResolveInterval != next.ResolveInterval,
 	}
 	runningPositionKept := make([]bool, len(running.Backends))
 	for nextPosition := range next.Backends {
 		runningPosition := unkeptPositionOf(running.Backends, runningPositionKept, &next.Backends[nextPosition])
 		if runningPosition < 0 {
-			plan.AddedBackendNextPositions = append(plan.AddedBackendNextPositions, nextPosition)
+			plan.AddedEntryNextPositions = append(plan.AddedEntryNextPositions, nextPosition)
 			continue
 		}
 		runningPositionKept[runningPosition] = true
-		plan.KeptBackends = append(plan.KeptBackends, KeptBackend{RunningPosition: runningPosition, NextPosition: nextPosition})
+		plan.KeptEntries = append(plan.KeptEntries, KeptEntry{RunningPosition: runningPosition, NextPosition: nextPosition})
 	}
 	for runningPosition, kept := range runningPositionKept {
 		if !kept {
-			plan.RemovedBackendRunningPositions = append(plan.RemovedBackendRunningPositions, runningPosition)
+			plan.RemovedEntryRunningPositions = append(plan.RemovedEntryRunningPositions, runningPosition)
 		}
 	}
 	return plan, nil
 }
 
-func unkeptPositionOf(runningBackends []Backend, runningPositionKept []bool, wanted *Backend) int {
-	for position := range runningBackends {
-		if !runningPositionKept[position] && runningBackends[position] == *wanted {
+func unkeptPositionOf(runningEntries []Backend, runningPositionKept []bool, wantedEntry *Backend) int {
+	for position := range runningEntries {
+		if !runningPositionKept[position] && runningEntries[position] == *wantedEntry {
 			return position
 		}
 	}

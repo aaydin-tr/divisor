@@ -24,6 +24,7 @@ func balancerConfig(balancerType string, probe types.IsHostAlive, addrs ...strin
 	cfg := &config.Config{
 		Type:              balancerType,
 		HealthCheckerTime: time.Hour,
+		ResolveInterval:   time.Hour,
 		HealthCheckerFunc: probe,
 		HashFunc:          helper.HashFunc,
 	}
@@ -39,7 +40,7 @@ func backendsOf(b types.IBalancer) []*pool.Backend { return b.(*loadBalancer).po
 // probeAllBackends runs one Probe round now instead of waiting for the loop.
 func probeAllBackends(b types.IBalancer) { b.(*loadBalancer).pool.ProbeAllBackends() }
 
-func alwaysAlive(string, types.ExpectedProbeStatus) bool { return true }
+func alwaysAlive(string, string, types.ExpectedProbeStatus) bool { return true }
 
 func TestNewBalancerBuildsEveryType(t *testing.T) {
 	for _, balancerType := range config.ValidTypes {
@@ -66,7 +67,7 @@ func TestNewBalancerServes503UntilAProbeSucceedsWhenNothingIsAliveAtStartup(t *t
 	for _, balancerType := range config.ValidTypes {
 		t.Run(balancerType, func(t *testing.T) {
 			var probeSucceeds atomic.Bool
-			probe := func(string, types.ExpectedProbeStatus) bool { return probeSucceeds.Load() }
+			probe := func(string, string, types.ExpectedProbeStatus) bool { return probeSucceeds.Load() }
 			cfg := balancerConfig(balancerType, probe, "localhost:8080")
 			b := NewBalancer(cfg, nil, mocks.CreateNewMockProxy)
 			if !assert.NotNil(t, b, "divisor boots even when every Backend fails its first Probe round") {
@@ -149,7 +150,7 @@ func TestPickConcurrentWithProbeRound(t *testing.T) {
 			picker := newBalancer(cfg)
 
 			var flapping atomic.Bool
-			alive := func(url string, _ types.ExpectedProbeStatus) bool {
+			alive := func(url, _ string, _ types.ExpectedProbeStatus) bool {
 				return url != backends[0].ProbeURL || !flapping.Load()
 			}
 			backendPool := pool.NewPool(backends, alive, time.Hour, picker)
@@ -191,10 +192,10 @@ func TestPickConcurrentWithProbeRound(t *testing.T) {
 func replaceFirstBackendPlan(balancerType string, nextProbe types.IsHostAlive) *config.ReloadPlan {
 	nextConfig := balancerConfig(balancerType, nextProbe, "localhost:8081", "localhost:8082")
 	return &config.ReloadPlan{
-		NextConfig:                     nextConfig,
-		KeptBackends:                   []config.KeptBackend{{RunningPosition: 1, NextPosition: 0}},
-		AddedBackendNextPositions:      []int{1},
-		RemovedBackendRunningPositions: []int{0},
+		NextConfig:                   nextConfig,
+		KeptEntries:                  []config.KeptEntry{{RunningPosition: 1, NextPosition: 0}},
+		AddedEntryNextPositions:      []int{1},
+		RemovedEntryRunningPositions: []int{0},
 	}
 }
 
@@ -231,7 +232,7 @@ func TestApplyReloadRoutesToTheNextBackendSet(t *testing.T) {
 func TestApplyReloadProbesAddedBackendsWithTheNextProbeSettings(t *testing.T) {
 	b := NewBalancer(balancerConfig("round-robin", alwaysAlive, "localhost:8080", "localhost:8081"), nil, mocks.CreateNewMockProxy)
 	defer b.Shutdown() //nolint:errcheck
-	alwaysDown := func(string, types.ExpectedProbeStatus) bool { return false }
+	alwaysDown := func(string, string, types.ExpectedProbeStatus) bool { return false }
 	changingProbeSettings := replaceFirstBackendPlan("round-robin", alwaysDown)
 	changingProbeSettings.ProbeSettingsChanged = true
 
@@ -245,20 +246,60 @@ func TestApplyReloadProbesAddedBackendsWithTheNextProbeSettings(t *testing.T) {
 
 func TestReloadsLeavingProbeSettingsAloneKeepTheProbeSchedule(t *testing.T) {
 	var probeCount atomic.Int64
-	countingProbe := func(string, types.ExpectedProbeStatus) bool { probeCount.Add(1); return true }
+	countingProbe := func(string, string, types.ExpectedProbeStatus) bool { probeCount.Add(1); return true }
 	cfg := balancerConfig("round-robin", countingProbe, "localhost:8080")
 	cfg.HealthCheckerTime = 50 * time.Millisecond
 	b := NewBalancer(cfg, nil, mocks.CreateNewMockProxy)
 	defer b.Shutdown() //nolint:errcheck
 	probesAtBoot := probeCount.Load()
 
-	keepEverything := &config.ReloadPlan{NextConfig: cfg, KeptBackends: []config.KeptBackend{{RunningPosition: 0, NextPosition: 0}}}
+	keepEverything := &config.ReloadPlan{NextConfig: cfg, KeptEntries: []config.KeptEntry{{RunningPosition: 0, NextPosition: 0}}}
 	for reloadingUntil := time.Now().Add(500 * time.Millisecond); time.Now().Before(reloadingUntil); {
 		b.ApplyReload(keepEverything)
 		time.Sleep(10 * time.Millisecond)
 	}
 
 	assert.Greater(t, probeCount.Load(), probesAtBoot, "Reloads more frequent than health_checker_time must not starve the Probe rounds")
+}
+
+// The second Reload's running positions are the first Reload's next positions.
+func TestAKeptEntryKeepsItsBackendWhereverSuccessiveReloadsMoveIt(t *testing.T) {
+	probes := &mocks.ProbeTable{}
+	b := NewBalancer(balancerConfig("round-robin", probes.Probe, "localhost:8080", "localhost:8081", "localhost:8082"), nil, mocks.CreateNewMockProxy)
+	defer b.Shutdown() //nolint:errcheck
+	probes.SetAlive(backendsOf(b)[2], false)
+	probeAllBackends(b)
+	for range 4 {
+		b.Serve()(mocks.RequestFrom("10.0.0.1"))
+	}
+
+	b.ApplyReload(&config.ReloadPlan{
+		NextConfig:                   balancerConfig("round-robin", probes.Probe, "localhost:8082", "localhost:8080", "localhost:8083"),
+		KeptEntries:                  []config.KeptEntry{{RunningPosition: 2, NextPosition: 0}, {RunningPosition: 0, NextPosition: 1}},
+		AddedEntryNextPositions:      []int{2},
+		RemovedEntryRunningPositions: []int{1},
+	})
+
+	stats := b.Stats()
+	require.Len(t, stats, 3)
+	assert.Equal(t, []string{"localhost:8082", "localhost:8080", "localhost:8083"}, []string{stats[0].Addr, stats[1].Addr, stats[2].Addr})
+	assert.Equal(t, []uint32{2, 0, 3}, []uint32{stats[0].BackendHash, stats[1].BackendHash, stats[2].BackendHash}, "kept entries keep their Backend's Index, the added one gets a never-used one")
+	assert.False(t, stats[0].IsHostAlive, "a kept entry's Backend stays Down")
+	assert.Equal(t, uint64(2), stats[1].TotalReqCount, "a kept entry's Backend keeps its stats")
+
+	b.ApplyReload(&config.ReloadPlan{
+		NextConfig:                   balancerConfig("round-robin", probes.Probe, "localhost:8083", "localhost:8084", "localhost:8082"),
+		KeptEntries:                  []config.KeptEntry{{RunningPosition: 2, NextPosition: 0}, {RunningPosition: 0, NextPosition: 2}},
+		AddedEntryNextPositions:      []int{1},
+		RemovedEntryRunningPositions: []int{1},
+	})
+
+	stats = b.Stats()
+	require.Len(t, stats, 3)
+	assert.Equal(t, []string{"localhost:8083", "localhost:8084", "localhost:8082"}, []string{stats[0].Addr, stats[1].Addr, stats[2].Addr})
+	assert.Equal(t, []uint32{3, 4, 2}, []uint32{stats[0].BackendHash, stats[1].BackendHash, stats[2].BackendHash})
+	assert.True(t, stats[0].IsHostAlive)
+	assert.False(t, stats[2].IsHostAlive, "still Down after moving twice")
 }
 
 func pickedAddress(balancer types.IBalancer, ip string) string {
@@ -271,10 +312,10 @@ func TestIPHashRoutesLikeAFreshBootAfterAReload(t *testing.T) {
 	reloaded := NewBalancer(balancerConfig(config.IPHashType, alwaysAlive, "localhost:8080", "localhost:8081", "localhost:8082"), nil, mocks.CreateNewMockProxy)
 	defer reloaded.Shutdown() //nolint:errcheck
 	reloaded.ApplyReload(&config.ReloadPlan{
-		NextConfig:                     balancerConfig(config.IPHashType, alwaysAlive, "localhost:8080", "localhost:8082", "localhost:8083"),
-		KeptBackends:                   []config.KeptBackend{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 2, NextPosition: 1}},
-		AddedBackendNextPositions:      []int{2},
-		RemovedBackendRunningPositions: []int{1},
+		NextConfig:                   balancerConfig(config.IPHashType, alwaysAlive, "localhost:8080", "localhost:8082", "localhost:8083"),
+		KeptEntries:                  []config.KeptEntry{{RunningPosition: 0, NextPosition: 0}, {RunningPosition: 2, NextPosition: 1}},
+		AddedEntryNextPositions:      []int{2},
+		RemovedEntryRunningPositions: []int{1},
 	})
 	booted := NewBalancer(balancerConfig(config.IPHashType, alwaysAlive, "localhost:8080", "localhost:8082", "localhost:8083"), nil, mocks.CreateNewMockProxy)
 	defer booted.Shutdown() //nolint:errcheck
@@ -300,7 +341,7 @@ func TestARestartedBackendAnswersTheFirstRequestAfterItRejoins(t *testing.T) {
 
 	var probeSucceeds atomic.Bool
 	probeSucceeds.Store(true)
-	probe := func(string, types.ExpectedProbeStatus) bool { return probeSucceeds.Load() }
+	probe := func(string, string, types.ExpectedProbeStatus) bool { return probeSucceeds.Load() }
 	b := NewBalancer(balancerConfig("round-robin", probe, backend.Listener.Addr().String()), nil, proxy.NewProxyClient)
 	defer b.Shutdown() //nolint:errcheck
 	serve := b.Serve()

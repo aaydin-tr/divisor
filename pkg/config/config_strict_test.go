@@ -83,6 +83,10 @@ func TestHelmChartConfigMatchesTheKubernetesExample(t *testing.T) {
 	chartConfig, err := ParseConfig(chartConfigYAML)
 	require.NoError(t, err)
 	require.NoError(t, chartConfig.PrepareConfig())
+	require.Len(t, chartConfig.Backends, 1)
+	assert.Equal(t, "app:8080", chartConfig.Backends[0].Url)
+	assert.True(t, chartConfig.Backends[0].Resolve, "the default Backend entry balances a Deployment behind a headless Service")
+	assert.Equal(t, 5*time.Second, chartConfig.Server.DNSCacheDuration)
 
 	exampleConfigYAML, ok := divisorConfigsInConfigMaps(t, "../../examples/kubernetes/configmap.yaml")["divisor-config"]
 	require.True(t, ok, "examples/kubernetes/configmap.yaml has no divisor-config ConfigMap with a config.yaml key")

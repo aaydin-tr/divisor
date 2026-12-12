@@ -11,7 +11,7 @@ Before this, a Backend behind divisor's TLS could not tell the request was HTTPS
 - **`server.trusted_proxies`** is a list of CIDRs and bare addresses, IPv4 and IPv6, restart-only. An entry that does not parse is a startup error naming its index. Only the TCP peer is matched, and an IPv4-mapped IPv6 peer (`::ffff:10.0.0.5`) matches an IPv4 entry.
 - **`custom_headers` stay last and win**, as documented: an operator who maps one of these names there overrides divisor.
 - **Middleware.** Under `host_header: client`, `OnRequest` sees the client's `Host` and the `Host` it sets is what the Backend receives; the Backend address is no longer in the request. `Host` is then set once per client request, so ADR 0011's per-Attempt `Host` rewrite applies only under `host_header: backend`.
-- **Probes** are divisor's own requests and keep the Backend address as `Host`, under both values.
+- **Probes** are divisor's own requests and keep the Backend address as `Host`, under both values. (Amended 2026-12-10, ADR 0015: a Backend of a Resolved entry is dialed at its resolved address but sent the entry's `host:port` as `Host`, in Probes and under `host_header: backend`.)
 - **No switch turns the two headers off**, and `X-Forwarded-Host` is set under `host_header: backend` too, where it is the Backend's only way to learn the hostname.
 
 ## Considered Options

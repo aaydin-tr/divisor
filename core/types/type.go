@@ -1,6 +1,7 @@
 package types
 
 import (
+	"net/netip"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -11,7 +12,17 @@ import (
 // budget or deadlock a balancer whose checker never started.
 const HealthCheckerStopTimeout = 5 * time.Second
 
-type IsHostAlive func(url string, expectedStatus ExpectedProbeStatus) bool
+// IsHostAlive runs one Probe: it asks url, connecting where url says, and sends host as Host (ADR 0015).
+type IsHostAlive func(url, host string, expectedStatus ExpectedProbeStatus) bool
+
+// Lookup looks a Resolved entry's hostname up in DNS (ADR 0015).
+type Lookup func(hostname string) LookupOutcome
+
+// LookupOutcome is a Lookup's answer: Addresses when Err is nil, no address found when both are empty, or failed.
+type LookupOutcome struct {
+	Addresses []netip.Addr
+	Err       error
+}
 
 // ExpectedProbeStatus is a Backend's health_check_status: the one status that
 // makes its Probe succeed, or AnySuccessOrRedirect when it is unset.
@@ -29,6 +40,13 @@ func (e ExpectedProbeStatus) IsSatisfiedBy(answeredStatus int) bool {
 
 type HashFunc func([]byte) uint32
 
+// AppliedReload is how an applied Reload changed the Backends: a Resolved entry's by its resolved addresses.
+type AppliedReload struct {
+	AddedBackendAddresses   []string
+	RemovedBackendAddresses []string
+	KeptBackendCount        int
+}
+
 type IBalancer interface {
 	Serve() func(ctx *fasthttp.RequestCtx)
 	Stats() []ProxyStat
@@ -36,7 +54,9 @@ type IBalancer interface {
 }
 
 type ProxyStat struct {
-	Addr          string    `json:"addr"`
+	Addr string `json:"addr"`
+	// Entry is the Backend entry's url the Backend came from: Addr itself for an entry that is not resolved.
+	Entry         string    `json:"entry"`
 	TotalReqCount uint64    `json:"total_req_count"`
 	AvgResTime    float64   `json:"avg_res_time"`
 	LastUseTime   time.Time `json:"last_use_time"`
@@ -54,7 +74,9 @@ type Metrics struct {
 
 // BackendMetrics is one Backend's numbers on /metrics: its Pool row (Index, liveness) and its proxy client's counters.
 type BackendMetrics struct {
-	Address         string
+	Address string
+	// Entry is the Backend entry's url the Backend came from: Address itself for an entry that is not resolved.
+	Entry           string
 	Index           int
 	IsAlive         bool
 	ConnectionCount int

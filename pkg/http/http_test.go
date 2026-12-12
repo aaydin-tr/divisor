@@ -62,7 +62,7 @@ func TestIsHostAlive(t *testing.T) {
 	for _, probeCase := range probeRuleCases {
 		t.Run(fmt.Sprintf("answered %d, expected %d", probeCase.answeredStatus, probeCase.expectedStatus), func(t *testing.T) {
 			handler.status.Store(int32(probeCase.answeredStatus))
-			assert.Equal(t, probeCase.wantAlive, client.IsHostAlive(server.URL, probeCase.expectedStatus))
+			assert.Equal(t, probeCase.wantAlive, client.IsHostAlive(server.URL, server.Listener.Addr().String(), probeCase.expectedStatus))
 		})
 	}
 
@@ -73,13 +73,28 @@ func TestIsHostAlive(t *testing.T) {
 			http.Redirect(w, r, "/elsewhere", http.StatusFound)
 		}))
 		defer redirecting.Close()
-		assert.True(t, client.IsHostAlive(redirecting.URL, types.AnySuccessOrRedirect))
+		assert.True(t, client.IsHostAlive(redirecting.URL, redirecting.Listener.Addr().String(), types.AnySuccessOrRedirect))
 		assert.Equal(t, int32(1), atomic.LoadInt32(&hits))
 	})
 
 	t.Run("error", func(t *testing.T) {
-		assert.False(t, client.IsHostAlive("", types.AnySuccessOrRedirect))
+		assert.False(t, client.IsHostAlive("", "", types.AnySuccessOrRedirect))
 	})
+}
+
+func TestAProbeAsksTheURLAndSendsTheHostItIsGiven(t *testing.T) {
+	type probeRequest struct{ host, path string }
+	received := make(chan probeRequest, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		received <- probeRequest{host: r.Host, path: r.URL.Path}
+	}))
+	defer backend.Close()
+	client := NewHttpClient(time.Minute, 5*time.Second)
+
+	// A name nothing resolves: the Probe connects where the URL says, whatever Host it sends.
+	assert.True(t, client.IsHostAlive(backend.URL+"/health", "app.invalid:8080", types.AnySuccessOrRedirect))
+
+	assert.Equal(t, probeRequest{host: "app.invalid:8080", path: "/health"}, <-received)
 }
 
 func TestProbeTimeoutBoundsTheWholeProbe(t *testing.T) {
@@ -92,13 +107,13 @@ func TestProbeTimeoutBoundsTheWholeProbe(t *testing.T) {
 
 	t.Run("a slow answer within the timeout is a successful Probe", func(t *testing.T) {
 		client := NewHttpClient(time.Minute, 2*time.Second)
-		assert.True(t, client.IsHostAlive(slow.URL, types.AnySuccessOrRedirect))
+		assert.True(t, client.IsHostAlive(slow.URL, slow.Listener.Addr().String(), types.AnySuccessOrRedirect))
 	})
 
 	t.Run("an answer past the timeout is a failed Probe, returned at the timeout", func(t *testing.T) {
 		client := NewHttpClient(time.Minute, 50*time.Millisecond)
 		start := time.Now()
-		assert.False(t, client.IsHostAlive(slow.URL, types.AnySuccessOrRedirect))
+		assert.False(t, client.IsHostAlive(slow.URL, slow.Listener.Addr().String(), types.AnySuccessOrRedirect))
 		assert.Less(t, time.Since(start), healthEndpointDelay)
 	})
 }
@@ -113,7 +128,28 @@ func TestProbeTimeoutBoundsTheDial(t *testing.T) {
 	}
 	client := newProbeClient(dialThatHangsUntilItsBudgetRunsOut, probeTimeout)
 
-	assert.False(t, client.IsHostAlive("http://backend.test:8080/health", types.AnySuccessOrRedirect))
+	assert.False(t, client.IsHostAlive("http://backend.test:8080/health", "backend.test:8080", types.AnySuccessOrRedirect))
 	assert.Positive(t, dialBudget.Load(), "the dial is bounded")
 	assert.LessOrEqual(t, time.Duration(dialBudget.Load()), probeTimeout, "the dial only gets what is left of the Probe timeout")
+}
+
+func TestDialReachingIPv6AddressesReachesAnIPv6AddressAndKeepsAHostnameOnIPv4(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback here: %v", err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	dial := DialReachingIPv6Addresses(&fasthttp.TCPDialer{})
+
+	conn, err := dial("[::1]:"+port, time.Second)
+	if err != nil {
+		t.Fatalf("an IPv6 address was not reached: %v", err)
+	}
+	conn.Close()
+
+	if conn, err := dial("localhost:"+port, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("a hostname was dialed beyond IPv4: only [::1] listens on this port")
+	}
 }

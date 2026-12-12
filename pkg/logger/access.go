@@ -26,17 +26,19 @@ func loadAccessLogger() *zap.Logger {
 const accessLogTimeLayout = "2006-01-02T15:04:05.000Z07:00"
 
 // One slot per possible field: client_ip, method, path, status, backend,
-// request_seq, failed_backends, duration_ms, bytes_out, short_circuit.
-const accessLogFieldCapacity = 10
+// request_seq, backend_entry, failed_backends, duration_ms, bytes_out, short_circuit.
+const accessLogFieldCapacity = 11
 
 // AccessLogEntry is one answered request. An empty Backend (the zero-Alive 503) omits backend and request_seq;
-// Backend is the last Attempt's, FailedBackends the earlier Attempts' in order (omitted when empty).
+// Backend is the last Attempt's, FailedBackends the earlier Attempts' in order (omitted when empty). BackendEntry,
+// omitted when empty, is the Resolved entry Backend came from.
 type AccessLogEntry struct {
 	ClientIP        string
 	Method          string
 	Path            string
 	Status          int
 	Backend         string
+	BackendEntry    string
 	FailedBackends  []string
 	Duration        time.Duration
 	BytesOut        int
@@ -92,6 +94,9 @@ func LogAccess(entry *AccessLogEntry) {
 			zap.String("backend", entry.Backend),
 			zap.Uint64("request_seq", entry.RequestSequence),
 		)
+	}
+	if entry.BackendEntry != "" {
+		fields = append(fields, zap.String("backend_entry", entry.BackendEntry))
 	}
 	if len(entry.FailedBackends) > 0 {
 		fields = append(fields, zap.Strings("failed_backends", entry.FailedBackends))

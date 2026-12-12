@@ -7,8 +7,20 @@ A layer-7 HTTP load balancer. Clients send requests to divisor; divisor picks a 
 ### Load balancing
 
 **Backend**:
-One `backends` entry in the config: an upstream HTTP server that divisor forwards client requests to. Each entry is its own Backend with its own Probe, liveness, connection pool, and stats row — listing the same address twice yields two Backends that share a server (a legitimate way to double that server's share of traffic).
+An upstream HTTP server at one Backend address that divisor forwards client requests to, with its own Probe, liveness, connection pool, and stats row. Every Backend comes from a Backend entry. Two Backends may share an address (the same entry listed twice): they share a server, a legitimate way to double that server's share of traffic.
 _Avoid_: server, upstream, target, node
+
+**Backend entry**:
+One item of the config's `backends` list. It yields exactly one Backend, at its `url`, unless it is a Resolved entry.
+_Avoid_: backend config, backend definition, upstream block
+
+**Resolved entry**:
+A Backend entry with `resolve: true`: divisor looks its hostname up in DNS and every IP address in the answer is a Backend on the entry's port. Every key of the entry (weight, connection settings, Probe settings) applies to each of them, so under w-round-robin its share of traffic grows with the number of addresses. It takes the name's IPv4 addresses, and its IPv6 addresses only when it has no IPv4 one, so a dual-stack server is one Backend, not two. The set follows the Lookups: an address the latest answer no longer holds is removed, and one that comes back later is a new Backend. To such a Backend, `Host` under `server.host_header: backend`, and in every Probe, is the entry's `host:port`, not the resolved address.
+_Avoid_: dynamic backend, DNS backend, service discovery, server template
+
+**Lookup**:
+One DNS query for a Resolved entry's hostname, repeated every `resolve_interval` (5s by default) on its own timer and never part of a Probe round; the first runs at boot, or inside the Reload that adds the entry. A Lookup that fails, or takes longer than 5 seconds, keeps the entry's Backends as they are, however long it keeps failing: Probes still decide which are Alive. One that finds no address keeps them too, until every Lookup has found none for 30 seconds; then the entry has no Backends.
+_Avoid_: discovery, refresh, re-resolve, DNS poll
 
 **Balancer**:
 The algorithm that picks which Backend serves a given request (round-robin, w-round-robin, ip-hash, random, least-connection, least-response-time).
@@ -19,15 +31,15 @@ All configured Backends together with each one's liveness. The Pool runs the Pro
 _Avoid_: server list, server map, registry
 
 **Index**:
-A Backend's identity number for the life of the process: its config position at boot, and a number never used before for a Backend a Reload adds. It never changes when the list is reordered or shrinks, so after the first Reload that adds a Backend it no longer matches the config position. Shown as `backend_hash` in `/stats` and as the `index` label, next to `address`, on every per-Backend `/metrics` series, so two Backends sharing an address keep separate series. It depends on the process's Reload history, so ip-hash never places Virtual nodes by it.
+A Backend's identity number for the life of the process: its position in the Backend list at boot (the entries in config order, a Resolved entry's Backends by ascending IP address), and a number never used before for a Backend a Reload or a Lookup adds. It never changes when the list is reordered or shrinks, so after the first Backend added it no longer matches the position. Shown as `backend_hash` in `/stats` and as the `index` label, next to `address` and `entry`, on every per-Backend `/metrics` series, so two Backends sharing an address keep separate series. It depends on the process's Reload and Lookup history, so ip-hash never places Virtual nodes by it.
 _Avoid_: backend hash, backend ID, position
 
 **Backend address**:
-The dialable `host:port` divisor connects to, derived from the config `url` key by validation: an optional `http://` scheme and a bare trailing slash are accepted and stripped, a missing port defaults to 80; a path, query, userinfo, or `https://` scheme is rejected at startup.
+The dialable `host:port` divisor connects to, derived from the config `url` key by validation: an optional `http://` scheme and a bare trailing slash are accepted and stripped, a missing port defaults to 80; a path, query, userinfo, or `https://` scheme is rejected at startup. For a Backend of a Resolved entry it is one resolved IP address with the entry's port.
 _Avoid_: backend URL, upstream address
 
 **Address occurrence**:
-How many entries before a Backend in the current config share its Backend address: `0` for the first, `1` for the second. Unlike the Index it comes from the config alone, so a Reload can change it, and divisor instances running one config with the same Backends Alive route each ip-hash Client IP alike whatever their Reload history.
+How many Backends before a Backend in the current Backend list share its Backend address: `0` for the first, `1` for the second. Unlike the Index it comes from the config and the Lookups' latest answers alone, so a Reload or a Lookup can change it, and divisor instances running one config with the same answers and the same Backends Alive route each ip-hash Client IP alike whatever their history.
 _Avoid_: duplicate index, ordinal
 
 **Probe**:
@@ -107,7 +119,7 @@ The position of an Attempt among all Attempts divisor has routed to one Backend 
 _Avoid_: incremental counter, request counter, request ID
 
 **Access log**:
-One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend of its last Attempt (the one that served it, failed last, or that a Middleware short-circuited) and that Attempt's Request sequence number, the Backends whose Attempts failed before it in Attempt order (`failed_backends`, only when the request was Retried), duration (every Attempt included), and bytes out. Still one line per request however many Attempts it took. A Streamed response's line is written when its stream ends, so it covers the whole stream. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
+One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend of its last Attempt (the one that served it, failed last, or that a Middleware short-circuited) and that Attempt's Request sequence number, the Backend's entry when it is a Resolved entry (`backend_entry`), the Backends whose Attempts failed before it in Attempt order (`failed_backends`, only when the request was Retried), duration (every Attempt included), and bytes out. Still one line per request however many Attempts it took. A Streamed response's line is written when its stream ends, so it covers the whole stream. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
 _Avoid_: request log, traffic log
 
 **Application log**:
@@ -127,7 +139,7 @@ The HTTP/1.1 handler yielding (`runtime.Gosched()`) after it serves a buffered r
 _Avoid_: the yield, Gosched optimization, write coalescing
 
 **Reload**:
-Applying an edited config file to a running divisor without restart: only the Backend set and Probe settings may change; an edit touching any other key — or an invalid new config — is rejected as a whole, divisor keeps serving with the old config and logs why. An entry left as it was keeps its Backend (liveness, stats) even if it moved in the list; a changed entry is a new Backend, so the old one is removed and the new one added. Triggered by SIGHUP or by a change to the config file, including a ConfigMap update (which replaces the file rather than writing it); a burst of changes is one Reload.
+Applying an edited config file to a running divisor without restart: only the Backend entries, the Probe settings and `resolve_interval` may change; an edit touching any other key — or an invalid new config — is rejected as a whole, divisor keeps serving with the old config and logs why. A Backend entry left as it was keeps its Backends (liveness, stats) even if it moved in the list; a changed entry is a new entry, so the old one's Backends are removed and the new one's added. Triggered by SIGHUP or by a change to the config file, including a ConfigMap update (which replaces the file rather than writing it); a burst of changes is one Reload.
 _Avoid_: hot reload, live update, refresh
 
 **Certificate reload**:

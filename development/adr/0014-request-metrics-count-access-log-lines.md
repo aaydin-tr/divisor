@@ -1,6 +1,6 @@
 # Request metrics count Access log lines, and are read at scrape time
 
-`/metrics` gains three request series, and one rule decides what each counts: **`divisor_requests_total` counts one per Access log line**, with that line's `status` as `code` and its `backend` as `address` and `index`. `divisor_request_duration_seconds` observes the same requests, and `divisor_backend_failures_total` counts failed **Attempts**. Nothing calls Prometheus while a request is served: a collector reads atomic counters when `/metrics` is scraped.
+`/metrics` gains three request series, and one rule decides what each counts: **`divisor_requests_total` counts one per Access log line**, with that line's `status` as `code` and its `backend` as `address` and `index`. `divisor_request_duration_seconds` observes the same requests, and `divisor_backend_failures_total` counts failed **Attempts**. Nothing calls Prometheus while a request is served: a collector reads atomic counters when `/metrics` is scraped. (Amended 2026-12-09, ADR 0015: every series labeled `address` and `index` below also carries `entry`, the Backend entry's `url`, which is what to group by when a Resolved entry's addresses change with every rollout.)
 
 Before this, `/metrics` had gauges only: no status code anywhere, and a lifetime average for latency. It could not answer "is divisor returning errors right now?". The existing series are renamed in the same release, because metric names are an API and one break is cheaper than two.
 

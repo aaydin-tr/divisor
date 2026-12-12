@@ -81,7 +81,7 @@ func (a *Attempt) RetryAt(backend IProxyClient, proxyTimeout time.Duration) *Att
 
 	return &Attempt{
 		backend:               backend,
-		requestSequenceNumber: backend.PrepareRetry(a.request, a.backend.Address(), a.requestSequenceNumber),
+		requestSequenceNumber: backend.PrepareRetry(a.request, a.backend.HostPerAttempt(), a.requestSequenceNumber),
 		request:               a.request,
 		response:              a.response,
 		retryLink:             &retryLink{failedAttempt: a, deadline: deadline},
@@ -138,7 +138,7 @@ func (a *Attempt) EndedInConnectionFailure() bool {
 	return a.outcome.err != nil && a.outcome.failureReason == types.ConnectionFailure
 }
 
-// hostIsPerAttempt: without UseHostHeader fasthttp writes the URI's host, which each Attempt sets to its Backend address.
+// hostIsPerAttempt: without UseHostHeader fasthttp writes the URI's host, which each Attempt sets to its Backend's Host.
 func hostIsPerAttempt(req *fasthttp.Request) bool {
 	return !req.UseHostHeader
 }
@@ -146,7 +146,7 @@ func hostIsPerAttempt(req *fasthttp.Request) bool {
 func (h *ProxyClient) PrepareAttempt(req *fasthttp.Request) uint64 {
 	requestSequenceNumber := atomic.AddUint64(h.totalRequestCount, 1)
 	if hostIsPerAttempt(req) {
-		req.SetHostBytes(h.addrB)
+		req.SetHost(h.hostPerAttempt)
 	}
 	for _, header := range h.incrementalHeaders {
 		req.Header.Set(header, strconv.FormatUint(requestSequenceNumber, 10))
@@ -154,10 +154,10 @@ func (h *ProxyClient) PrepareAttempt(req *fasthttp.Request) uint64 {
 	return requestSequenceNumber
 }
 
-func (h *ProxyClient) PrepareRetry(req *fasthttp.Request, failedBackendAddress string, failedRequestSequenceNumber uint64) uint64 {
+func (h *ProxyClient) PrepareRetry(req *fasthttp.Request, failedBackendHostPerAttempt string, failedRequestSequenceNumber uint64) uint64 {
 	requestSequenceNumber := atomic.AddUint64(h.totalRequestCount, 1)
-	if hostIsPerAttempt(req) && bytes.Equal(req.Host(), helper.S2B(failedBackendAddress)) {
-		req.SetHostBytes(h.addrB)
+	if hostIsPerAttempt(req) && bytes.Equal(req.Host(), helper.S2B(failedBackendHostPerAttempt)) {
+		req.SetHost(h.hostPerAttempt)
 	}
 	failedRequestSequence := strconv.FormatUint(failedRequestSequenceNumber, 10)
 	for _, header := range h.incrementalHeaders {

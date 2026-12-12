@@ -34,6 +34,10 @@ HTTP/3, WebSockets or other connection upgrades.
   answers `503` even before any Backend is Alive
 - **TLS termination and HTTP/2** for clients; a renewed certificate is served
   without a restart
+- **Backends from DNS**: `resolve: true` makes every address a name resolves
+  to a Backend of its own and follows the name as it changes, so divisor
+  balances across the pods of a Kubernetes Deployment behind a headless
+  Service, or a Compose service scaled with `--scale`, with no config edit
 - **Reload without restart**: edit the Backend list or Probe settings and send
   `SIGHUP`, or let divisor notice the config file change (Kubernetes ConfigMap
   updates included)

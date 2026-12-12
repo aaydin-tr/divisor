@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/pkg/config"
 	"go.uber.org/zap"
 )
@@ -17,9 +18,10 @@ const TriggerSIGHUP Trigger = "SIGHUP"
 
 var ErrReloaderClosed = errors.New("reload refused, divisor is shutting down")
 
-// Target is the running part of divisor a Reload changes.
+// Target is the running part of divisor a Reload changes. It reports the Backends it added and removed: only it knows
+// a Resolved entry's addresses.
 type Target interface {
-	ApplyReload(plan *config.ReloadPlan)
+	ApplyReload(plan *config.ReloadPlan) types.AppliedReload
 }
 
 // Reloader is the one entry point every Reload trigger calls: it re-reads the
@@ -53,12 +55,12 @@ func (r *Reloader) Reload(trigger Trigger) error {
 		return err
 	}
 
-	r.target.ApplyReload(plan)
+	appliedReload := r.target.ApplyReload(plan)
 	zap.S().Infow("Reload applied",
 		"trigger", string(trigger),
-		"added_backends", backendAddresses(plan.NextConfig, plan.AddedBackendNextPositions),
-		"removed_backends", backendAddresses(r.runningConfig, plan.RemovedBackendRunningPositions),
-		"kept_backends", len(plan.KeptBackends),
+		"added_backends", appliedReload.AddedBackendAddresses,
+		"removed_backends", appliedReload.RemovedBackendAddresses,
+		"kept_backends", appliedReload.KeptBackendCount,
 		"probe_settings_changed", plan.ProbeSettingsChanged,
 	)
 	r.runningConfig = plan.NextConfig
@@ -71,14 +73,6 @@ func (r *Reloader) planReload() (*config.ReloadPlan, error) {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
 	return config.PlanReload(r.runningConfig, nextConfigYAML)
-}
-
-func backendAddresses(cfg *config.Config, positions []int) []string {
-	addresses := make([]string, 0, len(positions))
-	for _, position := range positions {
-		addresses = append(addresses, cfg.Backends[position].Url)
-	}
-	return addresses
 }
 
 // Close waits for a Reload in flight and refuses every later one, so nothing

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,12 +17,29 @@ import (
 const twoBackendsYAML = "port: 8000\nbackends:\n  - url: a:8080\n  - url: b:8080\n"
 const threeBackendsYAML = "port: 8000\nbackends:\n  - url: a:8080\n  - url: b:8080\n  - url: c:8080\n"
 
+// recordingTarget reports what a load balancer without Resolved entries does: each entry one Backend at its url.
 type recordingTarget struct {
-	appliedPlans []*config.ReloadPlan
+	runningConfig *config.Config
+	appliedPlans  []*config.ReloadPlan
 }
 
-func (r *recordingTarget) ApplyReload(plan *config.ReloadPlan) {
+func (r *recordingTarget) ApplyReload(plan *config.ReloadPlan) types.AppliedReload {
 	r.appliedPlans = append(r.appliedPlans, plan)
+	appliedReload := types.AppliedReload{
+		AddedBackendAddresses:   entryURLsAt(plan.NextConfig, plan.AddedEntryNextPositions),
+		RemovedBackendAddresses: entryURLsAt(r.runningConfig, plan.RemovedEntryRunningPositions),
+		KeptBackendCount:        len(plan.KeptEntries),
+	}
+	r.runningConfig = plan.NextConfig
+	return appliedReload
+}
+
+func entryURLsAt(cfg *config.Config, positions []int) []string {
+	entryURLs := []string{}
+	for _, position := range positions {
+		entryURLs = append(entryURLs, cfg.Backends[position].Url)
+	}
+	return entryURLs
 }
 
 func observeLogs(t *testing.T) *observer.ObservedLogs {
@@ -49,8 +67,9 @@ func startReloader(t *testing.T, runningYAML string) (*Reloader, *recordingTarge
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	writeConfigFile(t, path, runningYAML)
-	target := &recordingTarget{}
-	return NewReloader(path, prepareRunningConfig(t, path), target), target, path
+	running := prepareRunningConfig(t, path)
+	target := &recordingTarget{runningConfig: running}
+	return NewReloader(path, running, target), target, path
 }
 
 func TestReloadAppliesTheEditedBackendSet(t *testing.T) {
@@ -61,7 +80,7 @@ func TestReloadAppliesTheEditedBackendSet(t *testing.T) {
 	require.NoError(t, reloader.Reload(TriggerSIGHUP))
 
 	require.Len(t, target.appliedPlans, 1)
-	assert.Equal(t, []int{2}, target.appliedPlans[0].AddedBackendNextPositions)
+	assert.Equal(t, []int{2}, target.appliedPlans[0].AddedEntryNextPositions)
 	applied := logs.FilterMessage("Reload applied").All()
 	require.Len(t, applied, 1)
 	assert.Equal(t, "SIGHUP", applied[0].ContextMap()["trigger"])
@@ -79,8 +98,8 @@ func TestReloadComparesAgainstTheLastAppliedConfig(t *testing.T) {
 	require.NoError(t, reloader.Reload(TriggerSIGHUP))
 
 	require.Len(t, target.appliedPlans, 2)
-	assert.Empty(t, target.appliedPlans[1].AddedBackendNextPositions)
-	assert.Equal(t, []int{2}, target.appliedPlans[1].RemovedBackendRunningPositions, "c was added by the first Reload, so the second removes it")
+	assert.Empty(t, target.appliedPlans[1].AddedEntryNextPositions)
+	assert.Equal(t, []int{2}, target.appliedPlans[1].RemovedEntryRunningPositions, "c was added by the first Reload, so the second removes it")
 	assert.Equal(t, []any{"c:8080"}, logs.FilterMessage("Reload applied").All()[1].ContextMap()["removed_backends"])
 }
 
@@ -101,7 +120,7 @@ func TestReloadRejectsARestartOnlyKeyAndKeepsTheRunningConfig(t *testing.T) {
 
 	writeConfigFile(t, path, threeBackendsYAML)
 	require.NoError(t, reloader.Reload(TriggerSIGHUP), "the running config is still the one booted")
-	assert.Equal(t, []int{2}, target.appliedPlans[0].AddedBackendNextPositions)
+	assert.Equal(t, []int{2}, target.appliedPlans[0].AddedEntryNextPositions)
 }
 
 func TestReloadRejectsAnInvalidOrUnreadableConfig(t *testing.T) {

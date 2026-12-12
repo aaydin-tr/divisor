@@ -143,6 +143,11 @@ as in 1.0 and 1.1, and that Backend may not be the one that answers: see
 `ctx.Request.Header.SetHost` does not reach the Backend, unless
 `custom_headers` sets `Host`.
 
+For a Backend of a `resolve: true` entry, the Backend's address in `Host`, here
+and in the rest of this page, is the entry's `host:port` (`app:8080`), not the
+IP address divisor connects to: see
+[Backends from DNS](configuration.md#backends-from-dns).
+
 ### `OnResponse(ctx, err)`
 
 Runs once per request, after the last attempt to get a Backend's response,

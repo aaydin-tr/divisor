@@ -613,7 +613,10 @@ counter and the `divisor_request_duration_seconds` histogram. The process
 CPU, memory and goroutine gauges are gone in favor of the standard
 `process_*` and `go_*` series, and the host-wide `total_cpu_percent` and
 `total_memory_percent` are gone without a replacement. No series is exported
-under both names. `/stats` and the dashboard did not change.
+under both names. Every per-Backend series also gains the label `entry`, the
+`backends` entry it comes from, so a rule or alert that lists every label of a
+series needs it too. `/stats` kept its fields (its rows gained `entry`), and the
+dashboard its panels.
 
 **Who is affected:** every Prometheus dashboard, recording rule and alert on
 divisor's metrics.

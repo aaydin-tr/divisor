@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aaydin-tr/divisor/core"
+	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/internal/certificate"
 	"github.com/aaydin-tr/divisor/internal/proxy"
 	"github.com/aaydin-tr/divisor/internal/server"
@@ -64,6 +65,9 @@ type divisorSetup struct {
 	backendMaxConnections         int
 	backendMaxConnectionWaitLimit time.Duration
 	healthCheckerTime             time.Duration
+	// resolvedEntryURLs are Resolved entries, listed after backendAddresses and answered by lookup.
+	resolvedEntryURLs []string
+	lookup            types.Lookup
 }
 
 // scrapedDivisor is divisor's real request path (core.NewBalancer with the real proxy client, served on one
@@ -92,6 +96,9 @@ func startScrapedDivisor(t *testing.T, stack listenerStack, setup divisorSetup) 
 	cfg, err := config.ParseConfig([]byte(d.configYAML(setup.backendAddresses)))
 	require.NoError(t, err)
 	require.NoError(t, cfg.PrepareConfig())
+	if setup.lookup != nil {
+		cfg.LookupFunc = setup.lookup
+	}
 	d.runningConfig = cfg
 
 	middlewareExecutor, err := middleware.NewExecutor(cfg.Middlewares)
@@ -161,14 +168,22 @@ func (d *scrapedDivisor) configYAML(backendAddresses []string) string {
 	yaml.WriteString("backends:\n")
 	for _, address := range backendAddresses {
 		fmt.Fprintf(&yaml, "  - url: %s\n", address)
-		if d.setup.backendMaxConnections > 0 {
-			fmt.Fprintf(&yaml, "    max_conn: %d\n", d.setup.backendMaxConnections)
-		}
-		if d.setup.backendMaxConnectionWaitLimit > 0 {
-			fmt.Fprintf(&yaml, "    max_conn_timeout: %s\n", d.setup.backendMaxConnectionWaitLimit)
-		}
+		d.writeEntryKeys(&yaml)
+	}
+	for _, entryURL := range d.setup.resolvedEntryURLs {
+		fmt.Fprintf(&yaml, "  - url: %s\n    resolve: true\n", entryURL)
+		d.writeEntryKeys(&yaml)
 	}
 	return yaml.String()
+}
+
+func (d *scrapedDivisor) writeEntryKeys(yaml *strings.Builder) {
+	if d.setup.backendMaxConnections > 0 {
+		fmt.Fprintf(yaml, "    max_conn: %d\n", d.setup.backendMaxConnections)
+	}
+	if d.setup.backendMaxConnectionWaitLimit > 0 {
+		fmt.Fprintf(yaml, "    max_conn_timeout: %s\n", d.setup.backendMaxConnectionWaitLimit)
+	}
 }
 
 // reload applies a Reload to backendAddresses the way the Reloader does.
@@ -226,9 +241,14 @@ func parsePrometheusText(t *testing.T, body []byte) metricSamples {
 
 type seriesLabel struct{ name, value string }
 
-// backendSeries names a Backend's series the way promhttp writes it: labels sorted by name.
+// backendSeries names the series of an entry that is not resolved, whose entry is its address.
 func backendSeries(metricName, address string, index int, extraLabels ...seriesLabel) string {
-	labels := append([]seriesLabel{{"address", address}, {"index", strconv.Itoa(index)}}, extraLabels...)
+	return resolvedBackendSeries(metricName, address, address, index, extraLabels...)
+}
+
+// resolvedBackendSeries names a Backend's series the way promhttp writes it: labels sorted by name.
+func resolvedBackendSeries(metricName, address, entry string, index int, extraLabels ...seriesLabel) string {
+	labels := append([]seriesLabel{{"address", address}, {"entry", entry}, {"index", strconv.Itoa(index)}}, extraLabels...)
 	slices.SortFunc(labels, func(a, b seriesLabel) int { return strings.Compare(a.name, b.name) })
 	formattedLabels := make([]string, len(labels))
 	for position, label := range labels {

@@ -42,6 +42,7 @@ func accessLogFieldsEmittedWhenEveryFieldIsSet(t *testing.T) []string {
 	_, stdout := captureStreams(t, func() {
 		InitAccessLogger(true)
 		entry := fullAccessLogEntry()
+		entry.BackendEntry = "app:8080"
 		entry.FailedBackends = []string{"backend-2:8080"}
 		entry.ShortCircuit = true
 		LogAccess(entry)

@@ -7,13 +7,76 @@ both deploy the same thing with the same divisor config.
 
 ## How divisor fits in
 
-A Kubernetes Service balances across pods itself, so pointing divisor at one
-gives it a single Backend. To let divisor choose among pods (least-connection,
-ip-hash, least-response-time, ...), give each pod a stable DNS name and list
-each one as a Backend. The usual way is a StatefulSet behind a headless
-Service: StatefulSet `app` with headless Service `app` (`clusterIP: None`)
-gives its pods the names `app-0.app`, `app-1.app`, `app-2.app`, which is what
-the default config lists:
+A Kubernetes Service balances across its pods itself, so pointing divisor at
+an ordinary Service gives it a single Backend, and Kubernetes, not divisor,
+picks the pod. To let divisor choose among pods (least-connection, ip-hash,
+least-response-time, ...), each pod must be a Backend of its own. The usual
+way is a Deployment behind a **headless Service**, one with
+`clusterIP: None`, whose DNS name answers with the address of every ready pod,
+and one Backend entry with `resolve: true` for that name. That is the default
+config:
+
+```yaml
+backends:
+  - url: app:8080
+    resolve: true
+```
+
+The Service must be headless. An ordinary Service's name answers with its one
+cluster IP, so divisor would see one Backend. A headless Service `app` for a
+Deployment whose pods carry the label `app: app`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: app
+spec:
+  clusterIP: None
+  selector:
+    app: app
+  ports:
+    - port: 8080
+```
+
+Divisor looks `app` up in DNS every `resolve_interval` (5s by default) and
+makes every address in the answer a Backend: each pod is health-checked on its
+own, has its own row in `/stats` and its own metric series, and the Balancer
+picks among pods. Scaling the Deployment needs no config change and no
+Reload. Every rule is in
+[Configuration](../configuration.md#backends-from-dns).
+
+- **Only ready pods are in the answer.** A pod that fails its readiness probe
+  leaves DNS, and divisor removes its Backend at its next lookup; once the pod
+  is ready again it comes back as a new Backend. Between lookups, divisor's
+  own health checks decide which pods get traffic.
+- **Scaling to zero.** With no pod ready, the answer has no address. Divisor
+  keeps the Backends for 30 seconds, so a moment when every pod fails
+  readiness does not turn into `503`s; after that the entry has no Backends,
+  and divisor answers `503` (when it has no other Backend) until a pod is
+  ready and the next lookup adds it.
+- **When cluster DNS fails** (no answer, or an error), divisor keeps the
+  Backends it has, logs `Lookup failed, divisor keeps the entry's Backends`,
+  and its health checks decide which pods get traffic.
+- **Several divisor replicas under `ip-hash`.** Each replica looks the name up
+  on its own schedule, so for a few seconds after the answer changes the
+  replicas hold different pods, and a Client IP may reach a different pod
+  depending on which replica serves it. Once they hold the same answer and see
+  the same pods Alive, they route each Client IP alike again.
+- **Pods in another namespace**: the short name resolves within divisor's own
+  namespace; use `app.<namespace>.svc.cluster.local:8080` for another.
+
+Divisor can start before its Backends. A `resolve: true` entry whose name has
+no ready pod yet starts with no Backends, and the first lookup that finds one
+fills it; a Backend that does not answer yet is Down. Divisor answers `503`
+while nothing is Alive, and each Backend Rejoins as soon as a Probe succeeds.
+Rollout order does not matter.
+
+### Listing StatefulSet pods instead
+
+A StatefulSet behind a headless Service gives each pod a stable DNS name:
+StatefulSet `app` with headless Service `app` names its pods `app-0.app`,
+`app-1.app` and `app-2.app`. Listing each name as a Backend keeps working:
 
 ```yaml
 backends:
@@ -22,12 +85,11 @@ backends:
   - url: app-2.app:8080
 ```
 
-The short names resolve within divisor's own namespace; for Backends in another
-namespace use `app-0.app.<namespace>.svc.cluster.local:8080`.
-
-Divisor can start before its Backends: a Backend that does not answer yet is
-Down, divisor answers `503` while nothing is Alive, and each Backend Rejoins as
-soon as a Probe succeeds. Rollout order does not matter.
+The list does not follow the StatefulSet's scale: edit it, a
+[Reload](#reload-by-editing-the-configmap), when you add or remove pods. Set
+a short `server.dns_cache_duration` for such names (see
+[DNS cache for listed pods](#dns-cache-for-listed-pods)). In another namespace
+use `app-0.app.<namespace>.svc.cluster.local:8080`.
 
 ## Install with Helm
 
@@ -35,7 +97,7 @@ Every release publishes a chart to GHCR, versioned with the release and
 defaulting to that release's image:
 
 ```bash
-helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor --version 1.0.0 -f values.yaml
+helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor --version 1.2.0 -f values.yaml
 ```
 
 The chart deploys a Deployment, a ConfigMap holding the divisor config, and a
@@ -46,18 +108,19 @@ Service on port `80` in front of divisor's `port`. Its values
 | --- | --- | --- |
 | `replicaCount` | `2` | divisor pods |
 | `image.repository` | `ghcr.io/aaydin-tr/divisor` | image to run |
-| `image.tag` | the chart's own release, e.g. `v1.0.0` | image tag |
+| `image.tag` | the chart's own release, e.g. `v1.2.0` | image tag |
 | `terminationGracePeriodSeconds` | `40` | see [Rolling updates and shutdown](#rolling-updates-and-shutdown) |
 | `resources` | none | the container's CPU and memory requests and limits, see [CPU and memory](#cpu-and-memory) |
 | `config` | the config shown in [`examples/kubernetes/configmap.yaml`](../../examples/kubernetes/configmap.yaml) | the divisor config, written out as `config.yaml` |
 
-A minimal `values.yaml` only replaces the Backend list:
+A minimal `values.yaml` only replaces the Backend list, here with the
+headless Service `api` of your app:
 
 ```yaml
 config:
   backends:
-    - url: api-0.api:8080
-    - url: api-1.api:8080
+    - url: api:8080
+      resolve: true
 ```
 
 Helm merges your `config` into the default one key by key, so
@@ -91,9 +154,11 @@ kubectl rollout restart deployment/divisor
 as three manifests:
 
 - [`configmap.yaml`](../../examples/kubernetes/configmap.yaml): ConfigMap
-  `divisor-config` with the divisor config under the key `config.yaml`. It
-  lists the three StatefulSet pods as Backends, binds the Monitoring server on
-  `0.0.0.0` for the kubelet's probes, and sets `server.dns_cache_duration: 5s`.
+  `divisor-config` with the divisor config under the key `config.yaml`. Its
+  one Backend entry is `app:8080` with `resolve: true`, for your app's
+  headless Service `app`; it binds the Monitoring server on `0.0.0.0` for the
+  kubelet's probes, and sets `server.dns_cache_duration: 5s` for pods you
+  list by name instead.
 - [`deployment.yaml`](../../examples/kubernetes/deployment.yaml): two divisor
   replicas running as the image's nonroot user with a read-only root
   filesystem and no service account token, the ConfigMap mounted as the
@@ -101,8 +166,10 @@ as three manifests:
 - [`service.yaml`](../../examples/kubernetes/service.yaml): Service `divisor`,
   port `80` to the container's `http` port (`8080`).
 
-The Deployment runs `ghcr.io/aaydin-tr/divisor:latest`; pin a release tag
-(`v1.0.0`) in production. Edit the Backend list in `configmap.yaml`, then:
+The manifests deploy divisor only: your app and its headless Service are
+yours. The Deployment runs `ghcr.io/aaydin-tr/divisor:latest`; pin a release
+tag in production, `v1.2.0` or later (`resolve` needs 1.2.0). Edit the
+Backend entry in `configmap.yaml` to name your Service, then:
 
 ```bash
 kubectl apply -f examples/kubernetes/
@@ -201,6 +268,16 @@ acted on it, so divisor answers `502` instead of sending it again. A client
 can't tell that `502` from a failure during divisor's own shutdown, so retry a
 failed request only if repeating it is safe.
 
+With a `resolve: true` entry, a pod that is being deleted leaves the DNS
+answer as soon as it starts shutting down, and divisor removes its Backend at
+its next lookup: up to `resolve_interval` later, plus however long your
+cluster DNS caches the answer. Requests in progress on it finish; none is sent
+to it after that. A pod that keeps serving for that long after it receives
+`SIGTERM` (a `preStop` sleep in your app's pods, as divisor's own Deployment
+has) is out of divisor's rotation before it stops, so a scale-down or a
+rollout costs no `502`. A pod that stops at once, or crashes, is the case
+above.
+
 ## CPU and memory
 
 Neither the chart nor the example manifest sets CPU or memory requests or
@@ -232,7 +309,9 @@ For memory, watch what divisor uses under your load on the
 ## Reload by editing the ConfigMap
 
 Divisor applies an edited config without a restart when only `backends`,
-`health_checker_time` or `health_checker_timeout` change. Edit the ConfigMap
+`resolve_interval`, `health_checker_time` or `health_checker_timeout` change.
+Scaling your app is no edit: a `resolve: true` entry follows its pods by
+itself. Edit the ConfigMap
 (`kubectl edit configmap divisor-config`, `kubectl apply`, or `helm upgrade`),
 and:
 
@@ -262,9 +341,15 @@ Mount the ConfigMap as a directory, as both the chart and the example do. A
 happen. The image has no shell, so `SIGHUP` cannot be sent from inside the pod;
 on Kubernetes the ConfigMap edit is the Reload trigger.
 
-## DNS cache
+## DNS cache for listed pods
 
-Divisor reuses a resolved Backend IP for `server.dns_cache_duration` (default
+This section matters only for pods listed by name, such as the
+[StatefulSet pods](#listing-statefulset-pods-instead): a `resolve: true`
+entry's Backends are pod addresses, which divisor never resolves again, so
+`server.dns_cache_duration` does nothing for it.
+
+Divisor reuses the IP address of a Backend listed by hostname for
+`server.dns_cache_duration` (default
 `60s`), both for traffic and for Probes. Pod IPs change whenever a pod is
 replaced: with the default, divisor could keep dialing the old pod's IP for up
 to a minute after `app-0` comes back with a new one. The old IP usually no
