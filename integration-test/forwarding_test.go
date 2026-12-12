@@ -106,8 +106,8 @@ func assertOneLine(t *testing.T, echo *EchoResp, name, want string) {
 }
 
 // requireThePeerDivisorSeesInTheScenarioNetwork stops the test on a Docker setup whose published ports hand divisor
-// a peer outside the Scenario network: trusting the network would then trust nobody.
-func requireThePeerDivisorSeesInTheScenarioNetwork(t *testing.T, s *Scenario) {
+// a peer outside the Scenario network: trusting the network would then trust nobody. It returns that peer.
+func requireThePeerDivisorSeesInTheScenarioNetwork(t *testing.T, s *Scenario) netip.Addr {
 	t.Helper()
 	hops := strings.Split(s.Get(t, "/peer").Echo.Header("X-Forwarded-For"), ", ")
 	peer, err := netip.ParseAddr(hops[len(hops)-1])
@@ -117,8 +117,9 @@ func requireThePeerDivisorSeesInTheScenarioNetwork(t *testing.T, s *Scenario) {
 	subnets := scenarioNetworkSubnets(t, s)
 	for _, subnet := range subnets {
 		if netip.MustParsePrefix(subnet).Contains(peer.Unmap()) {
-			return
+			return peer
 		}
 	}
 	t.Fatalf("divisor sees the test client as %s, outside the Scenario network %v", peer, subnets)
+	return netip.Addr{}
 }

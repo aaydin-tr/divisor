@@ -262,17 +262,15 @@ func decodeUserinfo(percentEncoded []byte) string {
 	return decoded
 }
 
-// appendForwardedFor adds the Client IP (CONTEXT.md) to the end of the
-// X-Forwarded-For chain, as every proxy in a chain does. A client-sent chain
-// is passed through, never trusted: the Backend knows the rightmost entry is
-// the peer divisor actually saw.
-func appendForwardedFor(req *fasthttp.Request, clientIP []byte) {
+// appendForwardedFor passes on the chain a peer sent, whoever sent it, and ends it as every proxy in a chain does:
+// the Backend knows the rightmost entry is the TCP peer divisor actually saw, never a Client IP read from the chain.
+func appendForwardedFor(req *fasthttp.Request, tcpPeerAddress []byte) {
 	prior := req.Header.PeekAll(helper.B2S(XForwardedFor))
 	if len(prior) == 0 {
-		req.Header.SetBytesKV(XForwardedFor, clientIP)
+		req.Header.SetBytesKV(XForwardedFor, tcpPeerAddress)
 		return
 	}
-	chain := make([]byte, 0, len(clientIP)+len(prior)*16)
+	chain := make([]byte, 0, len(tcpPeerAddress)+len(prior)*16)
 	for _, value := range prior {
 		if len(bytes.TrimSpace(value)) == 0 {
 			continue
@@ -280,7 +278,7 @@ func appendForwardedFor(req *fasthttp.Request, clientIP []byte) {
 		chain = append(chain, value...)
 		chain = append(chain, ", "...)
 	}
-	chain = append(chain, clientIP...)
+	chain = append(chain, tcpPeerAddress...)
 	// Del before Set: Set replaces only the first of repeated header lines.
 	req.Header.DelBytes(XForwardedFor)
 	req.Header.SetBytesKV(XForwardedFor, chain)
@@ -343,9 +341,9 @@ func middlewareError(res *fasthttp.Response, err error) {
 
 const NoAliveBackendsStatusCode = fasthttp.StatusServiceUnavailable
 
-// NoAliveBackends answers a request that arrived while every Backend is Down:
+// NoAliveBackends answers a request from tcpPeer that arrived while every Backend is Down:
 // 503 until a Probe lets one Rejoin.
-func NoAliveBackends(ctx *fasthttp.RequestCtx) {
+func NoAliveBackends(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer) {
 	ctx.Response.SetStatusCode(NoAliveBackendsStatusCode)
 	ctx.Response.SetConnectionClose()
 	ctx.Response.Header.Set("Content-Type", "application/json")
@@ -354,12 +352,14 @@ func NoAliveBackends(ctx *fasthttp.RequestCtx) {
 	// No Backend was involved, so backend/request_seq are omitted and the
 	// duration is zero: divisor did no upstream work on this path.
 	if logger.AccessLogEnabled() {
+		addresses := renderClientRequestAddresses(ctx, tcpPeer)
 		logger.LogAccess(&logger.AccessLogEntry{
-			ClientIP: ctx.RemoteIP().String(),
-			Method:   helper.B2S(ctx.Method()),
-			Path:     string(ctx.URI().PathOriginal()),
-			Status:   NoAliveBackendsStatusCode,
-			BytesOut: len(noAliveBackendsMessage),
+			ClientIP:     addresses.clientIP,
+			TrustedProxy: addresses.accessLogTrustedProxy(),
+			Method:       helper.B2S(ctx.Method()),
+			Path:         string(ctx.URI().PathOriginal()),
+			Status:       NoAliveBackendsStatusCode,
+			BytesOut:     len(noAliveBackendsMessage),
 		})
 	}
 }

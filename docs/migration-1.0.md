@@ -259,8 +259,13 @@ server:
 
 Name only your proxies: every address in the list may set these headers for
 its requests, so a list as wide as `0.0.0.0/0` lets every client set them.
-The Client IP stays the proxy's address either way. See
-[Configuration](configuration.md#behind-another-proxy).
+Listing a proxy also changes the Client IP, the address divisor takes as the
+client's (the Access log's `client_ip`, `$remote_addr`, the `ip-hash` key):
+for that proxy's requests it is no longer the proxy's address but the
+client's, read from the `X-Forwarded-For` header the proxy sent. Under
+`ip-hash`, clients that all went to the proxy's Backend then spread by their
+own addresses. See [Configuration](configuration.md#behind-another-proxy) and
+[The Client IP behind a trusted proxy](configuration.md#the-client-ip-behind-a-trusted-proxy).
 
 ### Backends receive the client's Host
 
@@ -384,10 +389,11 @@ The body no longer carries it.
 Each of these changes what a Backend sees in the forwarded request:
 
 - **`X-Forwarded-For` is appended to, not replaced.** 0.x overwrote any
-  client-sent value with the Client IP. 1.0 appends the Client IP to the
-  client's chain (`client-sent, 203.0.113.7`). A Backend that trusts the
-  **leftmost** entry now trusts whatever the client wrote there. Read the
-  rightmost entry, or send the Client IP in a header of its own:
+  client-sent value with the address the connection came from. 1.0 appends
+  that address to the client's chain (`client-sent, 203.0.113.7`). A Backend
+  that trusts the **leftmost** entry now trusts whatever the client wrote
+  there. Read the rightmost entry, or send the Client IP, the address divisor
+  takes as the client's, in a header of its own:
 
   ```yaml
   custom_headers:

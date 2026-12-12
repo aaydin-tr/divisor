@@ -44,7 +44,7 @@ func New(config map[string]any) middleware.Middleware {
 // servedRequest is what a recording Backend saw of one request.
 type servedRequest struct {
 	method, body, host, hostAtOnRequest, sequence, requestID, requestIDAtOnRequest, clientAddress string
-	forwardedProto                                                                                string
+	forwardedProto, remoteIPAtOnRequest                                                           string
 	forwardedFor, onRequestRuns                                                                   []string
 }
 
@@ -72,6 +72,7 @@ func newRecordingBackend(t *testing.T) *recordingBackend {
 			requestIDAtOnRequest: r.Header.Get("X-Request-Id-At-OnRequest"),
 			onRequestRuns:        r.Header.Values("X-Onrequest-Run"),
 			clientAddress:        r.Header.Get("X-Client"),
+			remoteIPAtOnRequest:  r.Header.Get("X-Remote-Ip-At-Onrequest"),
 			forwardedFor:         r.Header.Values("X-Forwarded-For"),
 			forwardedProto:       r.Header.Get("X-Forwarded-Proto"),
 		})

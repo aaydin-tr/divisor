@@ -71,5 +71,5 @@ server:
   tls_min_version: "1.2"
   graceful_shutdown_timeout: 60s
 
-  # Basic self-protection: cap connections per client IP.
+  # Basic self-protection: cap connections per address they come from (behind a proxy, that is the proxy).
   max_conns_per_ip: 1000

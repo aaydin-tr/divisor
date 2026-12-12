@@ -241,8 +241,10 @@ unknown, starts the Probe loop and the Lookup loop and returns a `core.LoadBalan
 `StopLookupLoop`; `Shutdown` stops the Lookup loop too) — the
 Pool plus the balancer as the rest of the process sees them. Zero Alive Backends at boot is a served state (a warning
 is logged, requests get 503, Backends Rejoin via Probes), so divisor can
-start before its Backends. `Serve` answers 503 (`proxy.NoAliveBackends`)
-when `Pick` returns nil, else hands the request and the picked Backend's proxy
+start before its Backends. `Serve` first reads the Client IP
+(`ClientRequestHandler.MakeClientIPTheRemoteAddress`, ADR 0016, see Proxy Layer: once per request, before `Pick`, so the
+Balancer, the 503 answer and both listener stacks see it), then answers 503 (`proxy.NoAliveBackends(ctx, tcpPeer)`)
+when `Pick` returns nil, else hands the request, the TCP peer and the picked Backend's proxy
 client to `proxy.ClientRequestHandler.Serve` with the Attempt loop (ADR 0011),
 which returns the last Attempt: forward the first; only when it ended in a
 Connection failure (`EndedInConnectionFailure`, the success path's one extra
@@ -266,11 +268,35 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 `internal/proxy` handles the actual HTTP proxying, split in two:
 - The client request, once (`ClientRequestHandler`, `client_request.go`; one per process, built by `core.NewBalancer`
   from a `ClientRequestPreparation` (`custom_headers`, `server.host_header`, `ServesTLS`, the Trusted proxy list)
-  and the Middleware executor; belongs to no Backend): the Access log entry, the once-only
-  preparation (`prepareClientRequest`: hop-by-hop and Connection-nominated headers, trailers, `Host` mode, URI
+  and the Middleware executor; belongs to no Backend): the Client IP (`MakeClientIPTheRemoteAddress`, below), the Access log entry, the once-only
+  preparation (`prepareClientRequest(req, addresses)`: hop-by-hop and Connection-nominated headers, trailers, `Host` mode, URI
   credentials, `X-Forwarded-For`, the Forwarding headers, `$remote_addr`/`$time`/`$uuid`), `OnRequest` (after the
   first Attempt is prepared; a Short-circuit or error hands back its Trial request), `OnResponse`, the 502/504/500
   answer, the Streamed response hand-over, and the answered-request metrics under the last Attempt's Backend
+- The Client IP (ADR 0016): `ClientRequestHandler.MakeClientIPTheRemoteAddress(ctx) TCPPeer` (`TCPPeer{IP, IsTrustedProxy, IsNotTheClientIP}`) runs first in
+  `loadBalancer.Serve`. It decides trust by the TCP peer alone (`ctx.RemoteIP()`, unmapped; an empty list returns before
+  touching the address or a header, and a peer that is not trusted before the header: no allocation either way) and, for a
+  Trusted proxy, runs the walk `trustedproxy.List.ClientIP(tcpPeer, forwardedForLines)` (`pkg/trustedproxy/client_ip.go`,
+  pure) on `PeekAll("X-Forwarded-For")`: the request as it arrived, before hop-by-hop handling. The walk reads the lines
+  from the last to the first and each from the right (`cutRightmostEntry`; an empty or whitespace line is dropped as
+  `appendForwardedFor` drops it, by `bytes.TrimSpace`, while an entry is trimmed of spaces and tabs only, RFC 9110's optional
+  whitespace (`trimOptionalWhitespace`), so one set off by any other whitespace is not an address; no cap on entries): a Trusted proxy's address is passed over, the first entry that is not
+  one is the Client IP, the leftmost when all are, and an entry that is not an address (an empty element included) returns
+  the last address reached, the TCP peer at the right end. `addressOfEntry` is the one place that decides what an address is
+  (`cutBracketsAndPort`: `IPv4:port`, `[IPv6]`, `[IPv6]:port`; without brackets a port needs exactly one colon, so an
+  unbracketed IPv6 entry is read whole; brackets and a zone are IPv6's; the zone is sliced off before `netip.ParseAddr`,
+  which would intern client text in `unique`; the result is unmapped, as a peer is matched). A Client IP that differs from
+  the TCP peer becomes the request's remote address (`ctx.SetRemoteAddr(&net.TCPAddr{IP})`, no port; fasthttp clears the
+  override before a kept-alive connection's next request: on the fasthttp recheck list), so ip-hash, the Access log,
+  `$remote_addr` and a Middleware's `ctx.RemoteIP()` read it where they always did, rendered by `net.IP.String()` as a TCP
+  peer's is (one spelling per address); the ip-hash package and the Middleware contract did not change. The TCP peer is
+  handed on explicitly (`Serve(ctx, tcpPeer, ...)`, `NoAliveBackends(ctx, tcpPeer)`), never read back from ctx: it alone
+  decides trust, it is what `appendForwardedFor` appends, and `server.max_conns_per_ip` counts it (fasthttp, before a
+  request is read). `renderClientRequestAddresses(ctx, tcpPeer)` is the one place that writes the two addresses as strings
+  (`clientRequestAddresses`, for `Serve`, `prepareClientRequest` and `NoAliveBackends`): one string for both unless
+  `TCPPeer.IsNotTheClientIP`, so a Trusted proxy that is itself the Client IP allocates what any other peer does, and its
+  `accessLogTrustedProxy()` is the TCP peer's address only when that peer is a Trusted proxy. A chain that gave nothing writes
+  no Application log line and no metric
 - `Host` (ADR 0013): `prepareClientRequest` sets `req.UseHostHeader` (fasthttp writes the Host header, else the
   URI's host) when the client sent a `Host` under `server.host_header: client` (the default), or when a
   `custom_headers` key names `Host` (`customHeadersSetHost`); then `Host` is once per client request. Otherwise it is
@@ -287,9 +313,8 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   as the same, so an underscore `X_Forwarded_For` goes too), then `X-Forwarded-Proto` is set to the
   startup constant (`https` iff `config.Server.ServesTLS()`, never `ctx.IsTLS()`: the HTTP/2 adapter's ctx has no
   TLS conn) and `X-Forwarded-Host` to the client's Host header (skipped when empty). From a Trusted proxy
-  (`isTrustedProxy(ctx.RemoteIP())`, `pkg/trustedproxy`; an empty list returns before touching the address) they all
-  pass byte for byte and divisor sets each of its two only when no line of it has a value (`sentWithAValue`). The Client IP stays the TCP
-  peer (F7 changes that)
+  (`TCPPeer.IsTrustedProxy`, decided once in `MakeClientIPTheRemoteAddress`, `pkg/trustedproxy`) they all
+  pass byte for byte and divisor sets each of its two only when no line of it has a value (`sentWithAValue`)
 - One Attempt at one Backend (`Attempt`, `attempt.go`, through `IProxyClient.PrepareAttempt`/`ForwardAttempt`):
   count the request and consume its Request sequence number, set `$incremental` (and `Host` when per Attempt), forward, record the
   Score, count a failure by reason. `ForwardAttempts` (`core`'s Attempt loop) runs them; the first Attempt
@@ -318,9 +343,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   `Stat()`/`Metrics()` carry the entry's `url` as `Entry`; `ResolvedEntry()` is that `url` only for a Resolved entry's
   Backend (the Access log's `backend_entry`, the Pool's log lines), else empty
 - Removes hop-by-hop headers (Connection, Keep-Alive, etc.)
-- Appends the Client IP to `X-Forwarded-For` (a chain, not a Forwarding header)
+- Appends the TCP peer, never the Client IP, to `X-Forwarded-For` (a chain, not a Forwarding header; `appendForwardedFor`), whoever sent the chain: behind a Trusted proxy the Backend receives `client, proxy`
 - Forwards headers as the client sent them: no default `Content-Type` or `User-Agent`; URI userinfo becomes `Authorization: Basic` in `prepareClientRequest` (a client Authorization header wins)
-- Supports custom headers with special variables: `$remote_addr`, `$time`, `$uuid`, `$incremental`
+- Supports custom headers with special variables: `$remote_addr` (the Client IP), `$time`, `$uuid`, `$incremental`
 - Tracks metrics: total requests, average response time, last use time, Pending requests (an open stream counts until it ends) for `/stats`;
   for `/metrics` (ADR 0014), fixed arrays of atomics read by `ProxyClient.Metrics()`: status-code counts
   (`answered_requests.go`) and the duration histogram (`request_durations.go`), both fed once per client request
@@ -368,7 +393,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 - Weighted round-robin with a single Backend stays `w-round-robin` (its unset `weight` defaults to 1), so a Reload can cross one Backend in either direction
 - Under w-round-robin, a Backend `weight` above 1000 once divided by the gcd of every configured weight is a startup error naming the Backend's index (that bounds its slots under any Alive subset); other Balancers ignore `weight`, so it is not bounded there
 - w-round-robin gives each Alive Backend weight/gcd slots (gcd over the Alive weights), so every Join/Leave rebuilds every Backend's slots
-- `server.host_header` (`client` | `backend`, default `client`, `HostHeaderClient`/`HostHeaderBackend`; any other value is `ErrInvalidHostHeader`) and `server.trusted_proxies` (list of CIDRs or bare IPv4/IPv6 addresses, default empty = trusts nobody), both restart-only (ADR 0013). `prepareServer` parses the list into `Server.TrustedProxyList` (`yaml:"-"`, `trustedproxy.Parse`; `PlanReload` compares the strings): a CIDR with host bits set is masked, an IPv4-mapped entry matches as the IPv4 range it names, one wider than `::ffff:0:0/96` is `trustedproxy.ErrIPv4MappedEntryWiderThanTheMappedRange`; an empty string, hostname, port, brackets, zone, range or surrounding whitespace is a startup error naming the entry's index (`trustedproxy.ErrInvalidEntry`). `Server.ServesTLS()` (cert_file and key_file both set) decides `X-Forwarded-Proto` once at startup. The Helm chart and the Kubernetes example set neither key
+- `server.host_header` (`client` | `backend`, default `client`, `HostHeaderClient`/`HostHeaderBackend`; any other value is `ErrInvalidHostHeader`) and `server.trusted_proxies` (list of CIDRs or bare IPv4/IPv6 addresses, default empty = trusts nobody), both restart-only (ADR 0013). `prepareServer` parses the list into `Server.TrustedProxyList` (`yaml:"-"`, `trustedproxy.Parse`; `PlanReload` compares the strings): a CIDR with host bits set is masked, an IPv4-mapped entry matches as the IPv4 range it names, one wider than `::ffff:0:0/96` is `trustedproxy.ErrIPv4MappedEntryWiderThanTheMappedRange`; an empty string, hostname, port, brackets, zone, range or surrounding whitespace is a startup error naming the entry's index (`trustedproxy.ErrInvalidEntry`). `Server.ServesTLS()` (cert_file and key_file both set) decides `X-Forwarded-Proto` once at startup. The one list also decides whose `X-Forwarded-For` the Client IP is read from (ADR 0016: no key, second list or switch was added, and a Reload still rejects a changed list). The Helm chart and the Kubernetes example set neither key
 - `PlanReload(running, newYAML)` is the pure Reload classifier (ADR 0006): it
   parses and prepares the new config, rejects it as invalid
   (`ErrReloadInvalidConfig`) or for changed restart-only keys
@@ -398,7 +423,12 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   `request_seq` are the last Attempt's, `failed_backends` (`AccessLogEntry.FailedBackends`,
   omitted when empty, so a line without a Retry is unchanged) the earlier ones in Attempt order
   (`Attempt.earlierFailedAttempts`), all addresses; `backend_entry` (`AccessLogEntry.BackendEntry`) is written only
-  when the last Attempt's Backend came from a Resolved entry, so every other line is unchanged. The Application log gets one Info line per failed Attempt
+  when the last Attempt's Backend came from a Resolved entry, so every other line is unchanged; `client_ip` is the Client IP
+  (`ctx.RemoteIP()` after `MakeClientIPTheRemoteAddress`), and `trusted_proxy` (`AccessLogEntry.TrustedProxy`, right after `client_ip`) is the TCP
+  peer's address, written only when that peer is a Trusted proxy, on all three kinds of line (answered, Streamed at its end, the
+  no-Alive-Backend 503), so a line from any other peer is unchanged; `client_ip` equal to `trusted_proxy` is the only report of a
+  chain that gave nothing. `accessLogFieldCapacity` stays 11 although a line with every optional field has 12: a twelfth slot
+  moves every line's field slice up a size class. The Application log gets one Info line per failed Attempt
   (`logAttemptFailure`), the last one included, written in Attempt order once the last Attempt
   returns and before `OnResponse`, whatever `OnResponse` then does
 
@@ -417,7 +447,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   server has its own registry, gathered beside the default one (`go_*`, `process_*`, `promhttp_*`), so
   more than one Monitoring server runs in a test process. Every per-Backend series is labeled `address`, `entry`
   (the entry's `url`: `address` itself for an entry that is not resolved, empty on the no-Alive-Backend 503 series)
-  and `index`. Names and rules: ADR 0014 (`entry`: ADR 0015); the old-to-new table: `docs/observability.md`
+  and `index`. Names and rules: ADR 0014 (`entry`: ADR 0015); the old-to-new table: `docs/observability.md`.
+  Neither the Client IP nor the Trusted proxy is a label or a series, here or in `/stats` (ADR 0016): the Access log's
+  `client_ip` and `trusted_proxy` are their only report
 - `divisor_tls_certificate_expiry_timestamp_seconds` (ADR 0012): a `GaugeFunc` reading
   `ServedCertificate.NotAfter()` at scrape time, so it follows every Certificate reload; registered only
   when main hands `monitoring.Start` a non-nil `*certificate.ServedCertificate` (TLS on)
@@ -595,7 +627,7 @@ A new balancer is one package implementing `Join`/`Leave`/`Pick`/`PickUntried` p
 The Pool owns it: one Probe loop per process, stopped by closing a channel and drained on `Shutdown`. A Down Backend stays registered (and in `Stats()`) and Rejoins when a Probe succeeds, its pooled connections closed first (it may have restarted while Down).
 
 ### Consistent Hashing (IP-Hash)
-Uses `pkg/consistent` package implementing consistent hashing ring for stable IP-to-backend mapping.
+Uses `pkg/consistent` package implementing consistent hashing ring for stable IP-to-backend mapping. `Pick` and `PickUntried` hash `ctx.RemoteIP()`: the Client IP, which `MakeClientIPTheRemoteAddress` has already put there behind a Trusted proxy (ADR 0016), so a client reaches the same Backend directly or through a proxy and the Balancer never reads `X-Forwarded-For`.
 
 ### HTTP/2 Support
 When `server.http_version: http2`, divisor serves via `net/http` (its built-in HTTP/2 server, enabled through `http.Server.Protocols`) instead of fasthttp; `internal/proxy/nethttp_adapter.go` bridges each request into a synthetic `fasthttp.RequestCtx` (via `fasthttpadaptor.ConvertNetHTTPRequestToFastHTTPRequest`) so the balancer/proxy path stays shared. A Streamed response leaves that synthetic buffered write: `forwardStreamedBody` flushes the headers, then every write (`flushingWriter`), and any error ends in `panic(http.ErrAbortHandler)` so a cut stream never ends cleanly. TLS is mandatory on this path (no h2c). Backends always speak HTTP/1.1 over plain HTTP.
@@ -615,7 +647,8 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
   `ApplyReload` delays neither the next SIGHUP's Certificate reload nor `stopReloading`'s close of the certificate);
   `testcert.WritePair` writes a new pair to given paths
 - `internal/reload/reload_test.go` drives the Reloader against a temp config file with a recording Target and an observed zap logger; `watch_test.go` drives the config file watch through real file edits (in place, bursts, a ConfigMap `..data` swap — skipped where symlinks need privileges, e.g. Windows) with a short quiet period and a channel Target
-- Proxy behavior tested in `internal/proxy/proxy_test.go` through `testProxy` (a `ProxyClient` served by a `ClientRequestHandler` as the only Backend, one Attempt per request: `serveClientRequest`); `core/serve_test.go` drives `core.NewBalancer` + the real proxy client with recording `httptest` Backends, and `core/retry_test.go` the Retry through it (refused Backends are closed listeners, `refusedAddress`; a slowly refused Backend is `slowlyRefusedAt`, a black-holed one `blackHolingAt` in `dial_bound_test.go`; every listener stack and `server.streaming` value via `onEveryListenerStackAndStreamingValue` from `dead_connections_test.go`); Streamed responses in `streaming_test.go` and `access_log_test.go`, each test run on every listener stack (`onEveryListenerStack`: fasthttp, net/http HTTP/2, net/http HTTP/1.1) against `httptest` Backends that emit delayed frames (or flood a client that stops reading), asserting what reaches the client and what the Backend sees
+- Proxy behavior tested in `internal/proxy/proxy_test.go` through `testProxy` (a `ProxyClient` served by a `ClientRequestHandler` as the only Backend, one Attempt per request: `serveClientRequest`, which calls `MakeClientIPTheRemoteAddress` first as the load balancer does; `answerNoAliveBackends` does the same for the 503); `core/serve_test.go` drives `core.NewBalancer` + the real proxy client with recording `httptest` Backends, and `core/retry_test.go` the Retry through it (refused Backends are closed listeners, `refusedAddress`; a slowly refused Backend is `slowlyRefusedAt`, a black-holed one `blackHolingAt` in `dial_bound_test.go`; every listener stack and `server.streaming` value via `onEveryListenerStackAndStreamingValue` from `dead_connections_test.go`); Streamed responses in `streaming_test.go` and `access_log_test.go`, each test run on every listener stack (`onEveryListenerStack`: fasthttp, net/http HTTP/2, net/http HTTP/1.1) against `httptest` Backends that emit delayed frames (or flood a client that stops reading), asserting what reaches the client and what the Backend sees
+- The Client IP (ADR 0016) is tested at two seams. The walk: `pkg/trustedproxy/client_ip_test.go` (the table `TestClientIPIsReadFromATrustedProxysXForwardedFor` with `forwardedForLines(lines...)`, every accepted and malformed entry form, one spelling, no cap, no allocation). Through `core.NewBalancer` + the real proxy client on every listener stack and `server.streaming` value: `core/client_ip_test.go` (the test client connects from loopback, so `trustingTheLoopbackClient` makes it a Trusted proxy and `trustingThe10Network` or an empty list does not (`listsUnderWhichTheLoopbackClientIsNotATrustedProxy`), set by `withTrustedProxies`; `startDivisorTrusting` serves a config under a list behind a listener stack with the Access log observed; `newBalancerRecordingTheClientIP` serves one recording Backend that sees `$remote_addr` as `X-Client` and what a yaegi `OnRequest` read from `ctx.RemoteIP()`, and `startDivisorRecordingTheClientIP` puts it behind a listener stack; `getWithForwardedFor`, `getWithForwardedForOnAConnection` (reports httptrace `Reused`), `loggedClientIPs`, `newEventStreamBackend`, `requestFromATrustedProxy` (a synthetic ctx: Go's HTTP/2 client refuses a `Connection` request header), `newIPHashBalancer`, `backendsServingEachChainClient`): `client_ip`, `$remote_addr`, the chain the Backend receives, the 503 and the Streamed lines, no header but `X-Forwarded-For` naming the Client IP, ip-hash spreading chain clients as direct ones and Retrying at the ring's next owner, and `TestEachRequestOfAKeptAliveConnectionGetsTheClientIPOfItsOwnXForwardedFor`, the test that fails if fasthttp's remote address override outlives its request; `TestMaxConnsPerIPStillCountsTheTCPPeerBehindATrustedProxy` reads the over-the-limit 429 off a bare connection (fasthttp answers before reading a request, which net/http's client takes for an unsolicited response). `core/client_ip_entry_forms_test.go` sends the entry forms and spellings through the same seam. `core/trusted_proxy_access_log_test.go` covers `trusted_proxy` on every kind of line (`kindsOfAccessLogLine`, `fieldNamesOf`, `onlyAccessLogLine`, `forbiddingMiddleware`) and its cost (`allocationsTheAccessLogCostsARequest` with `lineDroppingCore`: an enabled Access log whose core takes no line, so zap's pooled encoder, unstable under `-race`, is never reached; `TestARequestFromATrustedProxyThatIsItselfTheClientIPAllocatesWhatOneFromAnyOtherPeerDoes` compares absolute counts, Access log on and off); `pkg/logger/access_test.go` pins the field's place, and `pkg/logger/access_docs_test.go` (`TestObservabilityGuideDocumentsEveryAccessLogField`) that `docs/observability.md` lists exactly the fields a full line has. `TestReadingTheClientIPAllocatesNothingUnlessTheTCPPeerIsATrustedProxy` (`internal/proxy/forwarding_test.go`) guards the default path
 - `/metrics` is tested as requests in, scraped text out: `internal/monitoring/scraped_divisor_test.go`'s `startScrapedDivisor` runs `core.NewBalancer` + the real proxy client on a listener stack (`onEveryListenerStack`) with the Monitoring server, and tests assert parsed series (`requests_total_test.go`, `request_duration_test.go`, `backend_failures_total_test.go`, `prometheus_test.go`; `certificate_expiry_test.go` swaps the pair on the net/http HTTP/2 stack and checks the gauge is absent on plain fasthttp)
 - `internal/server/graceful_shutdown_test.go` guards the Graceful shutdown guarantee through the real proxy path (`core.NewBalancer` + `proxy.NewProxyClient` in front of an `httptest` Backend that records the requests it served): keep-alive POST clients and a few shutdowns on every listener stack (fasthttp plain and over TLS; net/http with HTTP/1.1 and HTTP/2 clients), and no served request may go unanswered; the same for pipelining clients on the fasthttp stacks. Statistical, not deterministic: red on fasthttp v1.77.0 (before its idle-claim fix) on nearly every run
 - The benchmark module (`benchmark/`, its own Go module) runs its unit tests with `-race` and its own golangci-lint step in the Test and Linter workflows. The "Benchmark smoke" PR check (`.github/workflows/benchmark-smoke.yml`, wired into `pr.yml` like the Release dry-run: a detect job runs it only when `benchmark/`, `.github/workflows/benchmark*.yml`, or the release image inputs it rebuilds — `Dockerfile`, `main.go`, `.goreleaser.yaml` — changed) builds the PR's divisor and runs `release-benchmark --smoke`: every Contender must be ready, answer only 2xx, spread evenly over the 4 Benchmark backends, forward `X-Forwarded-For` and keep its Backend connections alive (`benchmark/equivalentsetup`), else the job fails naming the Contender and the check
@@ -667,6 +700,12 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
   `server.trusted_proxies`; published ports hand divisor a peer inside it, which the test checks
   first) the client's pass through and a missing `X-Forwarded-Proto` is divisor's `http`;
   `ScenarioSpec.HostHeader: backend` sends the Echo backend its own address as `Host`;
+  the Client IP — `client_ip_test.go` (`TestIPHashBehindATrustedProxyBalancesByTheClientIP`): ip-hash over three
+  Echo backends behind a Trusted proxy (`TrustTheScenarioNetwork`, the peer taken from
+  `requireThePeerDivisorSeesInTheScenarioNetwork`); 24 clients, each named in its requests' `X-Forwarded-For`, spread
+  over the Echo backends and each stays on one, the echoed chain is the client then the address divisor saw, the
+  Access log line (`accessLogLinesOfEveryRequest`) has the client as `client_ip` and that address as `trusted_proxy`,
+  and without a chain the two are equal;
   the Certificate reload — `certificate_reload_test.go` replaces the pair inside the container with
   a second one from the Scenario's CA (`certBundle.issueServerCertificate`) and sends SIGHUP: a fresh
   TLS client (no session to resume) is handed the new certificate and proxied, and

@@ -120,7 +120,7 @@ func newTestProxyWithPreparation(backend *config.Backend, preparation ClientRequ
 }
 
 func (p *testProxy) serveClientRequest(ctx *fasthttp.RequestCtx) error {
-	return p.clientRequests.Serve(ctx, p.ProxyClient, forwardOneAttempt)
+	return p.clientRequests.Serve(ctx, p.clientRequests.MakeClientIPTheRemoteAddress(ctx), p.ProxyClient, forwardOneAttempt)
 }
 
 func forwardOneAttempt(attempt *Attempt) *Attempt {

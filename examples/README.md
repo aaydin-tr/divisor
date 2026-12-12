@@ -70,11 +70,18 @@ This directory contains example configurations for different use cases and deplo
 
 Read these limits before choosing `ip-hash` or `least-response-time`:
 
-- **`ip-hash`** picks the Backend by the Client IP, the address the TCP
-  connection comes from, never `X-Forwarded-For`. Every client behind one NAT,
-  proxy or load balancer in front of divisor (a Kubernetes Service that does
-  not preserve the client address, for example) shares that address, so all
-  of them go to one Backend. Affinity also lasts only while the set of Alive
+- **`ip-hash`** picks the Backend by the Client IP: the address the TCP
+  connection comes from, or, when that address is a trusted proxy (a load
+  balancer, Ingress controller or CDN in front of divisor that
+  `server.trusted_proxies` lists), the client's address read from the
+  `X-Forwarded-For` header that proxy sent. An `X-Forwarded-For` from any
+  other address is never used. So list the proxy divisor runs behind (see
+  [The Client IP behind a trusted proxy](../docs/configuration.md#the-client-ip-behind-a-trusted-proxy)),
+  or every client shares the proxy's address and goes to one Backend. Clients
+  behind one NAT still share an address, and so do clients behind a load
+  balancer that passes TCP through without that header (a Kubernetes Service
+  that does not preserve the client address, for example): all of them go to
+  one Backend. Affinity also lasts only while the set of Alive
   Backends stays the same: a Backend that goes Down hands its clients to the
   others until it is Alive again, and a Backend added to the config takes a
   share of the clients. Keep session state somewhere every Backend can read

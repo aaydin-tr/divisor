@@ -169,7 +169,7 @@ func TestAccessLogRecordsThePathAsTheClientSentIt(t *testing.T) {
 	})
 
 	t.Run("no Alive Backends", func(t *testing.T) {
-		onEveryListenerStackServing(t, NoAliveBackends, func(t *testing.T, f frontend) {
+		onEveryListenerStackServing(t, answerNoAliveBackends, func(t *testing.T, f frontend) {
 			observed := observeAccessLog(t)
 			f.url += rawRequestTarget
 
@@ -206,10 +206,15 @@ func TestAccessLogDoesNotBufferAStreamedBody(t *testing.T) {
 	assert.True(t, ctx.Response.IsBodyStream(), "emitting the Access log must not consume the body stream")
 }
 
+// answerNoAliveBackends answers as the load balancer does when its Balancer picks nothing.
+func answerNoAliveBackends(ctx *fasthttp.RequestCtx) {
+	NoAliveBackends(ctx, NewClientRequestHandler(ClientRequestPreparation{}, nil).MakeClientIPTheRemoteAddress(ctx))
+}
+
 func TestAccessLogOnZeroAliveBackends(t *testing.T) {
 	observed := observeAccessLog(t)
 	ctx := accessLogRequestCtx("GET", "/during-outage")
-	NoAliveBackends(ctx)
+	answerNoAliveBackends(ctx)
 
 	fields := singleAccessLogEntry(t, observed)
 	assert.Equal(t, int64(fasthttp.StatusServiceUnavailable), fields["status"])
@@ -403,7 +408,7 @@ func onEveryListenerStackRetrying(t *testing.T, backends func(t *testing.T) (fir
 			firstBackend, retryBackends := backends(t)
 			clientRequests := NewClientRequestHandler(ClientRequestPreparation{}, nil)
 			serve := func(ctx *fasthttp.RequestCtx) {
-				_ = clientRequests.Serve(ctx, firstBackend, forwardRetryingAt(0, retryBackends...))
+				_ = clientRequests.Serve(ctx, clientRequests.MakeClientIPTheRemoteAddress(ctx), firstBackend, forwardRetryingAt(0, retryBackends...))
 			}
 			test(t, stack.startFrontendServing(t, serve, noWriteTimeout))
 		})

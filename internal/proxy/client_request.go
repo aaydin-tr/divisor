@@ -33,7 +33,8 @@ type ClientRequestPreparation struct {
 	SendBackendAddressAsHost bool
 	// ServesTLS is divisor started with a certificate: X-Forwarded-Proto is https, else http, whatever the connection.
 	ServesTLS bool
-	// TrustedProxies is server.trusted_proxies: a request from one keeps the Forwarding headers it carries.
+	// TrustedProxies is server.trusted_proxies: a request from one keeps the Forwarding headers it carries, and its
+	// X-Forwarded-For names the Client IP.
 	TrustedProxies trustedproxy.List
 }
 
@@ -68,13 +69,70 @@ type clientRequestState struct {
 	firstAttempt      Attempt
 }
 
-// Serve answers ctx, starting with an Attempt at firstBackend; it returns the error the request ended with.
-func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, firstBackend IProxyClient, forwardAttempts ForwardAttempts) error {
+// TCPPeer is the address a client request's connection came from, and whether server.trusted_proxies lists it.
+type TCPPeer struct {
+	IP             net.IP
+	IsTrustedProxy bool
+	// IsNotTheClientIP is true only when a Trusted proxy's X-Forwarded-For named another address as the Client IP.
+	IsNotTheClientIP bool
+}
+
+// MakeClientIPTheRemoteAddress has to run before anything reads a client request's remote address, the Balancer
+// first. It returns the TCP peer, which ctx no longer tells once a Trusted proxy's chain named the Client IP (ADR 0016).
+func (c *ClientRequestHandler) MakeClientIPTheRemoteAddress(ctx *fasthttp.RequestCtx) TCPPeer {
+	tcpPeer := TCPPeer{IP: ctx.RemoteIP()}
+	if c.preparation.TrustedProxies.IsEmpty() {
+		return tcpPeer
+	}
+	tcpPeerAddress, _ := netip.AddrFromSlice(tcpPeer.IP)
+	tcpPeerAddress = tcpPeerAddress.Unmap()
+	tcpPeer.IsTrustedProxy = c.preparation.TrustedProxies.Contains(tcpPeerAddress)
+	if !tcpPeer.IsTrustedProxy {
+		return tcpPeer
+	}
+	forwardedForAsItArrived := ctx.Request.Header.PeekAll(helper.B2S(XForwardedFor))
+	clientIP := c.preparation.TrustedProxies.ClientIP(tcpPeerAddress, forwardedForAsItArrived)
+	tcpPeer.IsNotTheClientIP = clientIP != tcpPeerAddress
+	if tcpPeer.IsNotTheClientIP {
+		// Holds for this request only: fasthttp clears it before a kept-alive connection's next one.
+		ctx.SetRemoteAddr(&net.TCPAddr{IP: clientIP.AsSlice()})
+	}
+	return tcpPeer
+}
+
+// clientRequestAddresses are a client request's Client IP and TCP peer as divisor writes them: one string for both
+// unless the TCP peer is not the Client IP.
+type clientRequestAddresses struct {
+	clientIP              string
+	tcpPeer               string
+	tcpPeerIsTrustedProxy bool
+}
+
+// renderClientRequestAddresses reads the Client IP where MakeClientIPTheRemoteAddress left it: ctx's remote address.
+func renderClientRequestAddresses(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer) clientRequestAddresses {
+	addresses := clientRequestAddresses{clientIP: ctx.RemoteIP().String(), tcpPeerIsTrustedProxy: tcpPeer.IsTrustedProxy}
+	addresses.tcpPeer = addresses.clientIP
+	if tcpPeer.IsNotTheClientIP {
+		addresses.tcpPeer = tcpPeer.IP.String()
+	}
+	return addresses
+}
+
+// accessLogTrustedProxy is the Access log's trusted_proxy: empty, so not written, unless the TCP peer is a Trusted proxy.
+func (a clientRequestAddresses) accessLogTrustedProxy() string {
+	if a.tcpPeerIsTrustedProxy {
+		return a.tcpPeer
+	}
+	return ""
+}
+
+// Serve answers ctx, which came from tcpPeer, starting with an Attempt at firstBackend; it returns the error the
+// request ended with.
+func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer, firstBackend IProxyClient, forwardAttempts ForwardAttempts) error {
 	startedAt := time.Now()
 	req := &ctx.Request
 	res := &ctx.Response
-	peer := ctx.RemoteIP()
-	clientIP := helper.S2B(peer.String())
+	addresses := renderClientRequestAddresses(ctx, tcpPeer)
 	state := &clientRequestState{middlewareContext: middleware.Context{RequestCtx: ctx}}
 
 	shortCircuited := false
@@ -83,13 +141,14 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, firstBackend IPro
 		// Copied out of ctx now: a Middleware may rewrite them, and a Streamed
 		// response's line may be written after fasthttp has reused ctx.
 		accessLog = &logger.AccessLogEntry{
-			ClientIP: helper.B2S(clientIP),
-			Method:   string(ctx.Method()),
-			Path:     string(ctx.URI().PathOriginal()),
+			ClientIP:     addresses.clientIP,
+			TrustedProxy: addresses.accessLogTrustedProxy(),
+			Method:       string(ctx.Method()),
+			Path:         string(ctx.URI().PathOriginal()),
 		}
 	}
 
-	c.prepareClientRequest(req, clientIP, c.isTrustedProxy(peer))
+	c.prepareClientRequest(req, addresses)
 	// OnRequest runs on a prepared Attempt: under host_header: backend, it sees that Backend as Host.
 	state.firstAttempt = prepareAttempt(firstBackend, req, res)
 	lastAttempt := &state.firstAttempt
@@ -194,7 +253,7 @@ func backendAddresses(attempts []*Attempt) []string {
 }
 
 // prepareClientRequest is the preparation a client request gets once, whatever its Attempts.
-func (c *ClientRequestHandler) prepareClientRequest(req *fasthttp.Request, clientIP []byte, peerIsTrustedProxy bool) {
+func (c *ClientRequestHandler) prepareClientRequest(req *fasthttp.Request, addresses clientRequestAddresses) {
 	// Nominated headers go first: a client nominating Host or X-Forwarded-For
 	// only deletes its own values, and divisor's are set after.
 	delConnectionNominated(&req.Header)
@@ -212,18 +271,9 @@ func (c *ClientRequestHandler) prepareClientRequest(req *fasthttp.Request, clien
 	// Otherwise fasthttp writes application/octet-stream for a request the
 	// client sent without a Content-Type.
 	req.Header.SetNoDefaultContentType(true)
-	appendForwardedFor(req, clientIP)
-	c.setForwardingHeaders(req, peerIsTrustedProxy)
-	c.setClientRequestCustomHeaders(req, clientIP)
-}
-
-// isTrustedProxy decides trust by the TCP peer alone, never by a header.
-func (c *ClientRequestHandler) isTrustedProxy(peer net.IP) bool {
-	if c.preparation.TrustedProxies.IsEmpty() {
-		return false
-	}
-	peerAddress, _ := netip.AddrFromSlice(peer)
-	return c.preparation.TrustedProxies.Contains(peerAddress)
+	appendForwardedFor(req, helper.S2B(addresses.tcpPeer))
+	c.setForwardingHeaders(req, addresses.tcpPeerIsTrustedProxy)
+	c.setClientRequestCustomHeaders(req, helper.S2B(addresses.clientIP))
 }
 
 // setForwardingHeaders first deletes every Forwarding header a peer that is not a Trusted proxy sent. It then sets

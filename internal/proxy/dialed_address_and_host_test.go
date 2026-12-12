@@ -103,7 +103,7 @@ func TestARetrySendsTheHostOfTheBackendItGoesToWhateverAddressesWereDialed(t *te
 
 			ctx := accessLogRequestCtx("GET", "http://app.example/")
 			clientRequests := NewClientRequestHandler(preparation, createTestExecutor(test.onRequest))
-			require.NoError(t, clientRequests.Serve(ctx, refused, forwardRetryingAt(0, answering)))
+			require.NoError(t, clientRequests.Serve(ctx, clientRequests.MakeClientIPTheRemoteAddress(ctx), refused, forwardRetryingAt(0, answering)))
 
 			require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
 			assert.Equal(t, test.expectedHost, receivedWithin(t, receivedRequests).host)
