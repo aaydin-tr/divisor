@@ -87,11 +87,15 @@ fasthttp sending an idempotent request (GET, HEAD, PUT, QUERY) again to the same
 _Avoid_: resend, re-send, try, retry (a Retry goes to another Backend)
 
 **Client IP**:
-The address of the TCP peer that opened the connection to divisor. It is what `X-Forwarded-For` is appended with, what `$remote_addr` carries, and what ip-hash hashes. Divisor never reads a client-sent `X-Forwarded-For` to decide it: behind another proxy, the Client IP is that proxy.
+The address divisor takes as the client's: the TCP peer, unless that is a Trusted proxy, in which case the rightmost entry of the `X-Forwarded-For` chain it sent that is not a Trusted proxy's address. When every entry is a Trusted proxy's address it is the leftmost one, an entry that is not an address ends the search at the last address before it, and without a chain it is the TCP peer. It is written one way per address, as a TCP peer's is. It is what ip-hash hashes, what the Access log's `client_ip` and `$remote_addr` carry, and what a Middleware reads from `ctx.RemoteIP()`. An `X-Forwarded-For` from any other peer never decides it, and with `server.trusted_proxies` empty, the default, it is always the TCP peer.
 _Avoid_: real IP, remote address, origin IP
 
+**TCP peer**:
+The address the connection to divisor comes from. It alone decides whether the sender is a Trusted proxy, it is what divisor appends to `X-Forwarded-For`, and it is what `server.max_conns_per_ip` counts. It is the Client IP too, except behind a Trusted proxy.
+_Avoid_: remote address, connection IP, peer IP
+
 **Trusted proxy**:
-A TCP peer whose address is in `server.trusted_proxies`. Divisor passes on the Forwarding headers it sends instead of replacing them. With the list empty, the default, no peer is one: divisor is the first proxy the client reaches.
+A TCP peer whose address is in `server.trusted_proxies`. Divisor passes on the Forwarding headers it sends instead of replacing them, and reads the Client IP from its `X-Forwarded-For`. With the list empty, the default, no peer is one: divisor is the first proxy the client reaches.
 _Avoid_: upstream proxy, edge proxy, front proxy
 
 **Forwarding headers**:
@@ -119,7 +123,7 @@ The position of an Attempt among all Attempts divisor has routed to one Backend 
 _Avoid_: incremental counter, request counter, request ID
 
 **Access log**:
-One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend of its last Attempt (the one that served it, failed last, or that a Middleware short-circuited) and that Attempt's Request sequence number, the Backend's entry when it is a Resolved entry (`backend_entry`), the Backends whose Attempts failed before it in Attempt order (`failed_backends`, only when the request was Retried), duration (every Attempt included), and bytes out. Still one line per request however many Attempts it took. A Streamed response's line is written when its stream ends, so it covers the whole stream. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
+One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, the Trusted proxy it came through when the TCP peer is one (`trusted_proxy`), method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend of its last Attempt (the one that served it, failed last, or that a Middleware short-circuited) and that Attempt's Request sequence number, the Backend's entry when it is a Resolved entry (`backend_entry`), the Backends whose Attempts failed before it in Attempt order (`failed_backends`, only when the request was Retried), duration (every Attempt included), and bytes out. Still one line per request however many Attempts it took. A Streamed response's line is written when its stream ends, so it covers the whole stream. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
 _Avoid_: request log, traffic log
 
 **Application log**:

@@ -2,7 +2,9 @@
 # Use Case: Client affinity - each client IP routes to one backend while the
 # set of healthy backends stays the same. A client loses state kept on its
 # backend when that backend goes down; see "Choosing the Right Algorithm" in
-# examples/README.md
+# examples/README.md. Behind a load balancer or Ingress controller, list it in
+# server.trusted_proxies, or every client is hashed by that proxy's address
+# (docs/configuration.md#the-client-ip-behind-a-trusted-proxy)
 
 type: ip-hash
 port: 8000

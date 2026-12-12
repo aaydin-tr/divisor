@@ -30,4 +30,4 @@ Before this, a Backend behind divisor's TLS could not tell the request was HTTPS
 - A Middleware that read the picked Backend from `Host` no longer can; the contract offers no other source yet.
 - An app with a host allow-list accepts proxied requests but still rejects the Probe, unless its health path is exempt.
 - A list that is too wide (`0.0.0.0/0`) hands the Forwarding headers back to every client.
-- The Client IP is still the TCP peer: setting `trusted_proxies` does not change it until the Client IP learns to read `X-Forwarded-For` from a Trusted proxy, which is its own decision.
+- The Client IP is still the TCP peer: setting `trusted_proxies` does not change it until the Client IP learns to read `X-Forwarded-For` from a Trusted proxy, which is its own decision. (Amended 2026-12-12, ADR 0016: it now does, by the same list.)

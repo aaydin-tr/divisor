@@ -190,17 +190,19 @@ itself, replacing what the proxy sent, unless the proxy is a
 **trusted proxy**: one whose address is in `server.trusted_proxies`. Until
 you list it, every Backend receives `X-Forwarded-Proto: http`, also for a
 client that used HTTPS, and an app that redirects plain HTTP to HTTPS answers
-every request with a redirect to HTTPS. See
-[Forwarding](../configuration.md#forwarding).
+every request with a redirect to HTTPS. Divisor also takes the proxy for the
+client until then: every request has the proxy's address as its Client IP,
+the address the Access log writes as `client_ip` and the `ip-hash` Balancer
+picks a Backend by. See [Forwarding](../configuration.md#forwarding).
 
 List the addresses the proxy's connections come from. To see them, turn on
 the Access log (`logging.access_log: true`), send a request through the proxy,
-and read `client_ip` in a divisor pod's log line: it is the address the
-connection came from. For an Ingress controller that is a controller pod's
-address, from the cluster's pod network, and it changes whenever the pod is
-replaced, so list the range the controller's pods get their addresses from
-(`kubectl get pods -o wide` in the controller's namespace shows them). With
-the chart:
+and read `client_ip` in a divisor pod's log line: while the proxy is not
+listed, it is the address the connection came from. For an Ingress controller
+that is a controller pod's address, from the cluster's pod network, and it
+changes whenever the pod is replaced, so list the range the controller's pods
+get their addresses from (`kubectl get pods -o wide` in the controller's
+namespace shows them). With the chart:
 
 ```yaml
 config:
@@ -209,17 +211,37 @@ config:
       - 10.244.0.0/16 # the pod network; replace with your cluster's
 ```
 
+Once the proxy is listed, the same log line reads differently: `client_ip`
+is the client's address, and a new field, `trusted_proxy`, has the address
+the connection came from. So to check the list later, read `trusted_proxy`:
+a line without it came from an address the list does not cover, and that
+address is its `client_ip`.
+
+```json
+{"time":"2026-12-12T10:15:02.118Z","client_ip":"203.0.113.9","trusted_proxy":"10.244.1.17","method":"GET","path":"/","status":200,"backend":"10.244.2.8:8080","request_seq":3,"backend_entry":"app:8080","duration_ms":0.512,"bytes_out":198}
+```
+
+Divisor reads the client's address from the `X-Forwarded-For` header the
+trusted proxy sent: the rightmost address in it that is not a trusted
+proxy's. The Access log's `client_ip`, `$remote_addr` and the `ip-hash`
+Balancer all use it, so behind an Ingress controller `ip-hash` spreads clients
+by their own addresses. Divisor can only read what the proxy wrote: a
+`client_ip` that is a node's or a cloud load balancer's address means the
+proxy itself did not see the client. The rules, and the proxy setups that
+need care, are in
+[The Client IP behind a trusted proxy](../configuration.md#the-client-ip-behind-a-trusted-proxy).
+
 Every address in the list may set the forwarding headers (every
 `X-Forwarded-*` header but `X-Forwarded-For`, plus `Forwarded`,
-`Front-End-Https` and `X-Url-Scheme`), so a pod-network
-range lets every pod in the cluster set them too. Keep the range as narrow as
-your setup allows, and never list the networks your clients come from.
+`Front-End-Https` and `X-Url-Scheme`) and, with `X-Forwarded-For`, name the
+client its requests come from, so a pod-network range lets every pod in the
+cluster do both. Keep the range as narrow as your setup allows, and never
+list the networks your clients come from.
 
-Behind the proxy, divisor's Client IP is the proxy's address: the Access log's
-`client_ip`, `$remote_addr` and the `ip-hash` Balancer see the proxy, not the
-client, also with `trusted_proxies` set. A load balancer that passes TCP
-connections through without reading them (a network load balancer, no TLS
-termination) sets no headers: leave `trusted_proxies` empty for it.
+A load balancer that passes TCP connections through without reading them (a
+network load balancer, no TLS termination) sets no headers, so the Client IP
+stays the address its connections come from: leave `trusted_proxies` empty
+for it.
 
 ## Probes
 

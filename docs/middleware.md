@@ -120,7 +120,8 @@ more entries, including `file` Middlewares and a disabled one.
 
 Runs once per request, before the Backend is asked. The Backend is already
 picked, and `ctx.Request` is the request as divisor will forward it:
-hop-by-hop headers removed, the Client IP appended to `X-Forwarded-For`,
+hop-by-hop headers removed, the address the connection came from appended to
+`X-Forwarded-For`,
 `X-Forwarded-Proto` and `X-Forwarded-Host` set (see
 [Forwarding](configuration.md#forwarding)), `custom_headers` applied. The
 request body is complete (`ctx.Request.Body()`): requests are buffered, never
@@ -147,6 +148,20 @@ For a Backend of a `resolve: true` entry, the Backend's address in `Host`, here
 and in the rest of this page, is the entry's `host:port` (`app:8080`), not the
 IP address divisor connects to: see
 [Backends from DNS](configuration.md#backends-from-dns).
+
+`ctx.RemoteIP()` and `ctx.RemoteAddr()` return the Client IP, in both hooks:
+the address divisor takes as the client's, the one the Access log writes as
+`client_ip`. It is the address the connection came from, unless that address
+is a trusted proxy, a proxy in front of divisor that
+`server.trusted_proxies` lists: then it is the client's address, which
+divisor read from the `X-Forwarded-For` header the proxy sent (see
+[The Client IP behind a trusted proxy](configuration.md#the-client-ip-behind-a-trusted-proxy)).
+An allow-list or a rate limit keyed on `ctx.RemoteIP()` therefore works
+behind such a proxy as it is. A Client IP read from that header has no
+meaningful port: `ctx.RemoteAddr()` reports port `0` with it. The address the
+connection came from is still in the request: it is the last entry of
+`X-Forwarded-For` as `OnRequest` sees it, unless `custom_headers` sets
+`X-Forwarded-For`, which replaces that chain with the custom header's value.
 
 ### `OnResponse(ctx, err)`
 

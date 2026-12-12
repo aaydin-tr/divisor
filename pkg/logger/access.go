@@ -25,15 +25,18 @@ func loadAccessLogger() *zap.Logger {
 
 const accessLogTimeLayout = "2006-01-02T15:04:05.000Z07:00"
 
-// One slot per possible field: client_ip, method, path, status, backend,
-// request_seq, backend_entry, failed_backends, duration_ms, bytes_out, short_circuit.
-const accessLogFieldCapacity = 11
+const fieldCountOfALineWithEveryOptionalField = 12
+
+// One slot fewer than such a line needs, so only it grows its fields: a twelfth slot puts every line's fields in the
+// next allocation size class, 128 bytes more.
+const accessLogFieldCapacity = fieldCountOfALineWithEveryOptionalField - 1
 
 // AccessLogEntry is one answered request. An empty Backend (the zero-Alive 503) omits backend and request_seq;
-// Backend is the last Attempt's, FailedBackends the earlier Attempts' in order (omitted when empty). BackendEntry,
-// omitted when empty, is the Resolved entry Backend came from.
+// Backend is the last Attempt's, FailedBackends the earlier Attempts' in order, BackendEntry the Resolved entry Backend
+// came from, TrustedProxy the TCP peer's address when it is a Trusted proxy: each omitted when empty.
 type AccessLogEntry struct {
 	ClientIP        string
+	TrustedProxy    string
 	Method          string
 	Path            string
 	Status          int
@@ -83,8 +86,11 @@ func AccessLogEnabled() bool {
 
 func LogAccess(entry *AccessLogEntry) {
 	fields := make([]zap.Field, 0, accessLogFieldCapacity)
+	fields = append(fields, zap.String("client_ip", entry.ClientIP))
+	if entry.TrustedProxy != "" {
+		fields = append(fields, zap.String("trusted_proxy", entry.TrustedProxy))
+	}
 	fields = append(fields,
-		zap.String("client_ip", entry.ClientIP),
 		zap.String("method", entry.Method),
 		zap.String("path", entry.Path),
 		zap.Int("status", entry.Status),

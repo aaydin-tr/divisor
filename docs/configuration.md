@@ -216,7 +216,7 @@ no effect under `http_version: http2`.
 | `server.disable_keepalive` | bool | `false` | 0.3.0 | no | Close each client connection after its first response |
 | `server.disable_response_batching` | bool | `false` | 1.1.0 | no | Turn off response batching. Divisor batches only when Go runs it on 2 CPUs or fewer (`GOMAXPROCS` of 2 or less): on a machine or CPU set (`docker run --cpuset-cpus`) with 2 CPUs or fewer, under a CPU limit of 2 or less such as Kubernetes `limits.cpu: 1` (Go rounds a limit under 2 up to 2), or with the environment variable `GOMAXPROCS` set to 2 or less. It then lets the other ready requests run before it writes each response, so the responses go out together: measured to raise the requests per second it serves and lower latency under load, whether one client holds many connections or many clients hold one each, with no measured cost for a single client. On 3 CPUs or more divisor never batches, so this key changes nothing there. HTTP/1.1 path only |
 | `server.disable_retry` | bool | `false` | 1.2.0 | no | `true` turns off the [Retry](#retry): a request whose Backend divisor cannot connect to gets `502` at once instead of going to another Alive Backend. Changing it needs a restart |
-| `server.max_conns_per_ip` | int | unlimited | 1.0.0 | no | Max concurrent connections per Client IP. HTTP/1.1 path only. `0` or negative means unlimited |
+| `server.max_conns_per_ip` | int | unlimited | 1.0.0 | no | Max concurrent connections from one address. It counts the address a connection comes from, before any request is read, so behind a proxy it limits the proxy, not its clients (see [The Client IP behind a trusted proxy](#the-client-ip-behind-a-trusted-proxy)). HTTP/1.1 path only. `0` or negative means unlimited |
 | `server.max_requests_per_conn` | int | unlimited | 1.0.0 | no | Max requests served on one keep-alive connection before it is closed. HTTP/1.1 path only. `0` or negative means unlimited |
 | `server.read_buffer_size` | int | `4096` | 1.0.0 | no | Per-connection read buffer in bytes; it bounds the request header size, so raise it for large cookies or JWTs. HTTP/1.1 path only. `0` or negative means the default |
 | `server.write_buffer_size` | int | `4096` | 1.0.0 | no | Per-connection write buffer in bytes. HTTP/1.1 path only. `0` or negative means the default |
@@ -273,7 +273,7 @@ its own address. `server.host_header: backend` brings the old `Host` back.
 | Key | Type | Default | Since | Reload | Description |
 | --- | --- | --- | --- | --- | --- |
 | `server.host_header` | string | `client` | 1.2.0 | no | The `Host` a Backend receives: `client` forwards the `Host` the client sent, its port included (on HTTP/2, the client's `:authority`); `backend` replaces it with the Backend's address, as divisor 1.0 and 1.1 did. A request that arrives without a `Host` (HTTP/1.0) gets the Backend's address under both. Health checks always send the Backend's address. For a Backend of a `resolve: true` entry, the Backend's address here is the entry's `host:port`, not its IP address. Any other value is a startup error |
-| `server.trusted_proxies` | list of strings | `[]` (trusts nobody) | 1.2.0 | no | The trusted proxies: the addresses of the proxies in front of divisor, as CIDRs (`10.0.0.0/8`, `fd00::/8`) or bare IPv4/IPv6 addresses (one address). A request whose connection comes from one of them keeps the forwarding headers it carries (every `X-Forwarded-*` header but `X-Forwarded-For`, plus `Forwarded`, `Front-End-Https` and `X-Url-Scheme`); divisor sets `X-Forwarded-Proto` or `X-Forwarded-Host` only where it sent none with a value. From any other address divisor removes them all and sets its own two. An entry that does not parse is a startup error naming its index |
+| `server.trusted_proxies` | list of strings | `[]` (trusts nobody) | 1.2.0 | no | The trusted proxies: the addresses of the proxies in front of divisor, as CIDRs (`10.0.0.0/8`, `fd00::/8`) or bare IPv4/IPv6 addresses (one address). A request whose connection comes from one of them keeps the forwarding headers it carries (every `X-Forwarded-*` header but `X-Forwarded-For`, plus `Forwarded`, `Front-End-Https` and `X-Url-Scheme`); divisor sets `X-Forwarded-Proto` or `X-Forwarded-Host` only where it sent none with a value. Divisor also reads the client's address for such a request from the `X-Forwarded-For` header it carries, instead of taking the proxy for the client (see [The Client IP behind a trusted proxy](#the-client-ip-behind-a-trusted-proxy)). From any other address divisor removes the forwarding headers, sets its own two, and takes the address the connection comes from as the client's. An entry that does not parse is a startup error naming its index |
 
 ### What a Backend receives
 
@@ -306,7 +306,8 @@ its own address. `server.host_header: backend` brings the old `Host` back.
   make a Backend believe a plain request was HTTPS, or put its own hostname in
   the links and redirects the Backend builds. A trusted proxy's are kept: see
   below.
-- **`X-Forwarded-For`**: the Client IP appended to the chain, as before; see
+- **`X-Forwarded-For`**: the chain the request carried, with the address its
+  connection came from appended, as before; see
   [Custom headers](#custom-headers).
 
 [Custom headers](#custom-headers) have the last word: one named like any of
@@ -340,6 +341,10 @@ For a request whose connection comes from a trusted proxy:
   sends only `Forwarded: proto=https` still gets `X-Forwarded-Proto: http`
   beside it, so have it send `X-Forwarded-Proto` too, or have the app read
   `Forwarded`.
+- The client's address is read from the `X-Forwarded-For` header the proxy
+  sent, so the Access log, `ip-hash` and `$remote_addr` see the client and
+  not the proxy: see
+  [The Client IP behind a trusted proxy](#the-client-ip-behind-a-trusted-proxy).
 - Trust depends only on the address the connection comes from, never on a
   header, so a client cannot claim to be the proxy. An IPv4 address that
   arrives in IPv6 form (`::ffff:10.0.0.5`) matches an IPv4 entry.
@@ -358,18 +363,135 @@ The list is empty by default: divisor trusts nobody, which is right when
 clients connect to it directly.
 
 **Keep the list as narrow as your proxies.** Every address in it may set these
-headers for the requests it sends. A list as wide as `0.0.0.0/0` lets every
-IPv4 client set them (`::/0` every IPv6 one), so a client can again make a Backend believe a
-plain request was HTTPS, or choose the hostname in its links. Name the
-proxies' own addresses or subnet, never the networks your clients come from.
+headers for the requests it sends, and name the client those requests come
+from. A list as wide as `0.0.0.0/0` lets every IPv4 client do both (`::/0`
+every IPv6 one), so a client can again make a Backend believe a plain request
+was HTTPS, or choose the hostname in its links. It can also choose its own
+`client_ip` in the Access log and the Backend `ip-hash` sends it to, by
+sending an `X-Forwarded-For` header. Name the proxies' own addresses or
+subnet, never the networks your clients come from. Two more rules for the
+list, about what your proxies write into `X-Forwarded-For`, are in
+[What the trusted proxy list has to get right](#what-the-trusted-proxy-list-has-to-get-right).
 
-**The Client IP stays the proxy's.** Setting `trusted_proxies` changes only
-the headers above. The Client IP is still the address the connection comes
-from, so behind a proxy it is the proxy: the Access log's `client_ip`,
-`$remote_addr`, the address divisor appends to `X-Forwarded-For`,
-`server.max_conns_per_ip` and the `ip-hash` Balancer all see the proxy, not
-the client. The client's own address is in the `X-Forwarded-For` chain the
-proxy sent, to which divisor appends.
+### The Client IP behind a trusted proxy
+
+The **Client IP** is the address divisor takes as the client's. The Access
+log writes it as `client_ip`, the `ip-hash` Balancer picks the Backend by it,
+the `$remote_addr` [custom header](#custom-headers) carries it, and a
+[Middleware](middleware.md#onrequestctx) reads it from `ctx.RemoteIP()`.
+
+When clients connect to divisor directly, the Client IP is the **connecting
+address**: the address the connection comes from. Behind a proxy the
+connecting address is the proxy's, for every client. So when it is a trusted
+proxy's (an address in `server.trusted_proxies`), divisor reads the Client IP
+from the `X-Forwarded-For` header the proxy sent. That header is a chain of
+addresses separated by commas: each proxy a request passes through appends
+the address it received the request from.
+
+- Divisor reads the chain from the right and passes over every entry that is
+  a trusted proxy's address. **The Client IP is the rightmost entry that is
+  not one.** Entries further left are never used: a client can write them
+  itself.
+- When every entry is a trusted proxy's address, the Client IP is the
+  leftmost entry, so a service inside a listed range that calls through the
+  proxy keeps its own address.
+- An entry that is not an IP address (`unknown`, a hostname, nothing between
+  two commas) ends the search. The Client IP is then the last address before
+  it: the entry to its right, or the connecting address when it was the
+  rightmost entry. Divisor never steps over such an entry to an address
+  further left.
+- Without an `X-Forwarded-For` header, as on a proxy's own health checks, the
+  Client IP is the connecting address.
+
+With `10.0.0.0/8` listed and a connection from the proxy `10.0.0.5`:
+
+| The proxy sent | Client IP | Why |
+| --- | --- | --- |
+| `X-Forwarded-For: 203.0.113.9` | `203.0.113.9` | The only entry, and not a trusted proxy's address |
+| `X-Forwarded-For: 198.51.100.1, 203.0.113.9` | `203.0.113.9` | The rightmost entry; the client may have written the one to its left |
+| `X-Forwarded-For: 203.0.113.9, 10.0.0.7` | `203.0.113.9` | `10.0.0.7` is a trusted proxy's address, so it is passed over |
+| `X-Forwarded-For: 10.0.0.7, 10.0.0.8` | `10.0.0.7` | Every entry is a trusted proxy's address: the leftmost |
+| `X-Forwarded-For: 203.0.113.9, unknown, 10.0.0.7` | `10.0.0.7` | The search ends at `unknown`: the last address before it |
+| `X-Forwarded-For: 203.0.113.9, unknown` | `10.0.0.5` | The search ends at the rightmost entry: the connecting address |
+| no `X-Forwarded-For` | `10.0.0.5` | The connecting address |
+
+For a request whose connecting address is not a trusted proxy's, the header
+decides nothing, whatever it carries: the Client IP is the connecting
+address. With the list empty, the default, that is every request.
+
+**How the chain is read.** Every `X-Forwarded-For` line of the request counts,
+in the order the lines arrived, as one chain; an empty line is skipped. The
+chain is read as the request arrived, so also when the proxy names
+`X-Forwarded-For` in its `Connection` header, which leaves the Backend only
+the entry divisor appends. There is no limit on the number of entries. An
+entry is read in each of these forms:
+
+| Form | Entry | Read as |
+| --- | --- | --- |
+| An IPv4 address | `203.0.113.9` | `203.0.113.9` |
+| An IPv4 address with a port | `203.0.113.9:51234` | `203.0.113.9` |
+| An IPv6 address | `2001:db8::1` | `2001:db8::1` |
+| An IPv6 address in brackets | `[2001:db8::1]` | `2001:db8::1` |
+| An IPv6 address in brackets with a port | `[2001:db8::1]:443` | `2001:db8::1` |
+| An IPv6 address with a zone, in brackets or not | `fe80::1%eth0` | `fe80::1` |
+
+A port is read on an IPv4 entry and on an IPv6 entry in brackets. An IPv6
+address without brackets is read whole, since it cannot carry a port:
+`2001:db8::1:443` is the address `2001:db8::1:443`. Anything else is not an
+address and ends the search, for example a hostname with or without a port,
+an IPv4 address in brackets, or a port that is not a number up to 65535.
+
+**Each address is written one way**, however the proxy spelled it: an IPv4
+address that arrives in IPv6 form (`::ffff:203.0.113.9`) as IPv4
+(`203.0.113.9`), an IPv6 address in lowercase and in its shortest form
+(`2001:DB8:0:0:0:0:0:1` as `2001:db8::1`). One client is one `client_ip` and
+one `ip-hash` key, and reaches the same Backend whether it connects directly
+or through the proxy. An entry is compared with the list in that form too:
+`::ffff:10.0.0.7` is a trusted proxy's address under `10.0.0.0/8`.
+
+**What stays the connecting address.** Three things never use an address read
+from the chain:
+
+- Trust: only the connecting address decides whether a request comes from a
+  trusted proxy.
+- The entry divisor appends to `X-Forwarded-For`. The Backend receives the
+  chain as the proxy sent it, ports and brackets included, with the proxy's
+  address appended (`203.0.113.9, 10.0.0.5`), so a Backend that reads the
+  chain itself still sees every proxy on the way.
+- `server.max_conns_per_ip`, which counts connections before any request is
+  read: behind a proxy it limits the proxy, not its clients.
+
+The Access log keeps the connecting address too: a line whose connection came
+from a trusted proxy has it as `trusted_proxy`, beside `client_ip` (see
+[Access log fields](observability.md#access-log-fields)). The two are equal
+when the chain named no other address. Divisor writes no other log line and
+counts no metric for that case.
+
+### What the trusted proxy list has to get right
+
+A list that is too wide hands the Client IP to clients, as
+[Keep the list as narrow as your proxies](#behind-another-proxy) says. So do
+two mistakes that a narrow list can still make, and divisor cannot detect
+either:
+
+- **Every listed proxy has to append the address it saw.** Divisor takes the
+  rightmost entry for the address the proxy received the request from. A
+  proxy that sends the client's `X-Forwarded-For` on unchanged lets every
+  client choose its Client IP by sending that header. An AWS Application
+  Load Balancer does so when its `X-Forwarded-For` processing mode is
+  `preserve`: do not list one in that mode.
+- **The list has to name every address your proxies write into the chain**,
+  not only the addresses their connections come from. Google Cloud's external
+  Application Load Balancer appends two entries, the client's address and then
+  the address of its own forwarding rule (`<client>, <load balancer>`). Until
+  that second address is in the list, it is the Client IP of every request.
+
+**A load balancer that passes TCP through** without reading the requests (a
+network load balancer, for example in front of a divisor that terminates TLS
+itself) adds no `X-Forwarded-For`, so the Client IP stays the connecting
+address: the load balancer's, unless the load balancer keeps the client's
+address on the connection. Do not list it: the only `X-Forwarded-For` that
+arrives through it is the one the client wrote.
 
 ### Health checks and host allow-lists
 
@@ -390,20 +512,26 @@ add the Backend's address to the list.
 **Special variables**, the only values accepted (anything else is a startup
 error):
 
-- `$remote_addr`: the Client IP, the TCP peer that connected to divisor
+- `$remote_addr`: the Client IP: the address the connection comes from, or
+  the client's address read from `X-Forwarded-For` when the connection comes
+  from a trusted proxy (see
+  [The Client IP behind a trusted proxy](#the-client-ip-behind-a-trusted-proxy))
 - `$time`: the request time, always UTC in RFC 3339 with milliseconds, e.g.
   `2026-08-23T09:41:07.123Z`
 - `$uuid`: a new UUID per request
 - `$incremental`: the Request sequence number, unique and increasing per
   Backend for the life of the process
 
-Divisor always forwards `X-Forwarded-For`: the Client IP is appended to any
-chain the client sent (`client-sent, peer-ip`), so a Backend reads the
-rightmost entry as the address divisor actually saw. Client-sent chains are
-passed through, never trusted: behind another proxy, the Client IP (and the
-ip-hash key) is that proxy, also when it is a
-[trusted proxy](#behind-another-proxy). A custom header named `X-Forwarded-For` replaces
-that chain.
+Divisor always forwards `X-Forwarded-For`: the address the connection comes
+from is appended to any chain the request carried
+(`chain-as-sent, connecting-address`), so a Backend reads the rightmost entry
+as the address divisor actually saw. That entry is the connecting address
+also behind a [trusted proxy](#behind-another-proxy), a proxy listed in
+`server.trusted_proxies`: the Client IP divisor reads from such a proxy's
+chain decides `client_ip`, `$remote_addr` and the `ip-hash` Backend, and the
+Backend receives `client, proxy`. A chain from any other address is passed on
+the same way and decides nothing: the Client IP is then the connecting
+address. A custom header named `X-Forwarded-For` replaces that chain.
 
 [`production.config.yaml`](../examples/production.config.yaml) sets `$uuid`, `$time` and
 `$incremental`, and leaves `X-Forwarded-For` to divisor.
@@ -585,8 +713,8 @@ turns it off, and changing that key needs a restart.
   off), for every request routed to it until a Probe marks it Down.
 - **Liveness is the Probe's.** A failed attempt never marks a Backend Down.
 - **Once per request**: Middlewares run once (see
-  [Middleware](middleware.md#retries)), the Client IP is appended to
-  `X-Forwarded-For` once, the [forwarding headers](#forwarding) are set once,
+  [Middleware](middleware.md#retries)), the address the connection comes from
+  is appended to `X-Forwarded-For` once, the [forwarding headers](#forwarding) are set once,
   and the [custom headers](#custom-headers) `$remote_addr`, `$time` and
   `$uuid` keep one value. So does `Host`: the client's, or the one a
   Middleware set. Under `server.host_header: backend`, and for a request that

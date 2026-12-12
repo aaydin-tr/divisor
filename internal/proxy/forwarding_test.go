@@ -14,6 +14,7 @@ import (
 	"github.com/aaydin-tr/divisor/pkg/trustedproxy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // The tests here send a real request through divisor on each listener stack and assert what the Backend received
@@ -519,21 +520,22 @@ func TestAPeerOutsideTheTrustedProxiesIsTreatedAsAClient(t *testing.T) {
 	})
 }
 
-func TestBehindATrustedProxyTheClientIPIsStillTheTCPPeer(t *testing.T) {
-	onEveryListenerStack(t, func(t *testing.T, startFrontend func(*testing.T, *testProxy) frontend) {
-		observed := observeAccessLog(t)
-		backendAddress, receivedRequests := newRecordingBackend(t)
-		preparation := trustingTheLoopbackClient(t)
-		preparation.CustomHeaders = map[string]string{"X-Client-Ip": "$remote_addr"}
-		proxyFrontend := startFrontend(t, newForwardingTestProxy(backendAddress, false, preparation))
+func TestReadingTheClientIPAllocatesNothingUnlessTheTCPPeerIsATrustedProxy(t *testing.T) {
+	preparations := map[string]ClientRequestPreparation{
+		"the list is empty":            {},
+		"the list names another range": preparationTrusting(t, "10.0.0.0/8"),
+	}
+	for name, preparation := range preparations {
+		t.Run(name, func(t *testing.T) {
+			clientRequests := NewClientRequestHandler(preparation, nil)
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&fasthttp.Request{}, &net.TCPAddr{IP: net.ParseIP("192.0.2.4"), Port: 40000}, nil)
+			ctx.Request.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.6")
 
-		sendWithHostAndHeaders(t, proxyFrontend, "app.example", http.Header{
-			"X-Forwarded-For": {"203.0.113.9"},
-			"Forwarded":       {"for=203.0.113.9"},
+			allocations := testing.AllocsPerRun(100, func() { clientRequests.MakeClientIPTheRemoteAddress(ctx) })
+
+			assert.Zero(t, allocations)
+			assert.Equal(t, "192.0.2.4", ctx.RemoteIP().String())
 		})
-		received := receivedWithin(t, receivedRequests)
-		assert.Equal(t, []string{"203.0.113.9, 127.0.0.1"}, received.header.Values("X-Forwarded-For"))
-		assert.Equal(t, []string{"127.0.0.1"}, received.header.Values("X-Client-Ip"))
-		assert.Equal(t, "127.0.0.1", requireAccessLoggedOnce(t, observed, backendAddress)["client_ip"])
-	})
+	}
 }

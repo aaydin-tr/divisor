@@ -108,7 +108,8 @@ func TestEachFailedAttemptLogsItsErrorInTheApplicationLog(t *testing.T) {
 				observed := observeApplicationLog(t)
 
 				ctx := accessLogRequestCtx("GET", "/")
-				_ = NewClientRequestHandler(ClientRequestPreparation{}, middlewareExecutor).Serve(ctx, firstBackend, forwardRetryingAt(tt.proxyTimeout, retryBackends...))
+				clientRequests := NewClientRequestHandler(ClientRequestPreparation{}, middlewareExecutor)
+				_ = clientRequests.Serve(ctx, clientRequests.MakeClientIPTheRemoteAddress(ctx), firstBackend, forwardRetryingAt(tt.proxyTimeout, retryBackends...))
 
 				if middlewareExecutor == nil {
 					require.Equal(t, tt.wantStatus, ctx.Response.StatusCode())

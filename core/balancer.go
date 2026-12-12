@@ -152,13 +152,14 @@ func (l *loadBalancer) ApplyReload(plan *config.ReloadPlan) types.AppliedReload 
 
 func (l *loadBalancer) Serve() func(ctx *fasthttp.RequestCtx) {
 	return func(ctx *fasthttp.RequestCtx) {
+		tcpPeer := l.clientRequestHandler.MakeClientIPTheRemoteAddress(ctx)
 		firstBackend := l.balancer.Pick(ctx)
 		if firstBackend == nil {
 			l.noAliveBackendRequestCount.Add(1)
-			proxy.NoAliveBackends(ctx)
+			proxy.NoAliveBackends(ctx, tcpPeer)
 			return
 		}
-		l.clientRequestHandler.Serve(ctx, firstBackend.Proxy, func(firstAttempt *proxy.Attempt) *proxy.Attempt { //nolint:errcheck
+		l.clientRequestHandler.Serve(ctx, tcpPeer, firstBackend.Proxy, func(firstAttempt *proxy.Attempt) *proxy.Attempt { //nolint:errcheck
 			firstAttempt.Forward()
 			if !firstAttempt.EndedInConnectionFailure() || l.retryDisabled {
 				return firstAttempt

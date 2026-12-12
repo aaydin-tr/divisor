@@ -23,7 +23,7 @@ High
 - [x] [F4 — Request metrics: status codes and latency](#f4)
 - [x] [F5 — A load-aware least-response-time](#f5)
 - [x] [F6 — One Backend per DNS record](#f6)
-- [ ] [F7 — The Client IP behind a trusted proxy](#f7)
+- [x] [F7 — The Client IP behind a trusted proxy](#f7)
 - [ ] [F10 — WebSockets](#f10)
 
 Medium
@@ -64,9 +64,9 @@ matters; this says what comes first, and why.
 3. **Small and independent, at any time:** [F2](#f2), implemented
    (2026-12-08).
 4. **One release together:** [F3](#f3) and [F7](#f7), which share the
-   `trusted_proxies` list. F3 is implemented (2026-12-06, with the list);
-   F7 is next, before that release ships. Then [F8a](#f8a), which builds on
-   F7's Client IP.
+   `trusted_proxies` list. Both are implemented: F3 on 2026-12-06, with the
+   list, and F7 on 2026-12-12. Then [F8a](#f8a), which builds on F7's Client
+   IP.
 5. **Kubernetes:** [F6](#f6) after F1a, implemented (2026-12-10); [F9](#f9)
    gets its own session.
 6. **Streams:** end open streams when the drain begins
@@ -906,7 +906,30 @@ decided.
 Reviewed 2026-11-16: moved from Medium to High, to ship in the same release
 as [F3](#f3), which brings the `trusted_proxies` list (moved there on
 2026-11-13). Fallback rules and two docs warnings are added, CDN headers are
-cut, and PROXY protocol gets its own entry ([F17](#f17)).
+cut, and PROXY protocol gets its own entry ([F17](#f17)). Grilled
+2026-12-12: decided, in full in
+[ADR 0016](development/adr/0016-the-client-ip-is-read-from-a-trusted-proxys-x-forwarded-for.md);
+the Shape below is as decided. Implemented 2026-12-12 on
+`feature/client-ip` (`.scratch/client-ip/`) for 1.2.0, as the ADR decided,
+with no departure from it. Pinned while building (fasthttp v1.81.0): the
+remote address a request is given with `RequestCtx.SetRemoteAddr` is gone
+before the next request of a kept-alive connection, on both listener stacks
+(`TestEachRequestOfAKeptAliveConnectionGetsTheClientIPOfItsOwnXForwardedFor`;
+recheck on a fasthttp bump). Settled while building: without brackets a port
+is read only on an IPv4 entry, so an IPv6 entry without brackets is read
+whole (`2001:db8::1:443` is that address); brackets and a zone belong to
+IPv6, so `[198.51.100.7]:443` is not an address; the zone is cut before the
+address is parsed, so the walk allocates nothing for any entry that is an
+address. With the list empty a request allocates what it did before
+(`BenchmarkServe`: 2 allocations under round-robin and 3 under ip-hash,
+before and after), and naming the Trusted proxy on its line adds no
+allocation to a request from one. Settled in the code review: an entry is
+trimmed of spaces and tabs only, so any other character around it (Unicode
+whitespace included) makes it an entry that is not an address. Hot-path A/B
+of the Release benchmark's Throughput Workload (2026-12-12, default empty
+list, 12 turns each, ABBA blocks): 32,536 vs 32,273 req/s on main (+0.8%;
+block differences -1.8% to +2.5%, within the turn spread), p50/p99
+unchanged: no measurable cost.
 
 - **Gap:** deferred from 1.0 ([TODO.md](TODO.md#10-behavior-fixes-agreed-spec-tests-already-red),
   X-Forwarded-For semantics: "1.0 adds no trusted-proxy config"). The Client
@@ -924,55 +947,97 @@ cut, and PROXY protocol gets its own entry ([F17](#f17)).
   - Timing: once F3 ships `trusted_proxies`, a user who sets it and still
     sees the proxy in `client_ip` will take it for a bug. What is left after
     F3 is about a day of work, so "Medium, later" made no sense.
-- **Other proxies** (recalled on 2026-11-16, not re-read: confirm before an
-  ADR cites them): nginx (`set_real_ip_from` with `real_ip_header` and
-  `real_ip_recursive`), Caddy (`trusted_proxies`), Traefik
-  (`forwardedHeaders.trustedIPs`), Envoy (`xff_num_trusted_hops`). The
-  rightmost entry that is not trusted is the safe choice: the leftmost can be
+- **Other proxies** (re-read on 2026-12-12 in their docs and source; commits
+  and quotes in ADR 0016): the rightmost entry that is not trusted is opt-in
+  in the three that have it: nginx (`real_ip_recursive on`), Caddy
+  (`trusted_proxies_strict`; its plain `trusted_proxies` takes the leftmost
+  valid address) and Envoy (`xff_trusted_cidrs`). Envoy's
+  `xff_num_trusted_hops` and Traefik's `depth` count hops; Traefik's entry
+  point derives no client address; HAProxy has no walk. The leftmost can be
   forged by the client.
-- **Verified in the code** (2026-11-16): the Client IP is read as
-  `ctx.RemoteIP()` in three places: ip-hash's `Pick`
-  ([core/ip-hash/ip_hash.go:67](core/ip-hash/ip_hash.go#L67)),
-  `ClientRequestHandler.Serve`
-  ([internal/proxy/client_request.go:40](internal/proxy/client_request.go#L40): the
-  `X-Forwarded-For` append, `$remote_addr`, the Access log entry; `ReverseProxyHandler`
-  when this was verified) and
+- **Verified in the code** (2026-11-16, re-checked 2026-12-12): the Client IP
+  is read as `ctx.RemoteIP()` in ip-hash's `Pick` and `PickUntried`
+  ([core/ip-hash/ip_hash.go:67](core/ip-hash/ip_hash.go#L67),
+  [:74](core/ip-hash/ip_hash.go#L74)), `ClientRequestHandler.Serve`
+  ([internal/proxy/client_request.go:76](internal/proxy/client_request.go#L76): the
+  `X-Forwarded-For` append, `$remote_addr`, the Access log entry) and
   `NoAliveBackends`' Access log line
-  ([internal/proxy/proxy.go:401](internal/proxy/proxy.go#L401)).
-- **Shape:**
+  ([internal/proxy/proxy.go:358](internal/proxy/proxy.go#L358)). `Pick` runs
+  before `ClientRequestHandler.Serve`
+  ([core/balancer.go:155](core/balancer.go#L155)), so the Client IP is needed
+  before the Balancer is asked. fasthttp v1.81.0 has a per-request
+  `RequestCtx.SetRemoteAddr`, cleared before the next request on a kept-alive
+  connection. `TestBehindATrustedProxyTheClientIPIsStillTheTCPPeer`
+  ([internal/proxy/forwarding_test.go:522](internal/proxy/forwarding_test.go#L522))
+  pins today's behavior and flips.
+- **Shape** (as decided 2026-12-12):
   - When the TCP peer is in `server.trusted_proxies`, the Client IP is the
-    rightmost `X-Forwarded-For` entry that is not in the list. One function,
-    used by the three places, so ip-hash, the Access log and `$remote_addr`
-    all follow.
-  - Fallbacks: with no `X-Forwarded-For`, or with every entry trusted, the
-    Client IP is the TCP peer. A port on an entry (`1.2.3.4:5678`,
-    `[2001:db8::1]:443`) is stripped. At an entry that does not parse, the
-    walk stops and the Client IP is the last address before it (the nearest
-    trusted hop, or the TCP peer).
+    rightmost `X-Forwarded-For` entry that is not in the list. The walk is a
+    pure function in `pkg/trustedproxy`; `loadBalancer.Serve` runs it once
+    per request before `Pick`, sets the result as the request's remote
+    address (`SetRemoteAddr`), and hands the TCP peer on. So ip-hash, the
+    Access log, `$remote_addr` and a Middleware's `ctx.RemoteIP()` all
+    follow.
+  - With every entry trusted, the Client IP is the leftmost entry (changed
+    from "the TCP peer": an internal caller behind the load balancer keeps
+    its own address). With no `X-Forwarded-For` it is the TCP peer. At an
+    entry that is not an address, an empty one included, the walk stops and
+    the Client IP is the last address before it (the nearest trusted hop, or
+    the TCP peer); nothing is skipped.
+  - All lines are read, joined in order. A port (`1.2.3.4:5678`,
+    `[2001:db8::1]:443`), brackets and an IPv6 zone are dropped, and the
+    address is written as a TCP peer's is (IPv4-mapped as IPv4, IPv6
+    lowercase and compressed). No cap on the number of entries.
   - What divisor appends to `X-Forwarded-For` stays the TCP peer: the chain
-    says whom divisor really saw.
-  - An empty list, the default, costs nothing on the request path.
+    says whom divisor really saw. `max_conns_per_ip` and the trust check
+    stay on the TCP peer too.
+  - The Access log gets `trusted_proxy`, the TCP peer, only on a line whose
+    TCP peer is a Trusted proxy. No log line and no metric when the chain
+    gives nothing: `client_ip` equal to `trusted_proxy` is the signal.
+  - An empty list, the default, costs nothing on the request path: checked
+    with F3's A/B of the Release benchmark's Throughput Workload (done
+    2026-12-12, no measurable cost).
 - **Cut, and why:**
   - *CDN headers (`CF-Connecting-IP`, `True-Client-IP`).* CDNs send
     `X-Forwarded-For` too, and a choice of header is a second knob to
     explain. Reopen on a real request.
+  - *`Forwarded: for=`, a hop count, a second list or a switch, a
+    `private_ranges` shorthand, a `ClientIP()` on the Middleware context.*
+    Reasons in ADR 0016.
 - **Cannot be fixed here:**
   - `max_conns_per_ip` counts TCP connections before any request is read, so
     behind a proxy it limits the proxy, not the clients.
   - A load balancer that works at the TCP level adds no header:
     [F17](#f17).
-- **Decisions:**
-  - Confirm the fallbacks.
-  - A shorthand for the private ranges (Caddy's `private_ranges`), for
-    clusters where the balancer's addresses change?
-  - CONTEXT.md defines the Client IP as the TCP peer and says divisor never
-    reads a client-sent `X-Forwarded-For` to decide it. The definition
-    changes with this feature: an ADR.
-- **Docs:** docs/configuration.md:156-161, docs/observability.md
-  (`client_ip`), examples/README.md (the ip-hash caveat), CONTEXT.md. Two
-  warnings for [FD2](#fd2): a list that is too wide (`0.0.0.0/0`) lets any
-  client choose its `client_ip` and its ip-hash Backend, and
-  `max_conns_per_ip` behind a proxy limits the proxy.
+- **Decided** (2026-12-12, in full in ADR 0016): the fallbacks above; no
+  shorthand for the private ranges; CONTEXT.md's Client IP is redefined and
+  TCP peer is a term of its own (both written).
+- **Tests:** table tests of the walk in `pkg/trustedproxy`. On every
+  listener stack: `client_ip`, `$remote_addr`, the chain the Backend
+  receives, `trusted_proxy`, the 503 line, a Middleware's `ctx.RemoteIP()`,
+  an `X-Forwarded-For` from a peer that is not trusted changing nothing, and
+  two clients' requests on one kept-alive connection from a Trusted proxy
+  getting two Client IPs. ip-hash through `core.NewBalancer`: clients behind
+  one Trusted proxy spread, each stays on one Backend, a Retry goes to the
+  ring's next owner. One integration scenario: ip-hash with
+  `TrustTheScenarioNetwork`.
+- **Docs** (done 2026-12-12): docs/configuration.md ("The Client IP stays
+  the proxy's" became the section "The Client IP behind a trusted proxy",
+  with "What the trusted proxy list has to get right" after it;
+  `max_conns_per_ip`; `$remote_addr`; the `X-Forwarded-For` paragraph),
+  docs/observability.md (`client_ip`, a `trusted_proxy` row, an example
+  line), docs/middleware.md (`ctx.RemoteIP()`),
+  docs/deployment/kubernetes.md (finding the proxy's address by `client_ip`
+  before it is listed and `trusted_proxy` after), docs/migration-1.0.md,
+  examples/README.md (the ip-hash caveat), `examples/advanced.config.yaml`.
+  The [FD1](#fd1) line now names only what is left. Three warnings, here
+  and for [FD2](#fd2): a list that is too wide (`0.0.0.0/0`) lets any client choose
+  its `client_ip` and its ip-hash Backend; every listed proxy has to append
+  the address it saw (AWS ALB's `preserve` mode does not); the list has to
+  name every address the proxies write into the chain (Google Cloud's
+  external Application Load Balancer appends its forwarding rule's address
+  after the client's). And `max_conns_per_ip` behind a proxy limits the
+  proxy.
 
 <a id="f10"></a>
 ### F10. WebSockets
@@ -1722,8 +1787,11 @@ file: about half a day, and it is the only item that helps users today.
       a Retry) until a Probe marks it Down: a lower `health_checker_time`,
       and [FD4](#fd4)'s way of deploying.
     - No metrics by status code ([F4](#f4)): alert from the Access log.
-    - Behind a proxy the Client IP is that proxy, and `max_conns_per_ip`
-      limits it ([F7](#f7), [F17](#f17)).
+    - Behind a load balancer that passes TCP through, the Client IP is
+      that load balancer ([F17](#f17)), and behind any proxy
+      `max_conns_per_ip` limits the proxy, a trusted one included. (Behind
+      a proxy that speaks HTTP the Client IP is the client's since
+      [F7](#f7): list the proxy in `trusted_proxies`.)
     - ip-hash behind NAT ([F8b](#f8b)).
     - No WebSockets ([F10](#f10)) and no gRPC ([F18](#f18)).
     - Event streams need `server.streaming: true` ([F16](#f16)).
@@ -1758,8 +1826,8 @@ reference.
     `read_header_timeout` (10s) and `idle_timeout` (120s) are bounded by
     default. `read_timeout` for bodies and `write_timeout` are unlimited on
     purpose, and the guide says when to set them. `max_request_body_size`.
-    `max_conns_per_ip`, and that behind a proxy it limits the proxy
-    ([F7](#f7)).
+    `max_conns_per_ip`, and that behind a proxy it limits the proxy, a
+    trusted one included ([F7](#f7)).
   - The Monitoring server: it has no authentication (the dashboard,
     `/stats`, `/metrics`), so keep it private. The most important line of
     the page.
@@ -1768,9 +1836,13 @@ reference.
     protection as the binary and the config.
   - TLS: `tls_min_version`.
   - Forged headers: since [F3](#f3), a `trusted_proxies` list that is too
-    wide lets a client set the Forwarding headers (docs/configuration.md
-    warns). After [F7](#f7), it also lets a client choose its `client_ip`
-    and its ip-hash Backend.
+    wide lets a client set the Forwarding headers. Since [F7](#f7), it also
+    lets a client choose its `client_ip` and its ip-hash Backend, and so do
+    two mistakes a narrow list can still make: a listed proxy that does not
+    append the address it saw (AWS ALB's `preserve` mode), and a list that
+    misses an address the proxies write into the chain (Google Cloud's
+    external Application Load Balancer's forwarding rule address).
+    docs/configuration.md warns of all three; the guide links there.
   - Memory: large responses ([F19](#f19)).
 - **Changed from the old shape, and why:**
   - "Client timeouts (the defaults are unlimited)" was out of date.

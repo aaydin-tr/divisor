@@ -137,6 +137,51 @@ func TestAccessLogLineWithoutFailedBackendsIsUnchanged(t *testing.T) {
 	}
 }
 
+func TestAccessLogNamesTheTrustedProxyAfterTheClientIP(t *testing.T) {
+	tests := []struct {
+		name              string
+		setOptionalFields func(entry *AccessLogEntry)
+		lineAfterTime     string
+	}{
+		{
+			"the TCP peer is a Trusted proxy",
+			func(entry *AccessLogEntry) { entry.TrustedProxy = "10.0.0.1" },
+			`"client_ip":"203.0.113.9","trusted_proxy":"10.0.0.1","method":"GET","path":"/api/users","status":200,"backend":"backend-1:8080","request_seq":42,"duration_ms":1.5,"bytes_out":512}`,
+		},
+		{
+			"the TCP peer is not a Trusted proxy",
+			func(*AccessLogEntry) {},
+			`"client_ip":"203.0.113.9","method":"GET","path":"/api/users","status":200,"backend":"backend-1:8080","request_seq":42,"duration_ms":1.5,"bytes_out":512}`,
+		},
+		{
+			"a Trusted proxy's line with every other optional field too, one field more than the line's capacity",
+			func(entry *AccessLogEntry) {
+				entry.TrustedProxy = "10.0.0.1"
+				entry.BackendEntry = "app:8080"
+				entry.FailedBackends = []string{"backend-2:8080"}
+				entry.ShortCircuit = true
+			},
+			`"client_ip":"203.0.113.9","trusted_proxy":"10.0.0.1","method":"GET","path":"/api/users","status":200,"backend":"backend-1:8080","request_seq":42,"backend_entry":"app:8080","failed_backends":["backend-2:8080"],"duration_ms":1.5,"bytes_out":512,"short_circuit":true}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			disableAccessLoggerOnCleanup(t)
+			_, stdout := captureStreams(t, func() {
+				InitAccessLogger(true)
+				entry := fullAccessLogEntry()
+				entry.ClientIP = "203.0.113.9"
+				test.setOptionalFields(entry)
+				LogAccess(entry)
+			})
+
+			_, afterTime, found := strings.Cut(strings.TrimSpace(stdout), `Z",`)
+			require.True(t, found, "no time field in %q", stdout)
+			assert.Equal(t, test.lineAfterTime, afterTime)
+		})
+	}
+}
+
 func TestAccessLogOffByDefaultAndWhenDisabled(t *testing.T) {
 	disableAccessLoggerOnCleanup(t)
 	t.Run("disabled explicitly", func(t *testing.T) {

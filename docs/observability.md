@@ -91,6 +91,7 @@ stream. Off, it costs the request path one disabled-check.
 {"time":"2026-10-29T16:45:30.718Z","client_ip":"172.20.0.1","method":"POST","path":"/orders","status":201,"backend":"whoami-1:80","request_seq":9,"failed_backends":["whoami-2:80"],"duration_ms":1.204,"bytes_out":198}
 {"time":"2026-10-29T16:45:47.134Z","client_ip":"172.20.0.1","method":"GET","path":"/down","status":503,"duration_ms":0,"bytes_out":35}
 {"time":"2026-12-10T19:01:04.849Z","client_ip":"172.20.0.1","method":"GET","path":"/","status":200,"backend":"10.0.0.7:8080","request_seq":1,"backend_entry":"app:8080","duration_ms":0.436978,"bytes_out":24}
+{"time":"2026-12-12T10:15:02.118Z","client_ip":"203.0.113.9","trusted_proxy":"10.0.0.5","method":"GET","path":"/hello","status":200,"backend":"whoami-1:80","request_seq":3,"duration_ms":0.512,"bytes_out":198}
 ```
 
 A line is written when the response is ready: for a buffered response, once
@@ -109,7 +110,8 @@ oversized header (`431`) or a read timeout (`408`).
 | Field | Type | Present | Meaning |
 | --- | --- | --- | --- |
 | `time` | string | always | When the line was written, RFC 3339 in UTC with milliseconds (`2026-10-29T16:44:56.444Z`) |
-| `client_ip` | string | always | The Client IP: the TCP peer that opened the connection. A client-sent `X-Forwarded-For` is ignored; behind another proxy this is that proxy, also when `server.trusted_proxies` lists it |
+| `client_ip` | string | always | The Client IP, the address divisor takes as the client's. It is the address the connection came from, unless that address is a trusted proxy (a proxy in front of divisor that `server.trusted_proxies` lists): then it is the client's address, read from the `X-Forwarded-For` header that proxy sent (see [The Client IP behind a trusted proxy](configuration.md#the-client-ip-behind-a-trusted-proxy)). An `X-Forwarded-For` from any other address is ignored, so behind a proxy that is not listed this is that proxy |
+| `trusted_proxy` | string | only when the connection came from a trusted proxy | The address the connection came from: the trusted proxy that handed divisor the request, the one address on the line a client cannot choose. Equal to `client_ip` when the proxy's `X-Forwarded-For` named no other address (its own health check, for one); nothing else reports that case. With `server.trusted_proxies` empty, the default, no line has this field |
 | `method` | string | always | The method as the client sent it; a Middleware rewrite is not logged |
 | `path` | string | always | The path exactly as the client sent it, without the query string: no percent-decoding or normalizing (`/a//b/../c%20d?q=1` logs `/a//b/../c%20d`); a Middleware rewrite is not logged |
 | `status` | number | always | The status divisor sent: the Backend's, `502` for a Backend that failed or that divisor could not connect to (after any [Retry](configuration.md#retry)), `504` when `server.proxy_timeout` expired, `500` when a Middleware returned an error, a Short-circuit's own status, or `503` with no Alive Backend. A Streamed response cut short keeps the status it started with |
