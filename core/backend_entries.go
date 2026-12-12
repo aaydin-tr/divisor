@@ -43,18 +43,21 @@ func newBackendEntries(entryConfigs []config.Backend, lookUp types.Lookup, newBa
 		entryConfigsInConfigOrder[position] = &entryConfigs[position]
 	}
 	entries := &backendEntries{newBackend: newBackend, lookup: lookUp}
-	entries.entriesInConfigOrder = entries.newEntries(entryConfigsInConfigOrder, lookUp, nil)
+	bootEntries, lookupOutcomes := entries.newEntries(entryConfigsInConfigOrder, lookUp)
+	for position, entry := range bootEntries {
+		entry.logAStartWithNoBackends(lookupOutcomes[position])
+	}
+	entries.entriesInConfigOrder = bootEntries
 	return entries
 }
 
-// newEntries gives a Resolved entry whose Lookup fails the addresses addressesIfTheLookupFails holds for its url.
-func (e *backendEntries) newEntries(entryConfigs []*config.Backend, lookUp types.Lookup, addressesIfTheLookupFails map[string][]netip.Addr) []*backendEntry {
+func (e *backendEntries) newEntries(entryConfigs []*config.Backend, lookUp types.Lookup) ([]*backendEntry, []types.LookupOutcome) {
 	lookupOutcomes := lookUpResolvedEntriesConcurrently(entryConfigs, lookUp)
 	entries := make([]*backendEntry, len(entryConfigs))
 	for position, entryConfig := range entryConfigs {
-		entries[position] = e.newEntry(entryConfig, lookupOutcomes[position], addressesIfTheLookupFails[entryConfig.Url])
+		entries[position] = e.newEntry(entryConfig, lookupOutcomes[position])
 	}
-	return entries
+	return entries, lookupOutcomes
 }
 
 func lookUpResolvedEntriesConcurrently(entryConfigs []*config.Backend, lookUp types.Lookup) []types.LookupOutcome {
@@ -73,29 +76,46 @@ func lookUpResolvedEntriesConcurrently(entryConfigs []*config.Backend, lookUp ty
 	return lookupOutcomes
 }
 
-func (e *backendEntries) newEntry(entryConfig *config.Backend, lookupOutcome types.LookupOutcome, addressesIfTheLookupFails []netip.Addr) *backendEntry {
+func (e *backendEntries) newEntry(entryConfig *config.Backend, lookupOutcome types.LookupOutcome) *backendEntry {
 	entry := &backendEntry{entryConfig: entryConfig}
 	if !entryConfig.Resolve {
 		entry.yieldedBackends = []*pool.Backend{e.newBackend(entryConfig, entryConfig.Url)}
 		return entry
 	}
-
-	addresses := lookupOutcome.Addresses
-	switch {
-	case lookupOutcome.Err != nil && len(addressesIfTheLookupFails) > 0:
-		addresses = addressesIfTheLookupFails
-		zap.S().Warnw("Lookup failed, the entry keeps the addresses of the entry it replaces", "entry", entryConfig.Url, "error", lookupOutcome.Err.Error())
+	if lookupOutcome.Err != nil {
 		entry.failedLookup = new(lookup.FailureOf(lookupOutcome.Err))
-	case lookupOutcome.Err != nil:
-		zap.S().Warnw("Lookup failed, the entry starts with no Backends", "entry", entryConfig.Url, "error", lookupOutcome.Err.Error())
-		entry.failedLookup = new(lookup.FailureOf(lookupOutcome.Err))
-	case len(lookupOutcome.Addresses) == 0:
-		zap.S().Warnw("Lookup found no address, the entry starts with no Backends", "entry", entryConfig.Url)
 	}
-	for _, address := range ascendingAddressesOnce(addresses) {
+	for _, address := range ascendingAddressesOnce(lookupOutcome.Addresses) {
 		entry.yieldedBackends = append(entry.yieldedBackends, e.newBackend(entryConfig, dialedAddressOf(entryConfig, address)))
 	}
 	return entry
+}
+
+func (entry *backendEntry) logAStartWithNoBackends(lookupOutcome types.LookupOutcome) {
+	switch {
+	case len(entry.yieldedBackends) > 0:
+	case lookupOutcome.Err != nil:
+		zap.S().Warnw("Lookup failed, the entry starts with no Backends", "entry", entry.entryConfig.Url, "error", lookupOutcome.Err.Error())
+	default:
+		zap.S().Warnw("Lookup found no address, the entry starts with no Backends", "entry", entry.entryConfig.Url)
+	}
+}
+
+// keepTheReplacedEntrysAddresses starts a changed Resolved entry whose Lookup found nothing at the addresses of the
+// entry it replaces, which that Lookup's outcome would have kept (ADR 0015).
+func (e *backendEntries) keepTheReplacedEntrysAddresses(entry, replacedEntry *backendEntry, lookupOutcome types.LookupOutcome) {
+	for _, replacedBackend := range replacedEntry.yieldedBackends {
+		entry.yieldedBackends = append(entry.yieldedBackends, e.newBackend(entry.entryConfig, replacedBackend.Addr))
+	}
+	if lookupOutcome.Err != nil {
+		zap.S().Warnw("Lookup failed, the entry keeps the addresses of the entry it replaces", "entry", entry.entryConfig.Url, "error", lookupOutcome.Err.Error())
+		return
+	}
+	entry.noAddressSince = replacedEntry.noAddressSince
+	if entry.noAddressSince.IsZero() {
+		entry.noAddressSince = time.Now()
+	}
+	zap.S().Warnw("Lookup found no address, the entry keeps the addresses of the entry it replaces", "entry", entry.entryConfig.Url)
 }
 
 func dialedAddressOf(entryConfig *config.Backend, address netip.Addr) string {
@@ -223,32 +243,40 @@ func (e *backendEntries) backendList() []*pool.Backend {
 	return backends
 }
 
-// newAddedEntries builds the plan's added entries, an added Resolved entry looked up as at boot. One whose Lookup fails
-// keeps the addresses of the Resolved entry at its url the plan removes, so a changed entry does not empty during a DNS
-// outage (ADR 0015).
-func (e *backendEntries) newAddedEntries(plan *config.ReloadPlan, addressesOfRemovedResolvedEntries map[string][]netip.Addr) []*backendEntry {
-	return e.newEntries(configsAt(plan.NextConfig.Backends, plan.AddedEntryNextPositions), plan.NextConfig.LookupFunc, addressesOfRemovedResolvedEntries)
+// addedEntries are a Reload's added entries, an added Resolved entry looked up as at boot.
+type addedEntries struct {
+	entries        []*backendEntry
+	lookupOutcomes []types.LookupOutcome
 }
 
-func (e *backendEntries) addressesOfRemovedResolvedEntries(plan *config.ReloadPlan) map[string][]netip.Addr {
-	addressesByURL := map[string][]netip.Addr{}
+func (e *backendEntries) newAddedEntries(plan *config.ReloadPlan) addedEntries {
+	entries, lookupOutcomes := e.newEntries(configsAt(plan.NextConfig.Backends, plan.AddedEntryNextPositions), plan.NextConfig.LookupFunc)
+	return addedEntries{entries: entries, lookupOutcomes: lookupOutcomes}
+}
+
+// removedResolvedEntriesByURL reads the entries as they stand when the Reload applies: a Lookup pass may have changed
+// them while the added entries were looked up.
+func (e *backendEntries) removedResolvedEntriesByURL(plan *config.ReloadPlan) map[string]*backendEntry {
+	entriesByURL := map[string]*backendEntry{}
 	for _, position := range plan.RemovedEntryRunningPositions {
-		entry := e.entriesInConfigOrder[position]
-		if !entry.entryConfig.Resolve {
-			continue
-		}
-		for _, backend := range entry.yieldedBackends {
-			if dialedAddress, err := netip.ParseAddrPort(backend.Addr); err == nil {
-				addressesByURL[entry.entryConfig.Url] = append(addressesByURL[entry.entryConfig.Url], dialedAddress.Addr())
-			}
+		if entry := e.entriesInConfigOrder[position]; entry.entryConfig.Resolve && entriesByURL[entry.entryConfig.Url] == nil {
+			entriesByURL[entry.entryConfig.Url] = entry
 		}
 	}
-	return addressesByURL
+	return entriesByURL
 }
 
 // applyReload makes the plan's next entries the running ones, a kept entry with the Backends it already yielded and no
 // Lookup, and returns the next Backend list.
-func (e *backendEntries) applyReload(plan *config.ReloadPlan, addedEntries []*backendEntry) ([]*pool.Backend, types.AppliedReload) {
+func (e *backendEntries) applyReload(plan *config.ReloadPlan, added addedEntries) ([]*pool.Backend, types.AppliedReload) {
+	replacedEntriesByURL := e.removedResolvedEntriesByURL(plan)
+	for i, entry := range added.entries {
+		if replacedEntry := replacedEntriesByURL[entry.entryConfig.Url]; len(entry.yieldedBackends) == 0 && replacedEntry != nil && len(replacedEntry.yieldedBackends) > 0 {
+			e.keepTheReplacedEntrysAddresses(entry, replacedEntry, added.lookupOutcomes[i])
+			continue
+		}
+		entry.logAStartWithNoBackends(added.lookupOutcomes[i])
+	}
 	runningBackends := e.backendList()
 	e.lookup = plan.NextConfig.LookupFunc
 	nextEntries := make([]*backendEntry, len(plan.NextConfig.Backends))
@@ -256,7 +284,7 @@ func (e *backendEntries) applyReload(plan *config.ReloadPlan, addedEntries []*ba
 		nextEntries[kept.NextPosition] = e.entriesInConfigOrder[kept.RunningPosition]
 	}
 	for i, nextPosition := range plan.AddedEntryNextPositions {
-		nextEntries[nextPosition] = addedEntries[i]
+		nextEntries[nextPosition] = added.entries[i]
 	}
 	e.entriesInConfigOrder = nextEntries
 	nextBackends := e.backendList()

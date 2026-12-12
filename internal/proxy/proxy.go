@@ -14,6 +14,7 @@ import (
 	"github.com/aaydin-tr/divisor/middleware"
 	"github.com/aaydin-tr/divisor/pkg/config"
 	"github.com/aaydin-tr/divisor/pkg/helper"
+	probe "github.com/aaydin-tr/divisor/pkg/http"
 	"github.com/aaydin-tr/divisor/pkg/logger"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
@@ -539,7 +540,7 @@ func NewProxyClient(entryConfig *config.Backend, dialedAddress string, customHea
 	if entryConfig == nil {
 		return nil
 	}
-	return NewProxyClientDialing(entryConfig, dialedAddress, customHeaders, helper.DialReachingIPv6Addresses(newBackendDialer(entryConfig.DNSCacheDuration)))
+	return NewProxyClientDialing(entryConfig, dialedAddress, customHeaders, probe.DialReachingIPv6Addresses(newBackendDialer(entryConfig.DNSCacheDuration)))
 }
 
 // NewProxyClientDialing is NewProxyClient opening the Backend's connections with dialTCP, which gives up on a dial

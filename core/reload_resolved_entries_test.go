@@ -205,6 +205,54 @@ func TestAReloadChangingAResolvedEntryWhoseLookupFailsKeepsTheReplacedEntrysAddr
 	assert.Equal(t, []string{"10.0.0.3:8080", "other:8080"}, statAddresses(b), "the first answer takes over")
 }
 
+func TestAReloadChangingAResolvedEntryWhoseLookupFindsNoAddressKeepsTheReplacedEntrysAddresses(t *testing.T) {
+	lookups := &lookupTable{}
+	lookups.answer("app", "10.0.0.1", "10.0.0.2")
+	b := NewBalancer(resolvedConfig(config.WeightedRoundRobinType, alwaysAlive, lookups, []string{"app:8080"}, 0), nil, mocks.CreateNewMockProxy)
+	defer b.Shutdown() //nolint:errcheck
+	lookups.answer("app")
+	applicationLog := observeApplicationLog(t)
+	nextConfig := resolvedConfig(config.WeightedRoundRobinType, alwaysAlive, lookups, []string{"app:8080"}, 0)
+	nextConfig.Backends[0].Weight = 3
+
+	b.ApplyReload(&config.ReloadPlan{NextConfig: nextConfig, AddedEntryNextPositions: []int{0}, RemovedEntryRunningPositions: []int{0}})
+
+	assert.Equal(t, []string{"10.0.0.1:8080", "10.0.0.2:8080"}, statAddresses(b), "kept until 30 seconds without an address")
+	warnings := applicationLog.FilterMessage("Lookup found no address, the entry keeps the addresses of the entry it replaces").All()
+	require.Len(t, warnings, 1)
+	assert.Equal(t, "app:8080", warnings[0].ContextMap()["entry"])
+	b.LookUpResolvedEntries()
+	assert.Equal(t, []string{"10.0.0.1:8080", "10.0.0.2:8080"}, statAddresses(b), "a pass that still finds none keeps them")
+}
+
+func TestAReloadWhoseLookupFailsKeepsTheAddressesALookupPassGaveTheReplacedEntryMeanwhile(t *testing.T) {
+	lookups := &lookupTable{}
+	lookups.answer("app", "10.0.0.1", "10.0.0.2")
+	b := NewBalancer(resolvedConfig(config.WeightedRoundRobinType, alwaysAlive, lookups, []string{"app:8080"}, 0), nil, mocks.CreateNewMockProxy)
+	defer b.Shutdown() //nolint:errcheck
+	reloadLookups := &lookupTable{}
+	reloadLookups.fail("app", errors.New("server misbehaving"))
+	blockedReloadLookup := newBlockingLookup(reloadLookups)
+	blockedReloadLookup.blocking.Store(true)
+	defer blockedReloadLookup.releaseLookups()
+	nextConfig := resolvedConfig(config.WeightedRoundRobinType, alwaysAlive, reloadLookups, []string{"app:8080"}, 0)
+	nextConfig.LookupFunc = blockedReloadLookup.lookup
+	nextConfig.Backends[0].Weight = 3
+
+	reloadApplied := make(chan struct{})
+	go func() {
+		defer close(reloadApplied)
+		b.ApplyReload(&config.ReloadPlan{NextConfig: nextConfig, AddedEntryNextPositions: []int{0}, RemovedEntryRunningPositions: []int{0}})
+	}()
+	<-blockedReloadLookup.firstBlocked
+	lookups.answer("app", "10.0.0.9")
+	b.LookUpResolvedEntries()
+	blockedReloadLookup.releaseLookups()
+	<-reloadApplied
+
+	assert.Equal(t, []string{"10.0.0.9:8080"}, statAddresses(b), "the addresses the replaced entry held when the Reload applied")
+}
+
 func TestAReloadAddingAResolvedEntryWhoseLookupFailsIsAppliedAndALaterPassFillsIt(t *testing.T) {
 	lookups := &lookupTable{}
 	lookups.fail("app", errors.New("server misbehaving"))

@@ -132,3 +132,24 @@ func TestProbeTimeoutBoundsTheDial(t *testing.T) {
 	assert.Positive(t, dialBudget.Load(), "the dial is bounded")
 	assert.LessOrEqual(t, time.Duration(dialBudget.Load()), probeTimeout, "the dial only gets what is left of the Probe timeout")
 }
+
+func TestDialReachingIPv6AddressesReachesAnIPv6AddressAndKeepsAHostnameOnIPv4(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback here: %v", err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	dial := DialReachingIPv6Addresses(&fasthttp.TCPDialer{})
+
+	conn, err := dial("[::1]:"+port, time.Second)
+	if err != nil {
+		t.Fatalf("an IPv6 address was not reached: %v", err)
+	}
+	conn.Close()
+
+	if conn, err := dial("localhost:"+port, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("a hostname was dialed beyond IPv4: only [::1] listens on this port")
+	}
+}

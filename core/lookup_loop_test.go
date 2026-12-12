@@ -109,7 +109,7 @@ func TestAnAddressALookupRemovesLeavesStatsWhileItsRequestInFlightGetsItsRespons
 func TestAnAddressThatLeftAndReturnedIsANewBackend(t *testing.T) {
 	lookups := &lookupTable{}
 	lookups.answer("app", "10.0.0.1", "10.0.0.2")
-	b := NewBalancer(resolvedConfig(config.LeastResponseTimeType, alwaysAlive, lookups, []string{"app:8080"}, 0), nil, mocks.CreateNewMockProxy)
+	b := NewBalancer(resolvedConfig(config.RoundRobinType, alwaysAlive, lookups, []string{"app:8080"}, 0), nil, mocks.CreateNewMockProxy)
 	defer b.Shutdown() //nolint:errcheck
 	for range 4 {
 		b.Serve()(mocks.RequestFrom("10.1.0.1"))

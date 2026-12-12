@@ -71,6 +71,7 @@ their state, once. Every line has the entry's `url` in `entry`:
 | `Lookup found no address for 30 seconds, the entry has no Backends` | `warn` | Every lookup for 30 seconds found no address: the entry's Backends, listed in `removed`, are removed |
 | `Lookup failed, the entry starts with no Backends` | `warn` | At startup, or when a Reload adds the entry: its first lookup failed (`error`) |
 | `Lookup failed, the entry keeps the addresses of the entry it replaces` | `warn` | A Reload changed the entry, keeping its `url`, and its first lookup failed (`error`): it starts with the old entry's addresses |
+| `Lookup found no address, the entry keeps the addresses of the entry it replaces` | `warn` | A Reload changed the entry, keeping its `url`, and its first lookup found no address: it starts with the old entry's addresses, until 30 seconds without one |
 | `Lookup found no address, the entry starts with no Backends` | `warn` | At startup, or when a Reload adds the entry: its first lookup found no address |
 
 At `debug` level divisor also logs every Streamed response's end

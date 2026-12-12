@@ -168,7 +168,7 @@ address (`netip.Addr.Compare`, so `10.0.0.9` before `10.0.0.10`), none when the 
 or found no address (a warning names the entry). `newEntries` runs the Lookups of the Resolved
 entries it builds concurrently (`lookUpResolvedEntriesConcurrently`), before any Backend exists,
 so at boot the first Probe round covers the resolved Backends; an entry added by a Reload is
-looked up the same way inside `applyReload`. After that the Lookup loop keeps it following DNS (below). It is the one place that knows which Backends
+looked up the same way by `newAddedEntries`, before `applyReload`. After that the Lookup loop keeps it following DNS (below). It is the one place that knows which Backends
 belong to which entry: `bootBackendList()` builds the Backend list (entries in config
 order, each entry's Backends in its own order: the order of `/stats`, the boot Indexes
 `0..n-1` and the Pool's Address occurrence count), `applyReload(plan)` moves a kept entry
@@ -178,7 +178,7 @@ added and removed, so a Resolved entry's resolved ones, and the kept Backend cou
 Pool gets both lists through `NewPool` and `ReplaceBackends` and knows nothing of entries.
 `loadBalancer.newBackend(entryConfig, dialedAddress)` builds each Backend: `Addr` and the
 proxy client's dialed address are the entry's `url` or `ip:port` (IPv6 bracketed; both dialers go through
-`helper.DialReachingIPv6Addresses`, since fasthttp's `DialTimeout` keeps IPv4 addresses only), the Probe asks
+`http.DialReachingIPv6Addresses` in `pkg/http`, since fasthttp's `DialTimeout` keeps IPv4 addresses only), the Probe asks
 `entryConfig.ProbeURLAt(dialedAddress)`, and `ProbeHost` and the `Host` per Attempt are the entry's `url`.
 
 The Lookup (`types.Lookup(hostname) types.LookupOutcome`: addresses, no address found = empty
@@ -206,9 +206,10 @@ up no Probe round, request or Reload), then takes `backendSetChangesMu` again to
 changed, hands it to `Pool.ReplaceBackends`, which Probes and Joins the added Backends with never-used
 Indexes before the removed ones Leave (their requests in flight finish). `backendSetChangesMu` is the
 one-at-a-time lock between a Lookup pass's apply and `ApplyReload`'s apply: `ApplyReload` looks its added
-entries up first with no lock held (`backendEntries.newAddedEntries`; an added Resolved entry whose Lookup fails
-starts with the addresses of a removed Resolved entry at the same `url`, read under the lock beforehand:
-`addressesOfRemovedResolvedEntries`), then takes it for `applyReload` and the Pool's replace. `applyLookupOutcome` is where an outcome meets an entry: an answer with addresses
+entries up first with no lock held (`backendEntries.newAddedEntries`, which logs nothing), then takes it for
+`applyReload` and the Pool's replace. Under the lock, an added Resolved entry whose Lookup failed or found no address
+starts with the Backends' addresses of the removed Resolved entry at the same `url` as it stands then
+(`keepTheReplacedEntrysAddresses`; "no address" continues that entry's `noAddressSince`), else logs its empty start. `applyLookupOutcome` is where an outcome meets an entry: an answer with addresses
 makes the entry's Backends that set (an address already there keeps its Backend, a new one gets one, a
 returning one is a new Backend) and logs info `Lookup applied` (`entry`, `added`, `removed` addresses) only
 when the set changed; a failed one or one finding no address follows the next paragraph. The Lookup used is the last

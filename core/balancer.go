@@ -132,10 +132,8 @@ func (l *loadBalancer) newBackend(entryConfig *config.Backend, dialedAddress str
 }
 
 func (l *loadBalancer) ApplyReload(plan *config.ReloadPlan) types.AppliedReload {
-	l.backendSetChangesMu.Lock()
-	addressesOfRemovedResolvedEntries := l.backendEntries.addressesOfRemovedResolvedEntries(plan)
-	l.backendSetChangesMu.Unlock()
-	addedEntries := l.backendEntries.newAddedEntries(plan, addressesOfRemovedResolvedEntries)
+	// Looked up before the lock: a DNS query never holds it (ADR 0015).
+	addedEntries := l.backendEntries.newAddedEntries(plan)
 	l.backendSetChangesMu.Lock()
 	defer l.backendSetChangesMu.Unlock()
 	nextConfig := plan.NextConfig
