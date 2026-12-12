@@ -16,6 +16,7 @@ import (
 	"github.com/aaydin-tr/divisor/pkg/helper"
 	probe "github.com/aaydin-tr/divisor/pkg/http"
 	"github.com/aaydin-tr/divisor/pkg/logger"
+	"github.com/aaydin-tr/divisor/pkg/trustedproxy"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
 )
@@ -272,7 +273,7 @@ func appendForwardedFor(req *fasthttp.Request, tcpPeerAddress []byte) {
 	}
 	chain := make([]byte, 0, len(tcpPeerAddress)+len(prior)*16)
 	for _, value := range prior {
-		if len(bytes.TrimSpace(value)) == 0 {
+		if trustedproxy.IsAForwardedForLineWithoutEntries(value) {
 			continue
 		}
 		chain = append(chain, value...)

@@ -278,8 +278,8 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   touching the address or a header, and a peer that is not trusted before the header: no allocation either way) and, for a
   Trusted proxy, runs the walk `trustedproxy.List.ClientIP(tcpPeer, forwardedForLines)` (`pkg/trustedproxy/client_ip.go`,
   pure) on `PeekAll("X-Forwarded-For")`: the request as it arrived, before hop-by-hop handling. The walk reads the lines
-  from the last to the first and each from the right (`cutRightmostEntry`; an empty or whitespace line is dropped as
-  `appendForwardedFor` drops it, by `bytes.TrimSpace`, while an entry is trimmed of spaces and tabs only, RFC 9110's optional
+  from the last to the first and each from the right (`cutRightmostEntry`; an empty or whitespace line is dropped by
+  `trustedproxy.IsAForwardedForLineWithoutEntries`, the rule `appendForwardedFor` drops it by too, while an entry is trimmed of spaces and tabs only, RFC 9110's optional
   whitespace (`trimOptionalWhitespace`), so one set off by any other whitespace is not an address; no cap on entries): a Trusted proxy's address is passed over, the first entry that is not
   one is the Client IP, the leftmost when all are, and an entry that is not an address (an empty element included) returns
   the last address reached, the TCP peer at the right end. `addressOfEntry` is the one place that decides what an address is

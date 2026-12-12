@@ -17,8 +17,7 @@ func (l List) ClientIP(tcpPeer netip.Addr, forwardedForLines [][]byte) netip.Add
 	lastAddressReached := tcpPeer
 	for lineIndex := len(forwardedForLines) - 1; lineIndex >= 0; lineIndex-- {
 		entriesLeft := forwardedForLines[lineIndex]
-		// The rule internal/proxy's appendForwardedFor drops a line by: the walk reads the chain the Backend receives.
-		if len(bytes.TrimSpace(entriesLeft)) == 0 {
+		if IsAForwardedForLineWithoutEntries(entriesLeft) {
 			continue
 		}
 		for lineHasEntriesLeft := true; lineHasEntriesLeft; {
@@ -35,6 +34,12 @@ func (l List) ClientIP(tcpPeer netip.Addr, forwardedForLines [][]byte) netip.Add
 		}
 	}
 	return lastAddressReached
+}
+
+// IsAForwardedForLineWithoutEntries is the one rule by which a line is dropped, from the chain divisor forwards and
+// from the walk alike, so the walk reads the chain the Backend receives.
+func IsAForwardedForLineWithoutEntries(line []byte) bool {
+	return len(bytes.TrimSpace(line)) == 0
 }
 
 func cutRightmostEntry(entries []byte) (entriesLeft, rightmostEntry []byte, hasEntriesLeft bool) {
