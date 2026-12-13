@@ -222,15 +222,22 @@ proxy timeout) twice: the timeout model and the L6 cancellation note.
   and capped by `max_request_body_size` (rejecting an oversized body up
   front needs the buffer); streamed uploads reopen that 413-enforcement
   design and are additive later.
-- [ ] End open streams when the drain begins — **post-1.0**. Today nothing
-  ends a Streamed response on shutdown, so one still open at
-  `graceful_shutdown_timeout` makes divisor exit 1, skipping the monitoring
-  and balancer shutdown steps, and that stream gets no Access log line; a
-  k8s rollout with live SSE clients logs a failure every time (documented
-  for 1.0 in ADR 0007, decided 2026-10-29). Fix: once shutdown begins, end
-  every open stream (EventSource clients reconnect on their own) so the
-  drain finishes and exits 0 (needs a way to reach every open
-  `streamedBody` from `performGracefulShutdown`).
+- [x] End open event streams when the drain begins — shipped as the first
+  ticket of WebSockets (features.md F10, ADR 0017, decided 2026-12-13).
+  Before, nothing ended a Streamed response on shutdown, so one still open
+  at `graceful_shutdown_timeout` made divisor exit 1, skipping the
+  monitoring and balancer shutdown steps, with no Access log line for it.
+  Now graceful shutdown begins the drain (`LoadBalancer.BeginDrain`) after
+  Reloads and the Lookup loop stop and before the server stops: every open
+  event stream (`text/event-stream`; EventSource clients reconnect on their
+  own) is cut with its Access log line and the end cause `shutdown`, and one
+  that opens after that is cut as it opens, so the drain finishes and exits
+  0. The registry of what the drain ends (`openEventStreamsAndWebSockets` in
+  `internal/proxy/drain.go`) is the one open WebSockets join. A Streamed
+  response of any other type runs through the drain like a buffered
+  request, since the streaming rule also catches a download without a
+  declared length; one still open at the timeout exits 1 as before.
+  Integration: `TestSIGTERMCutsAnOpenEventStream`.
 - [ ] `server.write_timeout` no longer capping streams — **post-1.0,
   optional**. Today a non-zero `write_timeout` caps a Streamed response's
   whole lifetime on both stacks (one fixed write deadline per response;

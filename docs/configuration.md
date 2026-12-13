@@ -57,9 +57,9 @@ hostname resolves to instead: see [Backends from DNS](#backends-from-dns).
 | `backends[].health_check_path` | string | `/` | 0.1.0 | yes | Path each Probe requests with a `GET`; it must start with `/`, anything else is a startup error. Redirects are not followed |
 | `backends[].health_check_status` | int | any 2xx or 3xx | 1.0.0 | yes | The exact status a Probe must answer (e.g. `204`); any other status is a failed Probe. Must be 200-599; `0` means unset |
 | `backends[].weight` | int | - | 0.1.0 | yes | Share of traffic under `w-round-robin`, which requires a positive weight on every Backend (a single Backend may leave it unset: it defaults to `1`); only the ratio counts, so `100` and `200` share traffic like `1` and `2`. Above `1000` once every weight is divided by their greatest common divisor is a startup error. On a `resolve: true` entry it is the weight of each of its Backends, so the entry's share grows with its number of addresses. Other Balancers ignore it |
-| `backends[].max_conn` | int | `512` | 0.1.0 | yes | Max connections divisor opens to this Backend; an open Streamed response holds one. `0` or negative means the default |
+| `backends[].max_conn` | int | `512` | 0.1.0 | yes | Max connections divisor opens to this Backend; an open Streamed response holds one. An open [WebSocket](#websockets)'s connection is not counted. `0` or negative means the default |
 | `backends[].max_conn_timeout` | duration | `30s` | 0.1.0 | yes | How long a request waits for a free connection when all `max_conn` are busy. `0` or negative means the default |
-| `backends[].max_conn_duration` | duration | `10s` | 0.1.0 | yes | A connection to the Backend is closed once it has been open this long. `0` or negative means the default |
+| `backends[].max_conn_duration` | duration | `10s` | 0.1.0 | yes | A connection to the Backend is closed once it has been open this long. It does not apply to an open [WebSocket](#websockets)'s connection. `0` or negative means the default |
 | `backends[].max_idle_conn_duration` | duration | `10s` | 0.1.0 | yes | An idle connection to the Backend is closed after this long. `0` or negative means the default |
 | `backends[].max_idemponent_call_attempts` | int | `5` | 0.1.0 | yes | How many times divisor sends an idempotent request (`GET`, `HEAD`, `PUT`) to this same Backend, the first send included, when its connection fails once the request is on it. These sends again, Repeats, never go to another Backend: that is the [Retry](#retry), for a request divisor could not connect to its Backend at all. The key is spelled `idemponent`. `0` or negative means the default |
 
@@ -210,13 +210,15 @@ no effect under `http_version: http2`.
 
 | Key | Type | Default | Since | Reload | Description |
 | --- | --- | --- | --- | --- | --- |
-| `server.concurrency` | int | `262144` | 0.3.0 | no | Max client connections served at once. HTTP/1.1 path only. `0` or negative means the default |
+| `server.concurrency` | int | `262144` | 0.3.0 | no | Max client connections served at once. A client connection carrying an open [WebSocket](#websockets) is not counted. HTTP/1.1 path only. `0` or negative means the default |
 | `server.max_idle_worker_duration` | duration | `10s` | 0.3.0 | no | How long an idle worker of the connection worker pool is kept. HTTP/1.1 path only. `0` or negative means the default |
 | `server.tcp_keepalive_period` | duration | Go's `15s` | 0.3.0 | no | TCP keep-alive period for accepted client connections, on both paths. `0` or negative keeps Go's default |
 | `server.disable_keepalive` | bool | `false` | 0.3.0 | no | Close each client connection after its first response |
 | `server.disable_response_batching` | bool | `false` | 1.1.0 | no | Turn off response batching. Divisor batches only when Go runs it on 2 CPUs or fewer (`GOMAXPROCS` of 2 or less): on a machine or CPU set (`docker run --cpuset-cpus`) with 2 CPUs or fewer, under a CPU limit of 2 or less such as Kubernetes `limits.cpu: 1` (Go rounds a limit under 2 up to 2), or with the environment variable `GOMAXPROCS` set to 2 or less. It then lets the other ready requests run before it writes each response, so the responses go out together: measured to raise the requests per second it serves and lower latency under load, whether one client holds many connections or many clients hold one each, with no measured cost for a single client. On 3 CPUs or more divisor never batches, so this key changes nothing there. HTTP/1.1 path only |
 | `server.disable_retry` | bool | `false` | 1.2.0 | no | `true` turns off the [Retry](#retry): a request whose Backend divisor cannot connect to gets `502` at once instead of going to another Alive Backend. Changing it needs a restart |
-| `server.max_conns_per_ip` | int | unlimited | 1.0.0 | no | Max concurrent connections from one address. It counts the address a connection comes from, before any request is read, so behind a proxy it limits the proxy, not its clients (see [The Client IP behind a trusted proxy](#the-client-ip-behind-a-trusted-proxy)). HTTP/1.1 path only. `0` or negative means unlimited |
+| `server.disable_websockets` | bool | `false` | 1.2.0 | no | `true` stops divisor from forwarding [WebSockets](#websockets): a WebSocket handshake (the request a client sends to open a WebSocket: a `GET` with `Connection: Upgrade` and `Upgrade: websocket`) reaches the Backend as a plain `GET` without its `Upgrade` header, as in divisor 1.1. Changing it needs a restart |
+| `server.websocket_idle_timeout` | duration | `5m` | 1.2.0 | no | Closes a [WebSocket](#websockets) after this long with no byte passed on in either direction, or with a write to one side blocked that long (a peer that stopped reading). Any byte counts, ping and pong frames included, so an app that pings more often keeps its WebSockets open; an app silent for longer needs a larger value. No other timeout applies to an open WebSocket: `read_timeout`, `write_timeout`, `idle_timeout` and `backends[].max_conn_duration` do not. `0` means the default; negative is a startup error; there is no unlimited setting. Changing it needs a restart |
+| `server.max_conns_per_ip` | int | unlimited | 1.0.0 | no | Max concurrent connections from one address. It counts the address a connection comes from, before any request is read, so behind a proxy it limits the proxy, not its clients (see [The Client IP behind a trusted proxy](#the-client-ip-behind-a-trusted-proxy)). A client's open [WebSocket](#websockets) counts until it closes. HTTP/1.1 path only. `0` or negative means unlimited |
 | `server.max_requests_per_conn` | int | unlimited | 1.0.0 | no | Max requests served on one keep-alive connection before it is closed. HTTP/1.1 path only. `0` or negative means unlimited |
 | `server.read_buffer_size` | int | `4096` | 1.0.0 | no | Per-connection read buffer in bytes; it bounds the request header size, so raise it for large cookies or JWTs. HTTP/1.1 path only. `0` or negative means the default |
 | `server.write_buffer_size` | int | `4096` | 1.0.0 | no | Per-connection write buffer in bytes. HTTP/1.1 path only. `0` or negative means the default |
@@ -229,9 +231,9 @@ no effect under `http_version: http2`.
 | `server.read_timeout` | duration | unlimited | 0.3.0 | no | Time allowed to read a request body once its headers are in. For an HTTP/1.1 client under `http_version: http2` it bounds the whole request instead, headers included, from where `read_header_timeout` starts. The default leaves it unlimited, so slow large uploads keep working. `0` means unlimited |
 | `server.write_timeout` | duration | unlimited | 0.3.0 | no | Time allowed to write a response. A non-zero value also caps a whole [Streamed response](#streamed-responses). `0` means unlimited |
 | `server.idle_timeout` | duration | `120s` | 0.3.0 | no | How long a keep-alive connection waits for its next request before divisor closes it. An HTTP/2 connection waits whenever no request is in progress on it, and a request is in progress only once all its headers are in, so this also bounds an HTTP/2 client that sends its headers slowly. `0` means the default; negative is a startup error |
-| `server.proxy_timeout` | duration | `60s` | 1.0.0 | no | Bound on the time a request spends at its Backends (connecting and the full round trip); expiry answers `504`. One bound covers every attempt: a [Retry](#retry) gets only what is left of it, so a request never outlasts it by being Retried. Connecting to a Backend also ends after 3 seconds, which counts as a failed connection (`502`, or a Retry); a connection attempt this bound cuts short answers `504`. For a Streamed response it bounds the time to the status and headers. `0` or negative means the default: there is no unlimited setting, so a hung Backend cannot hold a connection forever |
+| `server.proxy_timeout` | duration | `60s` | 1.0.0 | no | Bound on the time a request spends at its Backends (connecting and the full round trip); expiry answers `504`. One bound covers every attempt: a [Retry](#retry) gets only what is left of it, so a request never outlasts it by being Retried. Connecting to a Backend also ends after 3 seconds, which counts as a failed connection (`502`, or a Retry); a connection attempt this bound cuts short answers `504`. For a Streamed response it bounds the time to the status and headers, and for a [WebSocket](#websockets) the time to the Backend's answer to its handshake. `0` or negative means the default: there is no unlimited setting, so a hung Backend cannot hold a connection forever |
 | `server.max_request_body_size` | int | `4194304` (4 MiB) | 1.0.0 | no | Max request body in bytes; a larger body is answered `413` and never reaches a Backend. `0` or negative means the default |
-| `server.graceful_shutdown_timeout` | duration | `30s` | 1.0.0 | no | Budget for draining in-flight requests on `SIGINT`/`SIGTERM`; hitting it makes divisor exit with status 1. `0` means the default; negative is a startup error |
+| `server.graceful_shutdown_timeout` | duration | `30s` | 1.0.0 | no | Budget for draining in-flight requests on `SIGINT`/`SIGTERM`; hitting it makes divisor exit with status 1. Open event streams are cut (see [Streamed responses](#streamed-responses)) and open WebSockets are closed (see [WebSockets](#websockets)) when the drain begins, each with its Access log line, so a restart never waits for them; a WebSocket handshake its Backend accepts after that is answered `503` instead, so its client reconnects to another instance. `0` means the default; negative is a startup error |
 | `server.dns_cache_duration` | duration | `60s` | 1.0.0 | no | How long the IP address of a Backend listed by hostname is reused, by the proxy and by Probes, before resolving again. Set a few seconds when Backend IPs churn, e.g. Kubernetes pods listed by name. Does nothing for a `resolve: true` entry, whose Backends are addresses (see [Backends from DNS](#backends-from-dns)). `0` means the default; negative is a startup error |
 
 ### Streaming
@@ -582,9 +584,9 @@ except that it does not read the certificate files; a
   address; the entry is named by its index
 - **Negative durations**: `health_checker_timeout`, `resolve_interval`,
   `server.read_header_timeout`, `server.idle_timeout`,
-  `server.graceful_shutdown_timeout`, `server.dns_cache_duration` and
-  `server.stream_idle_timeout` reject a negative value instead of falling back
-  to the default
+  `server.graceful_shutdown_timeout`, `server.dns_cache_duration`,
+  `server.stream_idle_timeout` and `server.websocket_idle_timeout` reject a
+  negative value instead of falling back to the default
 
 ## Reload
 
@@ -745,18 +747,142 @@ response is buffered exactly as with streaming off. A Streamed response:
 - is aborted, Backend connection included, the moment its client disconnects
   (an HTTP/1.1 client half-closing its connection counts as disconnecting)
 - never looks complete to the client when it ends any way but the Backend
-  finishing it (idle timeout, Backend failure, write timeout): HTTP/2 resets
-  the stream, HTTP/1.1 closes the connection without the final chunk
+  finishing it (idle timeout, Backend failure, write timeout, graceful
+  shutdown): HTTP/2 resets the stream, HTTP/1.1 closes the connection without
+  the final chunk
 - holds one Backend connection while open, so `backends[].max_conn` caps
   concurrent streams per Backend
 - drops the Backend's trailers
-- keeps graceful shutdown waiting: a stream still open at
+- is cut the moment graceful shutdown begins (`SIGINT`/`SIGTERM`) if it is an
+  event stream (`text/event-stream`), with its Access log line, so a restart
+  with live Server-Sent Events clients does not wait out
+  `server.graceful_shutdown_timeout`; an event stream that opens after that is
+  cut as it opens, and the client's EventSource reconnects on its own
+- keeps graceful shutdown waiting like any request if it is of any other type,
+  such as a download without a `Content-Length`: one still open at
   `server.graceful_shutdown_timeout` makes divisor exit with status 1
 
 On HTTP/1.1, a request pipelined behind an open stream is not served: the
 connection closes after the stream and the client must resend it. What a
 Middleware sees of a Streamed response is in
 [Middleware](middleware.md#streamed-responses).
+
+## WebSockets
+
+A WebSocket is a long-lived connection on which a client and a server both
+send messages whenever they like: what a browser opens with
+`new WebSocket("wss://...")` for live updates, notifications or chat. The
+client opens it with a **WebSocket handshake**, an HTTP/1.1 `GET` with
+`Connection: Upgrade` and `Upgrade: websocket`; when the server answers
+`101 Switching Protocols`, the connection stops carrying HTTP and carries the
+WebSocket instead. Divisor forwards WebSockets with no configuration, under
+both `server.http_version` values. `server.disable_websockets: true` turns
+this off: a handshake then reaches the Backend as a plain `GET` without its
+`Upgrade` header, as in divisor 1.1.
+
+**Upgrading from 1.1?** Two things change with no config edit. A handshake
+used to reach the Backend as a plain `GET`, so no WebSocket ever opened
+through divisor; now a Backend that accepts it opens one. And a restart now
+closes open WebSockets and cuts open event streams at once, instead of
+waiting for them (see [On shutdown](#on-shutdown) below).
+
+### The handshake
+
+Divisor takes a request for a WebSocket handshake when it is an HTTP/1.1
+`GET` whose `Connection` header lists `upgrade` and whose `Upgrade` header is
+`websocket`, in any letter case. A `GET` with a body is never one. Divisor
+checks nothing else: `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Origin`,
+subprotocols and extensions are your Backend's to accept or refuse.
+
+- **It is forwarded like any request.** The Balancer picks its Backend (under
+  `ip-hash`, the Backend the client's other requests go to), and the Backend
+  receives it prepared as any request is (`X-Forwarded-For`, the
+  [forwarding headers](#forwarding), `Host`, your
+  [custom headers](#custom-headers)) with `Connection: Upgrade` and
+  `Upgrade: websocket` on top. Divisor opens a new connection to the Backend
+  for each handshake.
+- **The [Retry](#retry) applies**: when divisor cannot connect to the
+  Backend, the handshake goes to another Alive Backend, unless
+  `server.disable_retry` is set. Once divisor has connected, the handshake is
+  never sent again.
+- **`server.proxy_timeout`** bounds the wait for the Backend's answer: none
+  in time is `504`. Under `least-response-time`, that wait is the response
+  time the handshake counts for its Backend, however long the WebSocket then
+  stays open.
+- **Only the Backend's `101` with `Upgrade: websocket` opens a WebSocket.**
+  Any other answer (`400`, `401`, `403`, `426`, ...) goes back to the client
+  as an ordinary response, read whole whatever `server.streaming` says. A
+  `101` that switches to another protocol is answered `502`.
+- **A Middleware** sees the handshake in `OnRequest` and can refuse it, and
+  sees the Backend's `101` in `OnResponse`, but no byte after it: see
+  [Middleware](middleware.md#websockets).
+
+Once the Backend answers `101`, divisor sends the `101` to the client and
+copies bytes both ways between the client and that Backend connection. It
+reads no message: subprotocols, extensions and compression pass untouched.
+
+- **Under `http_version: http2`**, a browser opens its WebSocket on an
+  HTTP/1.1 connection over TLS, which divisor answers on the same port.
+  Divisor does not offer WebSocket over HTTP/2, and a browser that is not
+  offered it uses HTTP/1.1 by itself.
+- **No other upgrade is forwarded.** A request asking to switch to any other
+  protocol (`Upgrade: h2c`, or `websocket` together with another one) reaches
+  the Backend as a plain request without its `Upgrade` header, as every
+  request did before 1.2, so a client cannot switch its connection to a
+  protocol divisor cannot follow.
+
+### How long a WebSocket stays open
+
+A WebSocket ends when the client or the Backend closes its connection or the
+connection fails, when no byte has passed for `server.websocket_idle_timeout`
+(5 minutes by default), or when divisor shuts down. Either way divisor closes
+both connections at once.
+
+- **Any byte keeps it open**, ping and pong frames included, in either
+  direction. Most WebSocket libraries can send a ping on an interval; an app
+  that sends nothing, pings included, for longer than the timeout needs a
+  larger `websocket_idle_timeout`. A peer that stops reading is closed by the
+  same timeout: a write to it that stays blocked that long ends the WebSocket.
+- **No other timeout applies** once the connection is switched:
+  `server.read_timeout`, `server.write_timeout` and `server.idle_timeout` do
+  not cut a WebSocket, and `backends[].max_conn_duration` does not close its
+  Backend connection.
+- **Divisor never writes a WebSocket Close frame.** When divisor ends a
+  WebSocket (the idle timeout, a restart, the Backend's connection failing),
+  the client sees its connection closed without one, which a browser reports
+  as close code `1006`, and has to reconnect. A client that reconnects
+  whenever its connection drops handles every case.
+- **A Backend that goes Down keeps its open WebSockets**, and so does one
+  that a [Reload](#reload) or a DNS lookup removes: they run until they end,
+  so a failed health check or a config change disconnects nobody. New
+  handshakes go to the Backends in the rotation.
+
+#### On shutdown
+
+When graceful shutdown begins (`SIGINT`/`SIGTERM`), divisor closes every open
+WebSocket at once, each with its Access log line, so a restart never waits out
+`server.graceful_shutdown_timeout` for them and their clients reconnect to
+another instance. A handshake its Backend accepts after that is answered `503`
+instead. Open event streams are cut at the same moment (see
+[Streamed responses](#streamed-responses)).
+
+### What limits count
+
+- **`server.max_conns_per_ip`** (`http_version: http1`) counts a client's
+  open WebSocket, as the client connection it is, until it closes.
+- **`backends[].max_conn`** and **`server.concurrency`** do not count it: a
+  Backend can hold its `max_conn` connections plus one per open WebSocket.
+- **There is no limit of its own** on open WebSockets: only the process's open
+  file limit bounds them, two connections each. Watch
+  `divisor_open_websockets`, the number open to each Backend (see
+  [Observability](observability.md#open-websockets)).
+- **An open WebSocket counts as a request in flight at its Backend** until it
+  closes, so `least-connection` and `least-response-time` send a Backend that
+  holds many of them fewer new requests of every kind.
+
+Each WebSocket gets one Access log line when it closes, with the bytes it
+carried each way; [Observability](observability.md#access-log) has the line,
+the metrics and the debug line that names why each one closed.
 
 ## Buffering limits
 

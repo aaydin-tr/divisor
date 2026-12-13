@@ -274,12 +274,26 @@ drain before the kubelet sends `SIGKILL`. If you raise
 in the chart's values).
 
 During the drain, every request divisor forwards to a Backend gets its full
-response, unless `graceful_shutdown_timeout` runs out first. divisor also tells
+response, unless `graceful_shutdown_timeout` runs out first. The exceptions
+are the connections that never end by themselves: open WebSockets and open
+event streams (Server-Sent Events, `text/event-stream`) are closed the moment
+the drain begins, so a rollout never waits out the timeout for them, and
+their clients reconnect through the Service to another divisor pod. A
+WebSocket handshake (the request a client sends to open a WebSocket) whose
+Backend accepts it after that is answered `503`, and its client reconnects
+the same way. A download without a declared length is not cut: it is waited
+for like any request. divisor also tells
 clients to stop reusing their connections: each HTTP/1.1 response written
 during shutdown carries `Connection: close`, and an HTTP/2 client gets a
 `GOAWAY`. A client can still see a request fail, for example one sent on a
 keep-alive connection that divisor closes at that moment. A request that fails
 because divisor is shutting down never reached a Backend.
+
+WebSockets need no setting: divisor forwards them by default, and neither the
+chart nor the example manifests set a WebSocket key. A proxy in front of
+divisor has to forward them too. See
+[WebSockets](../configuration.md#websockets) for how long one stays open and
+what it counts against.
 
 Your Backends' pods come and go too. When divisor cannot connect to a Backend
 pod that was deleted or crashed, it sends the request to another Alive Backend
@@ -293,11 +307,12 @@ failed request only if repeating it is safe.
 With a `resolve: true` entry, a pod that is being deleted leaves the DNS
 answer as soon as it starts shutting down, and divisor removes its Backend at
 its next lookup: up to `resolve_interval` later, plus however long your
-cluster DNS caches the answer. Requests in progress on it finish; none is sent
-to it after that. A pod that keeps serving for that long after it receives
-`SIGTERM` (a `preStop` sleep in your app's pods, as divisor's own Deployment
-has) is out of divisor's rotation before it stops, so a scale-down or a
-rollout costs no `502`. A pod that stops at once, or crashes, is the case
+cluster DNS caches the answer. Requests in progress on it finish, and its open
+WebSockets stay open until the pod closes them; none is sent to it after that.
+A pod that keeps serving for that long after it receives `SIGTERM` (a
+`preStop` sleep in your app's pods, as divisor's own Deployment has) is out of
+divisor's rotation before it stops, so a scale-down or a rollout costs no
+`502`. A pod that stops at once, or crashes, is the case
 above.
 
 ## CPU and memory

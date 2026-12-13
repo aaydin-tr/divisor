@@ -109,13 +109,13 @@ func newFasthttpFrontend(t *testing.T, p *testProxy, writeTimeout time.Duration)
 
 func newFasthttpFrontendServing(t *testing.T, serve fasthttp.RequestHandler, writeTimeout time.Duration) frontend {
 	t.Helper()
-	return startFasthttpFrontend(t, NewFasthttpHandler(&stubBalancer{handler: serve}, writeTimeout, false), writeTimeout)
+	return startFasthttpFrontend(t, NewFasthttpHandler(&stubBalancer{handler: serve}, writeTimeout, false, &HandedOverClientConnections{}), writeTimeout)
 }
 
 // newFasthttpBatchingFrontendServing is the HTTP/1.1 listener as divisor runs it on 2 CPUs or fewer: it yields before each response write.
 func newFasthttpBatchingFrontendServing(t *testing.T, serve fasthttp.RequestHandler, writeTimeout time.Duration) frontend {
 	t.Helper()
-	return startFasthttpFrontend(t, NewFasthttpHandler(&stubBalancer{handler: serve}, writeTimeout, true), writeTimeout)
+	return startFasthttpFrontend(t, NewFasthttpHandler(&stubBalancer{handler: serve}, writeTimeout, true, &HandedOverClientConnections{}), writeTimeout)
 }
 
 func startFasthttpFrontend(t *testing.T, handler fasthttp.RequestHandler, writeTimeout time.Duration) frontend {

@@ -22,8 +22,8 @@ goes Down and lets it Rejoin when it recovers, all from one YAML file.
 
 It serves HTTP/1.1 through [fasthttp](https://github.com/valyala/fasthttp) and
 HTTP/2 through Go's `net/http`, terminates TLS itself, and always speaks plain
-HTTP/1.1 to Backends. It does not balance TCP or UDP, and does not support
-HTTP/3, WebSockets or other connection upgrades.
+HTTP/1.1 to Backends. It forwards WebSockets and no other connection upgrade.
+It does not balance TCP or UDP, and does not support HTTP/3.
 
 ## Features
 
@@ -43,6 +43,9 @@ HTTP/3, WebSockets or other connection upgrades.
   updates included)
 - **Streamed responses** (opt-in): Server-Sent Events and large downloads are
   forwarded as their bytes arrive, on HTTP/1.1 and HTTP/2
+- **WebSockets** with no configuration: the request that opens one is
+  balanced like any other, then divisor carries the connection both ways,
+  with an idle timeout and a gauge of open WebSockets per Backend
 - **Middleware in Go**, interpreted at startup: rewrite requests and
   responses, or Short-circuit a request with a response of your own
 - **Retry on another Backend**: a request divisor cannot connect to its

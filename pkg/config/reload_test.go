@@ -297,6 +297,32 @@ backends:
 			changedKeys: []string{"server.disable_retry"},
 		},
 		{
+			name: "the WebSockets switch",
+			next: `
+port: 8000
+health_checker_time: 30s
+server:
+  disable_websockets: true
+backends:
+  - url: a:8080
+  - url: b:8080
+`,
+			changedKeys: []string{"server.disable_websockets"},
+		},
+		{
+			name: "the WebSocket idle timeout",
+			next: `
+port: 8000
+health_checker_time: 30s
+server:
+  websocket_idle_timeout: 20m
+backends:
+  - url: a:8080
+  - url: b:8080
+`,
+			changedKeys: []string{"server.websocket_idle_timeout"},
+		},
+		{
 			name: "the Host the Backend receives",
 			next: `
 port: 8000

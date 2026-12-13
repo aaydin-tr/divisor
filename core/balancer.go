@@ -41,6 +41,13 @@ type LoadBalancer interface {
 	// LookUpResolvedEntries runs one Lookup pass now, as the loop does every resolve_interval.
 	LookUpResolvedEntries()
 	LookupLoop
+	Drain
+}
+
+// Drain is the start of the drain as graceful shutdown sees it.
+type Drain interface {
+	// BeginDrain is proxy.ClientRequestHandler.BeginDrain; graceful shutdown calls it before the server stops.
+	BeginDrain()
 }
 
 // LookupLoop is the Lookup loop as graceful shutdown sees it.
@@ -93,6 +100,7 @@ func NewBalancer(cfg *config.Config, middlewareExecutor *middleware.Executor, pr
 		SendBackendAddressAsHost: cfg.Server.HostHeader == config.HostHeaderBackend,
 		ServesTLS:                cfg.Server.ServesTLS(),
 		TrustedProxies:           cfg.Server.TrustedProxyList,
+		DisableWebSockets:        cfg.Server.DisableWebSockets,
 	}
 	poolAndBalancer := &loadBalancer{
 		newBackendProxy: func(entryConfig *config.Backend, dialedAddress string) proxy.IProxyClient {
@@ -191,6 +199,10 @@ func (l *loadBalancer) retryOnUntriedBackends(ctx *fasthttp.RequestCtx, firstBac
 		failedAttempt = retry
 	}
 	return failedAttempt
+}
+
+func (l *loadBalancer) BeginDrain() {
+	l.clientRequestHandler.BeginDrain()
 }
 
 func (l *loadBalancer) Stats() []types.ProxyStat {

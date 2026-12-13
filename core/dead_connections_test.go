@@ -44,7 +44,7 @@ func startFasthttpFrontend(t *testing.T, balancer LoadBalancer) frontend {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := &fasthttp.Server{Handler: proxy.NewFasthttpHandler(balancer, 0, false), MaxRequestBodySize: 2 * largeBodySize}
+	server := &fasthttp.Server{Handler: proxy.NewFasthttpHandler(balancer, 0, false, &proxy.HandedOverClientConnections{}), MaxRequestBodySize: 2 * largeBodySize}
 	go server.Serve(listener) //nolint:errcheck
 	transport := &http.Transport{}
 	t.Cleanup(func() {

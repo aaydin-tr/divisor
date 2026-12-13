@@ -86,6 +86,8 @@ type BackendMetrics struct {
 	RequestDurations RequestDurationHistogram
 	// Failures counts the Attempts that got no response from the Backend, per Attempt unlike RequestCounts.
 	Failures BackendFailureCounts
+	// OpenWebSockets is the WebSockets switched at the Backend that have not ended.
+	OpenWebSockets int64
 }
 
 // BackendFailureReason is why an Attempt got no response from its Backend (ADR 0014).

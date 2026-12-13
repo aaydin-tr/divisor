@@ -28,6 +28,7 @@ Traffic
 - [ ] [Raise `server.proxy_timeout` for Backends slower than 60s](#backend-requests-time-out-after-60s)
 - [ ] [Raise `server.max_request_body_size` for uploads over 4MB](#request-bodies-are-capped-at-4mb-on-both-stacks)
 - [ ] [Raise `server.idle_timeout` or `server.read_header_timeout` for clients that idle long or send headers slowly](#slow-and-idle-client-connections-are-closed)
+- [ ] [Expect WebSocket handshakes to open WebSockets, or set `server.disable_websockets: true`](#websocket-handshakes-open-websockets)
 - [ ] [Update clients and alerts that expect 500 for a failed proxy](#error-status-codes-changed)
 - [ ] [Check what your Backends read from the request headers](#what-backends-receive-changed)
 
@@ -41,6 +42,7 @@ Process
 - [ ] [Expect startup failures to exit 1](#startup-failures-exit-non-zero)
 - [ ] [Stop divisor with SIGTERM, not SIGHUP](#sighup-reloads-instead-of-terminating)
 - [ ] [Stage config edits outside the live file](#editing-the-config-file-reloads-divisor)
+- [ ] [Expect a restart to close event streams and WebSockets at once](#a-restart-closes-event-streams-and-websockets-at-once)
 
 Middleware
 
@@ -364,6 +366,35 @@ server:
   idle_timeout: 10m
 ```
 
+### WebSocket handshakes open WebSockets
+
+**What changed:** since 1.2.0, divisor forwards WebSockets. A WebSocket
+handshake, the `GET` with `Connection: Upgrade` and `Upgrade: websocket` that
+a client sends to open a WebSocket, used to reach the Backend as a plain
+`GET` without its `Upgrade` header, so no WebSocket ever opened through
+divisor. Now, when the Backend answers it with `101 Switching Protocols`,
+divisor opens the WebSocket and carries the connection's bytes both ways. A
+request asking to switch to any other protocol still loses its `Upgrade`
+header, as before.
+
+**Who is affected:** apps whose Backends serve WebSockets: those endpoints now
+work through divisor, and clients that fell back to something else (long
+polling, for one) stop doing so. Each open WebSocket holds a connection to its
+Backend outside `backends[].max_conn`, and counts as a request in flight there
+until it closes, so `least-connection` and `least-response-time` send that
+Backend fewer new requests.
+
+**What to do:** nothing, to take WebSockets. A WebSocket with no byte either
+way for 5 minutes is closed: raise `server.websocket_idle_timeout` for an app
+that stays silent longer. To keep 1.1's behavior instead, set:
+
+```yaml
+server:
+  disable_websockets: true
+```
+
+See [WebSockets](configuration.md#websockets).
+
 ### Error status codes changed
 
 **What changed:** divisor's own error answers:
@@ -512,6 +543,28 @@ planned restart.
 
 **What to do:** stage the edit in another file, and move it over the config
 file when you mean to apply it.
+
+### A restart closes event streams and WebSockets at once
+
+**What changed:** since 1.2.0, when graceful shutdown begins (`SIGTERM` or
+`SIGINT`), divisor cuts every open event stream (a Streamed response of
+`text/event-stream`, with `server.streaming` on) and closes every open
+WebSocket, each with its Access log line. Earlier releases waited for open
+event streams until `server.graceful_shutdown_timeout`, then exited `1`
+without an Access log line for them. An event stream that opens during the
+shutdown is cut as it opens, and a WebSocket handshake its Backend accepts
+then is answered `503`. Any other Streamed response, such as a download
+without a `Content-Length`, is still waited for.
+
+**Who is affected:** apps with Server-Sent Events or WebSocket clients: at
+every restart their connection ends and they must reconnect. A rollout that
+used to wait out `graceful_shutdown_timeout` for live event streams now ends
+at once and exits `0`.
+
+**What to do:** nothing for event streams: a browser's EventSource reconnects
+by itself. Make sure WebSocket clients reconnect when their connection drops:
+divisor sends them no WebSocket Close frame. See
+[WebSockets](configuration.md#websockets).
 
 ## Middleware
 

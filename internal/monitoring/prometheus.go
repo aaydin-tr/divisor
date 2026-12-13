@@ -33,11 +33,14 @@ var (
 	backendFailuresDescription = prometheus.NewDesc("divisor_backend_failures_total",
 		"Attempts that got no response from the Backend, by reason: connect, timeout, no_free_connection or other",
 		[]string{addressLabel, entryLabel, indexLabel, "reason"}, nil)
+	openWebSocketsDescription = prometheus.NewDesc("divisor_open_websockets",
+		"WebSockets open to the Backend: switched by its 101 and not ended", backendLabels, nil)
 )
 
 var everyDivisorSeriesDescriptions = []*prometheus.Desc{
 	clientConnectionsDescription, backendConnectionsDescription, backendAliveDescription,
 	requestsDescription, requestDurationDescription, backendFailuresDescription,
+	openWebSocketsDescription,
 }
 
 // metricsCollector builds every divisor series from the Metrics read each time /metrics is scraped;
@@ -79,6 +82,7 @@ func (c *metricsCollector) Collect(metrics chan<- prometheus.Metric) {
 		for reason, failureCount := range backend.Failures {
 			counter(backendFailuresDescription, failureCount, address, entry, index, types.BackendFailureReason(reason).String())
 		}
+		gauge(openWebSocketsDescription, float64(backend.OpenWebSockets), address, entry, index)
 	}
 }
 

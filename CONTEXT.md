@@ -59,7 +59,7 @@ A Down Backend returning to the traffic rotation after a successful Probe.
 _Avoid_: recovery, re-add
 
 **Pending request**:
-A request divisor has forwarded to a Backend and not yet received the response for; a Streamed response stays pending until its stream ends. It is what least-connection counts and compares, and what least-response-time weighs each Score by — not TCP connections.
+A request divisor has forwarded to a Backend and not yet received the response for; a Streamed response stays pending until its stream ends, and a WebSocket until it closes. It is what least-connection counts and compares, and what least-response-time weighs each Score by — not TCP connections.
 _Avoid_: in-flight request, active connection, open connection
 
 **Score**:
@@ -123,7 +123,7 @@ The position of an Attempt among all Attempts divisor has routed to one Backend 
 _Avoid_: incremental counter, request counter, request ID
 
 **Access log**:
-One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, the Trusted proxy it came through when the TCP peer is one (`trusted_proxy`), method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend of its last Attempt (the one that served it, failed last, or that a Middleware short-circuited) and that Attempt's Request sequence number, the Backend's entry when it is a Resolved entry (`backend_entry`), the Backends whose Attempts failed before it in Attempt order (`failed_backends`, only when the request was Retried), duration (every Attempt included), and bytes out. Still one line per request however many Attempts it took. A Streamed response's line is written when its stream ends, so it covers the whole stream. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
+One JSON line per request divisor answers, written to stdout, describing who asked and how it was served: Client IP, the Trusted proxy it came through when the TCP peer is one (`trusted_proxy`), method and path as the client sent them (the path raw, without its query: not percent-decoded or normalized; a Middleware rewrite is not logged), status, the Backend of its last Attempt (the one that served it, failed last, or that a Middleware short-circuited) and that Attempt's Request sequence number, the Backend's entry when it is a Resolved entry (`backend_entry`), the Backends whose Attempts failed before it in Attempt order (`failed_backends`, only when the request was Retried), duration (every Attempt included), and bytes out. Still one line per request however many Attempts it took. A Streamed response's line is written when its stream ends, so it covers the whole stream. A WebSocket's line is written when it closes: status 101, the duration of the whole WebSocket, bytes out to the client after the `101`, and `bytes_in`, the bytes to the Backend after the handshake, a field no other line has. Off by default. Application logs go to stderr; the access log is the only thing on stdout.
 _Avoid_: request log, traffic log
 
 **Application log**:
@@ -137,6 +137,14 @@ _Avoid_: admin server, metrics server, stats server
 **Streamed response**:
 A Backend response divisor forwards to the client as bytes arrive instead of buffering it whole — what Server-Sent Events and large downloads need. Opt-in (`server.streaming`); once on, a response streams when it is an event stream (`text/event-stream`) or declares no length, and every other response is still buffered. `OnResponse` sees its status and headers, never its body, and can still Short-circuit before the first body byte; a client disconnect aborts the Backend stream.
 _Avoid_: SSE mode, passthrough, chunked mode
+
+**WebSocket handshake**:
+A client's HTTP/1.1 GET asking to switch its connection to the WebSocket protocol (`Connection: Upgrade`, `Upgrade: websocket`). Divisor forwards it to one Backend like any request, and only that Backend's `101` with `Upgrade: websocket` makes the switch; any other answer goes back as an ordinary response. It is the only connection upgrade divisor forwards.
+_Avoid_: upgrade request, WebSocket request
+
+**WebSocket**:
+A client connection divisor has switched after a Backend answered its WebSocket handshake with `101`. From then on divisor copies bytes both ways between the client and one connection to that Backend and reads no frame, until either side closes, no byte has passed for the idle timeout, or Graceful shutdown begins. Not a stream: that word means a Streamed response.
+_Avoid_: tunnel, upgraded connection, socket, stream
 
 **Response batching**:
 The HTTP/1.1 handler yielding (`runtime.Gosched()`) after it serves a buffered response and before fasthttp writes it, so the other requests that are ready run first and the responses go out together. On by default when Go runs divisor on 2 CPUs or fewer (`GOMAXPROCS` at startup), never above; `server.disable_response_batching` turns it off. Measured to raise requests per second on 1 and 2 CPUs for fan-in and independent clients alike, with no cost found for a lone client (ADR 0010). A Streamed response never batches.
@@ -155,7 +163,7 @@ Divisor's own Certificate reload trigger: once a minute, fixed, it reads the cer
 _Avoid_: certificate poller, file watch (the config file watch is a Reload trigger), periodic reload
 
 **Graceful shutdown**:
-How divisor stops on SIGTERM or SIGINT: `/ready` answers 503, no new connections are taken, and divisor exits once every request it has begun to serve has its full response, within `server.graceful_shutdown_timeout`. It never forwards a request it cannot answer: a request that arrives on a connection divisor is closing is dropped unhandled, so it never reaches a Backend.
+How divisor stops on SIGTERM or SIGINT: `/ready` answers 503, no new connections are taken, and divisor exits once every request it has begun to serve has its full response, within `server.graceful_shutdown_timeout`. It never forwards a request it cannot answer: a request that arrives on a connection divisor is closing is dropped unhandled, so it never reaches a Backend. The exceptions are an event stream (a Streamed response of `text/event-stream`) and a WebSocket, which never end by themselves: when the drain begins divisor cuts every open event stream and closes every open WebSocket, each with its Access log line, and returns from the drain once those lines are written. Later, an event stream is cut as it opens and a WebSocket handshake whose Backend answers `101` gets 503 instead, so their clients reconnect elsewhere. A Streamed response of any other type is waited for like any request.
 _Avoid_: graceful stop, soft shutdown
 
 ### Integration testing

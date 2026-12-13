@@ -472,7 +472,7 @@ func TestMaxConnsPerIPStillCountsTheTCPPeerBehindATrustedProxy(t *testing.T) {
 	balancer, _ := newBalancerRecordingTheClientIP(t, false, trustingTheLoopbackClient)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	server := &fasthttp.Server{Handler: proxy.NewFasthttpHandler(balancer, 0, false), MaxConnsPerIP: 1}
+	server := &fasthttp.Server{Handler: proxy.NewFasthttpHandler(balancer, 0, false, &proxy.HandedOverClientConnections{}), MaxConnsPerIP: 1}
 	go server.Serve(listener) //nolint:errcheck
 	firstConnection := &http.Transport{}
 	t.Cleanup(func() {

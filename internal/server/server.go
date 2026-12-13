@@ -39,16 +39,20 @@ func Start(cfg *config.Config, balancer types.IBalancer, ln net.Listener, getCer
 	return startFasthttp(cfg, balancer, ln, getCertificate)
 }
 
-type fasthttpServer struct{ *fasthttp.Server }
+type fasthttpServer struct {
+	*fasthttp.Server
+	handedOver *proxy.HandedOverClientConnections
+}
 
 func (s fasthttpServer) Shutdown(ctx context.Context) error { return s.ShutdownWithContext(ctx) }
 func (s fasthttpServer) ClientConnectionsCount() (count int32, measured bool) {
-	return s.GetOpenConnectionsCount(), true
+	return s.GetOpenConnectionsCount() + s.handedOver.Count(), true
 }
 
 func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener, getCertificate GetCertificateFunc) (Server, <-chan error, error) {
+	handedOver := &proxy.HandedOverClientConnections{}
 	srv := &fasthttp.Server{
-		Handler:               proxy.NewFasthttpHandler(balancer, cfg.Server.WriteTimeout, !cfg.Server.DisableResponseBatching),
+		Handler:               proxy.NewFasthttpHandler(balancer, cfg.Server.WriteTimeout, !cfg.Server.DisableResponseBatching, handedOver),
 		MaxIdleWorkerDuration: cfg.Server.MaxIdleWorkerDuration,
 		Concurrency:           cfg.Server.Concurrency,
 		ReadTimeout:           cfg.Server.ReadHeaderTimeout,
@@ -63,6 +67,7 @@ func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener
 		MaxRequestsPerConn:    cfg.Server.MaxRequestsPerConn,
 		TLSConfig:             tlsConfig(cfg, getCertificate),
 		ErrorHandler:          proxy.ErrorHandler,
+		ConnState:             handedOver.EndTheWebSocketOfAConnectionClosedBeforeTheTakeover,
 		Name:                  "divisor",
 		CloseOnShutdown:       true,
 	}
@@ -73,7 +78,7 @@ func startFasthttp(cfg *config.Config, balancer types.IBalancer, ln net.Listener
 		serve = func() error { return srv.ServeTLS(ln, servedThroughGetCertificate, servedThroughGetCertificate) }
 	}
 
-	return fasthttpServer{srv}, serveInBackground(cfg, serve), nil
+	return fasthttpServer{srv, handedOver}, serveInBackground(cfg, serve), nil
 }
 
 // fasthttp reads a zero RequestConfig.ReadTimeout as "keep the header deadline", so an unlimited

@@ -86,6 +86,10 @@ type ScenarioSpec struct {
 	// Streaming renders server.streaming: true (CONTEXT.md, Streamed response).
 	Streaming         bool
 	StreamIdleTimeout time.Duration
+	// DisableWebSockets renders server.disable_websockets: true, so a
+	// WebSocket handshake reaches the Backend as a plain GET.
+	DisableWebSockets    bool
+	WebSocketIdleTimeout time.Duration
 	// ReadBufferSize renders server.read_buffer_size, which bounds request
 	// header size on the HTTP/1.1 path.
 	ReadBufferSize int
@@ -526,6 +530,12 @@ func renderConfig(t *testing.T, s *Scenario) (string, string) {
 	}
 	if s.Spec.StreamIdleTimeout > 0 {
 		server["stream_idle_timeout"] = s.Spec.StreamIdleTimeout.String()
+	}
+	if s.Spec.DisableWebSockets {
+		server["disable_websockets"] = true
+	}
+	if s.Spec.WebSocketIdleTimeout > 0 {
+		server["websocket_idle_timeout"] = s.Spec.WebSocketIdleTimeout.String()
 	}
 	if s.Spec.ReadBufferSize > 0 {
 		server["read_buffer_size"] = s.Spec.ReadBufferSize

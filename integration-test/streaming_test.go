@@ -258,6 +258,63 @@ func TestStreamedRequestIsAccessLoggedAtStreamEnd(t *testing.T) {
 	}
 }
 
+// SIGTERM cuts an open event stream when the drain begins, so a restart with live EventSource clients exits 0 well
+// inside graceful_shutdown_timeout (30s) instead of waiting it out, and the stream still gets its Access log line.
+func TestSIGTERMCutsAnOpenEventStream(t *testing.T) {
+	t.Parallel()
+	for _, stack := range listenerStacks {
+		t.Run(stack.name, func(t *testing.T) {
+			t.Parallel()
+			s := startScenario(t, ScenarioSpec{
+				Name:      "stream-sigterm-" + stack.name,
+				HTTP2:     stack.http2,
+				Streaming: true,
+				AccessLog: true,
+				Backends:  []BackendSpec{{ID: "a"}},
+			})
+
+			resp, err := s.NewClient(60 * time.Second).Get(s.BaseURL + "/stream?frames=600&interval=" + streamFrameInterval.String())
+			if err != nil {
+				t.Fatalf("stream request failed: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.ProtoMajor != stack.protoMajor {
+				t.Fatalf("stream negotiated %s, want HTTP/%d", resp.Proto, stack.protoMajor)
+			}
+			frames := bufio.NewReader(resp.Body)
+			firstFrame, err := readEventFrame(frames)
+			if err != nil || firstFrame != "data: 0\n\n" {
+				t.Fatalf("first frame = %q, err %v; want data: 0", firstFrame, err)
+			}
+
+			terminatedAt := time.Now()
+			s.TerminateDivisor(t)
+			if _, err := io.ReadAll(frames); err == nil {
+				t.Errorf("the event stream ended cleanly at SIGTERM; the client must see it cut")
+			}
+			code := s.WaitDivisorExit(t, 35*time.Second)
+			if code != 0 {
+				t.Errorf("divisor exited with code %d after SIGTERM, want 0", code)
+			}
+			// Loose bound: the container's clock is read from the host, and the timeout it must not reach is 30s.
+			if elapsed := time.Since(terminatedAt); elapsed > 10*time.Second {
+				t.Errorf("divisor exited %s after SIGTERM; an open event stream must not hold the drain", elapsed)
+			}
+
+			lines := accessLogLinesForStreamRequests(t, s)
+			if len(lines) != 1 {
+				t.Fatalf("got %d Access log lines for /stream, want 1: %v", len(lines), lines)
+			}
+			if lines[0]["status"] != float64(http.StatusOK) {
+				t.Errorf("status = %v, want 200", lines[0]["status"])
+			}
+			if bytesOut, _ := lines[0]["bytes_out"].(float64); bytesOut < float64(len(firstFrame)) {
+				t.Errorf("bytes_out = %v, want at least the %d bytes of the first frame", lines[0]["bytes_out"], len(firstFrame))
+			}
+		})
+	}
+}
+
 func accessLogLinesForStreamRequests(t *testing.T, s *Scenario) []map[string]any {
 	t.Helper()
 	stdout, _ := divisorStreams(t, s.Divisor)

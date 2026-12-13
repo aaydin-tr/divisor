@@ -3,6 +3,7 @@ module github.com/aaydin-tr/divisor/integration-test
 go 1.27.0
 
 require (
+	github.com/coder/websocket v1.8.16
 	github.com/google/uuid v1.6.0
 	github.com/ory/dockertest/v3 v3.12.0
 	github.com/valyala/fasthttp v1.78.0
