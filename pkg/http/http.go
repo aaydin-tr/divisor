@@ -23,14 +23,30 @@ func NewHttpClient(dnsCacheDuration, probeTimeout time.Duration) *HttpClient {
 func newProbeClient(dialBackend fasthttp.DialFuncWithTimeout, probeTimeout time.Duration) *HttpClient {
 	return &HttpClient{
 		client: &fasthttp.Client{
-			MaxIdleConnDuration: 5 * time.Second,
-			MaxConnWaitTimeout:  30 * time.Second,
+			MaxConnWaitTimeout: 30 * time.Second,
 			// DialTimeout, not Dial: fasthttp hands it what is left of the
 			// DoTimeout deadline, so dialing counts against probeTimeout.
-			DialTimeout: dialBackend,
+			DialTimeout: boundDialByProbeTimeLeft(dialBackend),
 		},
 		probeTimeout: probeTimeout,
 	}
+}
+
+func boundDialByProbeTimeLeft(dialBackend fasthttp.DialFuncWithTimeout) fasthttp.DialFuncWithTimeout {
+	return func(address string, probeTimeLeft time.Duration) (net.Conn, error) {
+		dialTimeout, _ := DialTimeoutWithin(probeTimeLeft)
+		return dialBackend(address, dialTimeout)
+	}
+}
+
+// DialTimeoutWithin is the dial bound of an Attempt (ADR 0003) and of a Probe: fasthttp's DefaultDialTimeout, or the
+// time left when that is shorter. fasthttp hands a dial zero time left for a request with no timeout or one that
+// waited for a free connection (on its own timer).
+func DialTimeoutWithin(timeLeft time.Duration) (dialTimeout time.Duration, timeLeftBoundsTheDial bool) {
+	if timeLeft > 0 && timeLeft < fasthttp.DefaultDialTimeout {
+		return timeLeft, true
+	}
+	return fasthttp.DefaultDialTimeout, false
 }
 
 func newProbeDialer(dnsCacheDuration time.Duration) *fasthttp.TCPDialer {
@@ -40,8 +56,8 @@ func newProbeDialer(dnsCacheDuration time.Duration) *fasthttp.TCPDialer {
 	}
 }
 
-// IsHostAlive runs one Probe: it connects where url says and sends host as Host. A redirect answer is judged as
-// is, not followed.
+// IsHostAlive runs one Probe, on a new connection: it connects where url says and sends host as Host. A redirect
+// answer is judged as is, not followed.
 func (h *HttpClient) IsHostAlive(url, host string, expectedStatus types.ExpectedProbeStatus) bool {
 	req := fasthttp.AcquireRequest()
 	req.SetRequestURI(url)
@@ -49,6 +65,7 @@ func (h *HttpClient) IsHostAlive(url, host string, expectedStatus types.Expected
 	req.Header.SetHost(host)
 	req.UseHostHeader = true
 	req.Header.SetMethod(fasthttp.MethodGet)
+	req.SetConnectionClose()
 	resp := fasthttp.AcquireResponse()
 	err := h.client.DoTimeout(req, resp, h.probeTimeout)
 

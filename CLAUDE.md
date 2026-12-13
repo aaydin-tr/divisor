@@ -305,7 +305,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   host and, after `OnRequest`, `sendTheHostOnRequestSet` copies a changed one into the Host header and recomputes
   `UseHostHeader`, so `Request.SetHost` and `Header.SetHost` both reach the Backend; under `backend` (no custom
   `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` (`types.IsHostAlive(url, host, expectedStatus)`): one connects where its URL
-  says and always sends the `Host` it is given, the Backend's `pool.Backend.ProbeHost` (its `Host` per Attempt)
+  says and always sends the `Host` it is given, the Backend's `pool.Backend.ProbeHost` (its `Host` per Attempt). Every Probe
+  opens a new connection (`Connection: close`), and its dial ends as an Attempt's does (`DialTimeoutWithin`, applied in
+  `newProbeClient` around the injected dial); `health_checker_timeout` stays one deadline over dial, write and read
 - Forwarding headers (`setForwardingHeaders`, after `appendForwardedFor`, before custom headers so those win):
   from a peer that is not a Trusted proxy, every Forwarding header is deleted (`deleteForwardingHeaders`, one
   name scan, no allocation): `isAForwardingHeader` matches any `X-Forwarded-*` but `X-Forwarded-For`, plus `Forwarded`,
@@ -328,7 +330,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   took a connection) notes it on the request, and the failure path takes the note
   (`takeReachedAConnectionNote`): `other`, 502, not Retried, idle connections still closed. The proxy client pins `DialTimeout`, not `Dial` (fasthttp passes only
   `DialTimeout` what is left of the request's timeout), so each dial ends by min(3s `DefaultDialTimeout`, the
-  Attempt's share of the `proxy_timeout` budget): a dial the budget cut short is a timeout (504, never Retried), a
+  Attempt's share of the `proxy_timeout` budget), the rule a Probe's dial shares (`http.DialTimeoutWithin` in `pkg/http`): a dial the budget cut short is a timeout (504, never Retried), a
   dial that timed out on its own 3s a Connection failure. Tests inject a black-holed dial through
   `proxy.NewProxyClientDialing` (`core/dial_bound_test.go`). A Connection failure, or a connection the Backend closed
   (`fasthttp.ErrConnectionClosed`) or reset (errno, `connection_reset_*.go`), closes that Backend's idle pooled

@@ -18,7 +18,7 @@ parts that were cut included, for the grilling session before its spec.
 High
 - [x] [F1a — Retry on another Backend when the connection fails](#f1a)
 - [x] [F1c — A shorter default Probe interval](#f1c)
-- [ ] [F1d — A Probe's dial ends when an Attempt's would](#f1d)
+- [x] [F1d — A Probe's dial ends when an Attempt's would](#f1d)
 - [x] [F2 — TLS certificate reload without a restart](#f2)
 - [x] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
 - [x] [F4 — Request metrics: status codes and latency](#f4)
@@ -350,8 +350,10 @@ after Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)).
 <a id="f1d"></a>
 ### F1d. A Probe's dial ends when an Attempt's would
 
-Decided 2026-12-13, in the review that declined [F1b](#f1b). For 1.2.0, on
-its own branch. Not implemented yet.
+Decided 2026-12-13, in the review that declined [F1b](#f1b), and grilled
+again the same day: a Probe also opens a new connection every time, or the
+dial bound holds only on the rounds that happen to dial. Implemented for
+1.2.0, on its own branch.
 
 - **Gap:** a Probe has one deadline, `health_checker_timeout` (5s), over
   dial, write and read ([pkg/http/http.go](pkg/http/http.go)), while an
@@ -362,21 +364,72 @@ its own branch. Not implemented yet.
     stall per 3s of that time.
   - A Probe can call a Backend Alive that no Attempt could connect to: one
     whose connection takes 3 to 5s to open.
-- **Shape:** a Probe's dial ends after 3s or when `health_checker_timeout`
-  runs out, whichever comes first. Waiting for the health endpoint's answer
-  keeps the whole timeout, so F1c's reason for 5s (an endpoint that touches
-  a database, a GC pause) is untouched. A black-holed Backend is Down 3 to
-  8s after it dies, 5.5s on average: more than F1b's triggered Probe gained
-  (7.1s), with no new mechanism.
-- **Precedent:** HAProxy bounds a check's connect phase by the traffic
-  connect timeout: "If set, HAProxy uses min("timeout connect", "inter") as
-  a connect timeout for check and "timeout check" as an additional read
-  timeout" (`timeout check`, `doc/configuration.txt` at v3.2.0, read
-  2026-12-13). It does so only when `timeout check` is set; otherwise
-  `inter` covers connect and read together.
+  - A Probe does not always dial. Its client keeps a connection for 5s
+    (`MaxIdleConnDuration`) and sends no `Connection: close`. Measured
+    2026-12-13 with `NewHttpClient` against a local server, 5 Probes per
+    interval: 1 connection opened at 1s, 3 at 5s, 5 at 10s. At the 5s
+    default it is a race with fasthttp's idle-connection cleaner
+    (`connsCleaner`, v1.81.0): the next round starts about a millisecond
+    before the connection expires. A Probe on a reused connection to a host
+    that went silent writes into the dead connection and waits the whole
+    timeout, whatever bounds the dial. (A killed process closes its sockets,
+    so the Probe finds its connection closed, fasthttp sends the GET again,
+    and that send dials.)
+- **Shape:**
+  - Every Probe opens a new connection: it sends `Connection: close`.
+  - Its dial ends after 3s or when `health_checker_timeout` runs out,
+    whichever comes first. Waiting for the health endpoint's answer keeps
+    the whole timeout, so F1c's reason for 5s (an endpoint that touches a
+    database, a GC pause) is untouched.
+  - One function in `pkg/http` decides the dial timeout from the time left,
+    and both the Attempt's dialer (`boundDialByRequestTimeLeft`, which keeps
+    its error marking) and the Probe's call it.
+  - A black-holed Backend, killed or silent, is Down 3 to 8s after it dies,
+    5.5s on average: more than F1b's triggered Probe gained (7.1s), with no
+    new mechanism.
+- **Precedent** (read 2026-12-13 in each project's documentation and
+  source):
+  - *The dial bound.* HAProxy bounds a check's connect phase by the traffic
+    connect timeout: "If set, HAProxy uses min("timeout connect", "inter")
+    as a connect timeout for check and "timeout check" as an additional read
+    timeout" (`timeout check`, `doc/configuration.txt` at v3.2.0). It does
+    so only when `timeout check` is set; otherwise `inter` covers connect
+    and read together.
+  - *A new connection per check.* Where the check is the judge of liveness
+    it is the default:
+
+    | System | Default | Source |
+    |---|---|---|
+    | Kubernetes kubelet v1.37.4 | New connection per probe, hard-coded | `DisableKeepAlives: true` (`pkg/probe/http/http.go`) |
+    | HAProxy v3.5.0 | A dedicated connection per check; reuse is opt-in since 3.2 (`check-reuse-pool`) | `http-check send` "will automatically append a "Connection: close" header" |
+    | NGINX Plus | New connection per check | `keepalive_time`: "By default keepalive connections are disabled" |
+    | AWS ALB | New connection per check, not configurable | "the load balancer node closes the connection that was established for the health check" |
+    | Envoy v1.40.2 | Reuses | `reuse_connection`: "Default is true" |
+    | Caddy v2.11.9, Traefik v3.8.2 | Reuse, by construction | The check uses the proxy's own transport, keep-alive on |
+
+    The kubelet's probe dialer exists "to avoid lingering sockets on
+    TIME-WAIT state". For divisor a closed Probe connection waits there
+    about a minute: some 12 sockets per Backend at the 5s default, 60 at a
+    1s interval, counted per Backend address, so far from exhaustion.
 - **Decided** (2026-12-13):
   - Every Probe: a round's, the boot's, and those of the Backends a Reload
     or a Lookup adds.
+  - A new connection per Probe costs one TCP handshake per Backend per
+    round, and the Backend sees `Connection: close` on Probes. Accepted.
+  - fasthttp's Repeat stays for a Probe (v1.81.0, `client.go`). A failed
+    dial is never sent again (`AcquireConn` fails with `retry=false`), so a
+    black-holed Backend is one 3s dial. A Probe whose connection the Backend
+    closes or resets before answering is sent again, up to 5 sends inside
+    the one Probe timeout, each on its own connection: a GET Attempt is
+    Repeated the same way, so the Probe keeps agreeing with traffic. With a
+    new connection per Probe the Repeat no longer covers a kept-alive
+    connection closed between rounds, only a Backend that drops a new
+    connection and answers a later send.
+  - For a Backend listed by hostname the 3s includes its DNS lookup:
+    fasthttp's dialer resolves inside the dial deadline (`resolveTCPAddrs`).
+    A lookup slower than 3s fails the Probe, as it already fails an
+    Attempt. No separate allowance: it would make the Probe more patient
+    than traffic again. A Resolved entry's Backends are dialed by IP.
   - No key. The 3s is the Attempt's own constant
     (`fasthttp.DefaultDialTimeout`), so the two cannot drift; a key would
     let the Probe disagree with traffic again. A `health_checker_timeout`
@@ -388,14 +441,25 @@ its own branch. Not implemented yet.
     that meets a black-holed address holds `transitionsMu` for 3s, not 5s.
   - No ADR: reversible in a line. ADR 0003's dial paragraph gets a dated
     sentence, with the HAProxy precedent.
-- **Tests:** beside `TestProbeTimeoutBoundsTheDial`, through
-  `newProbeClient`'s injected dial: the dial is handed 3s under a longer
-  Probe timeout and what is left under a shorter one.
+- **Tests:** unit tests only, in `pkg/http` beside
+  `TestProbeTimeoutBoundsTheDial`. Through `newProbeClient`'s injected dial,
+  which records what it is handed and returns at once: 3s under a longer
+  Probe timeout, what is left under a shorter one. Against a local server:
+  three Probes open three connections. No "Down within N seconds" assertion
+  in the integration suite: it would be timing-sensitive on CI, and the kill
+  Scenario keeps logging its counts.
+- **Next:** a spec and one ticket under `.scratch/probe-dial-bound/`, then
+  the implementation.
 - **Docs** (with the implementation, not before):
-  - CONTEXT.md, Probe: "one deadline covering dial, write and read; the dial
-    ends after 3 seconds at most, as an Attempt's does". No new term.
-  - docs/configuration.md: the `health_checker_timeout` row adds "connecting
-    ends after 3 seconds at most". "What a Retry costs" gains the bound
+  - CONTEXT.md, Probe: "A single health-check request (GET on the Backend's
+    `health_check_path`) sent to a Backend on a new connection", and "one
+    deadline covering dial, write and read; the dial ends after 3 seconds at
+    most, as an Attempt's does". No new term, and no mention of the Repeat.
+  - docs/configuration.md: the `health_checker_time` row adds "each Probe
+    opens a new connection". The `health_checker_timeout` row adds
+    "connecting ends after 3 seconds at most; for a Backend listed by
+    hostname that includes looking the name up". "What a Retry costs" gains
+    the bound
     (`health_checker_time` plus 3s: 8s with the defaults) and the lever (a
     lower `health_checker_time`), and one sentence on a host that goes
     silent (see F1b, "What no shape of it reaches": confirm the
@@ -403,6 +467,9 @@ its own branch. Not implemented yet.
   - docs/getting-started.md: the `docker stop` step says "at most 8 seconds
     with the defaults"; 10s stays the bound for a Backend that accepts a
     connection and then hangs.
+  - A release note for 1.2.0: a Backend sees one new connection per Probe,
+    with `Connection: close`, and a Probe gives up connecting after 3
+    seconds.
   - CLAUDE.md's Probe line, and the [FD1](#fd1) line.
 
 <a id="f2"></a>
@@ -1943,9 +2010,9 @@ file: about half a day, and it is the only item that helps users today.
       on a connection to a host that went silent (frozen, powered off) gets
       504 at `proxy_timeout`; and a Backend whose address stops answering
       costs each request routed to it up to 3s (then a Retry) until a Probe
-      marks it Down, at most `health_checker_time` plus 3s once
-      [F1d](#f1d) ships: a lower `health_checker_time`, and [FD4](#fd4)'s
-      way of deploying.
+      marks it Down, at most `health_checker_time` plus 3s while the
+      round's other Probes answer within 3s ([F1d](#f1d)): a lower
+      `health_checker_time`, and [FD4](#fd4)'s way of deploying.
   - **Not yet** (each line goes when its feature ships):
     - No metrics by status code ([F4](#f4)): alert from the Access log.
     - Behind a load balancer that passes TCP through, the Client IP is

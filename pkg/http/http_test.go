@@ -133,6 +133,58 @@ func TestProbeTimeoutBoundsTheDial(t *testing.T) {
 	assert.LessOrEqual(t, time.Duration(dialBudget.Load()), probeTimeout, "the dial only gets what is left of the Probe timeout")
 }
 
+func TestEveryProbeOpensANewConnection(t *testing.T) {
+	var openedConnections atomic.Int32
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	backend.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			openedConnections.Add(1)
+		}
+	}
+	backend.Start()
+	defer backend.Close()
+	client := NewHttpClient(time.Minute, 5*time.Second)
+
+	for range 3 {
+		assert.True(t, client.IsHostAlive(backend.URL, backend.Listener.Addr().String(), types.AnySuccessOrRedirect))
+	}
+
+	assert.Equal(t, int32(3), openedConnections.Load())
+}
+
+func TestAProbeDialEndsWhenAnAttemptDialWouldUnderALongerProbeTimeout(t *testing.T) {
+	const probeTimeout = 5 * time.Second
+	var dialBudget atomic.Int64
+	dialThatFailsAtOnce := func(_ string, timeout time.Duration) (net.Conn, error) {
+		dialBudget.Store(int64(timeout))
+		return nil, fasthttp.ErrDialTimeout
+	}
+	client := newProbeClient(dialThatFailsAtOnce, probeTimeout)
+
+	assert.False(t, client.IsHostAlive("http://backend.test:8080/health", "backend.test:8080", types.AnySuccessOrRedirect))
+	assert.Equal(t, 3*time.Second, time.Duration(dialBudget.Load()))
+}
+
+func TestADialGetsThreeSecondsOrTheTimeLeftWhenThatIsShorter(t *testing.T) {
+	dialBoundCases := []struct {
+		timeLeft                  time.Duration
+		wantDialTimeout           time.Duration
+		wantTimeLeftBoundsTheDial bool
+	}{
+		{timeLeft: 0, wantDialTimeout: 3 * time.Second, wantTimeLeftBoundsTheDial: false},
+		{timeLeft: time.Second, wantDialTimeout: time.Second, wantTimeLeftBoundsTheDial: true},
+		{timeLeft: 3 * time.Second, wantDialTimeout: 3 * time.Second, wantTimeLeftBoundsTheDial: false},
+		{timeLeft: time.Minute, wantDialTimeout: 3 * time.Second, wantTimeLeftBoundsTheDial: false},
+	}
+	for _, dialBoundCase := range dialBoundCases {
+		t.Run(dialBoundCase.timeLeft.String()+" left", func(t *testing.T) {
+			dialTimeout, timeLeftBoundsTheDial := DialTimeoutWithin(dialBoundCase.timeLeft)
+			assert.Equal(t, dialBoundCase.wantDialTimeout, dialTimeout)
+			assert.Equal(t, dialBoundCase.wantTimeLeftBoundsTheDial, timeLeftBoundsTheDial)
+		})
+	}
+}
+
 func TestDialReachingIPv6AddressesReachesAnIPv6AddressAndKeepsAHostnameOnIPv4(t *testing.T) {
 	listener, err := net.Listen("tcp6", "[::1]:0")
 	if err != nil {

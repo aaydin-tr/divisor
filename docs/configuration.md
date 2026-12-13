@@ -36,8 +36,8 @@ little more than that.
 | `port` | string | required | 0.1.0 | no | Port divisor listens on for clients. A number such as `8000` is fine |
 | `host` | string | `0.0.0.0` | 0.1.0 | no | Address divisor listens on for clients. The default accepts IPv4 traffic from other hosts; the Monitoring server stays on `localhost`. An IPv6 address works too, bare or in brackets (`"::1"` or `"[::1]"`). divisor exits at startup when the port is already in use |
 | `type` | string | `round-robin` | 0.1.0 | no | The Balancer: `round-robin`, `w-round-robin`, `ip-hash`, `random`, `least-connection` or `least-response-time`; any other value is a startup error |
-| `health_checker_time` | duration | `5s` | 0.1.0 | yes | Interval between Probe rounds; each round Probes every Backend, Alive and Down, all at the same time. `0` or negative means the default (30s before 1.2.0) |
-| `health_checker_timeout` | duration | `5s` | 1.0.0 | yes | Bound on each Probe as a whole (connect, send, answer); a slower answer is a failed Probe. `0` means the default; negative is a startup error |
+| `health_checker_time` | duration | `5s` | 0.1.0 | yes | Interval between Probe rounds; each round Probes every Backend, Alive and Down, all at the same time, and each Probe opens a new connection. `0` or negative means the default (30s before 1.2.0) |
+| `health_checker_timeout` | duration | `5s` | 1.0.0 | yes | Bound on each Probe as a whole (connect, send, answer); connecting ends after 3 seconds at most, and for a Backend listed by hostname that includes looking the name up. A slower answer is a failed Probe. `0` means the default; negative is a startup error |
 | `resolve_interval` | duration | `5s` | 1.2.0 | yes | Interval between DNS lookups of every `resolve: true` entry (see [Backends from DNS](#backends-from-dns)); each lookup that answers with addresses makes the entry's Backends that set. `0` means the default; negative is a startup error |
 
 The [examples README](../examples/README.md#choosing-the-right-algorithm) has
@@ -712,7 +712,14 @@ turns it off, and changing that key needs a restart.
 - **What a Retry costs**: under a millisecond when the Backend refuses the
   connection; up to 3 seconds when its address no longer answers at all (a
   deleted pod, a stopped container on a Docker network, a machine that is
-  off), for every request routed to it until a Probe marks it Down.
+  off), for every request routed to it until a Probe marks it Down. That
+  takes at most `health_checker_time` plus 3 seconds, 8 seconds with the
+  defaults, while every other Backend answers its Probe within 3 seconds (a
+  round acts once its slowest Probe has answered, which can take
+  `health_checker_timeout`); a lower `health_checker_time` shortens it. A
+  machine that goes silent leaves divisor's connections to it open: a
+  request on one of them, one taken from the idle ones included, gets `504`
+  at `server.proxy_timeout` and is not Retried.
 - **Liveness is the Probe's.** A failed attempt never marks a Backend Down.
 - **Once per request**: Middlewares run once (see
   [Middleware](middleware.md#retries)), the address the connection comes from

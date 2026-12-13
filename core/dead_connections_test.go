@@ -296,3 +296,30 @@ func TestAProxyTimeoutClosesNoPooledConnection(t *testing.T) {
 		assert.Equal(t, types.BackendFailureCounts{types.ProxyTimeoutExpired: 1}, failuresOf(balancer))
 	})
 }
+
+func TestARequestOnAKeptConnectionToABackendThatStoppedAnsweringGets504AndReachesNoOtherBackend(t *testing.T) {
+	stopped, answering := newPooledConnectionsBackend(t), newRecordingBackend(t)
+	cfg := withProxyTimeout(balancerConfig(config.RoundRobinType, alwaysAlive, stopped.address(), answering.address()), 200*time.Millisecond)
+	balancer := NewBalancer(cfg, nil, proxy.NewProxyClient)
+	defer balancer.Shutdown() //nolint:errcheck
+	serve := balancer.Serve()
+	postStatusOf := func(path string) int {
+		ctx := mocks.RequestFrom("10.0.0.1")
+		ctx.Request.Header.SetMethod(fasthttp.MethodPost)
+		ctx.Request.SetRequestURI(path)
+		ctx.Request.SetBodyString("place the order")
+		serve(ctx)
+		return ctx.Response.StatusCode()
+	}
+
+	// round-robin alternates, so each pair of requests reaches each Backend once.
+	require.Equal(t, []int{fasthttp.StatusOK, fasthttp.StatusOK}, []int{postStatusOf("/"), postStatusOf("/")})
+	require.Equal(t, int64(1), stopped.acceptedConnections.Load())
+	statuses := []int{postStatusOf(hangingPath), postStatusOf(hangingPath)}
+
+	assert.ElementsMatch(t, []int{fasthttp.StatusOK, fasthttp.StatusGatewayTimeout}, statuses)
+	assert.Equal(t, int64(1), stopped.acceptedConnections.Load(), "the request took the kept connection")
+	assert.Equal(t, uint64(4), attemptCount(balancer), "no request was Retried")
+	assert.Len(t, answering.servedRequests(), 2, "the other Backend saw only the requests routed to it")
+	assert.Equal(t, types.BackendFailureCounts{types.ProxyTimeoutExpired: 1}, failuresOf(balancer))
+}
