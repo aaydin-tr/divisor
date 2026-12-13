@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/aaydin-tr/divisor/core"
-	"github.com/aaydin-tr/divisor/core/types"
 	"github.com/aaydin-tr/divisor/internal/certificate"
 	"github.com/aaydin-tr/divisor/internal/monitoring"
 	"github.com/aaydin-tr/divisor/internal/proxy"
@@ -187,10 +186,10 @@ func stopReloading(configFileWatch *reload.ConfigFileWatch, reloader *reload.Rel
 	reloader.Close()
 }
 
-// Order matters: Reloads stop before the Pool does, and the monitoring server
-// reads the balancer on every /stats and /metrics request, so it stops before the balancer does. monitoringServer
-// is nil when monitoring.disabled is set.
-func performGracefulShutdown(srv server.Server, monitoringServer *monitoring.Server, stopReloads func(), balancer types.IBalancer, timeout time.Duration) error {
+// Order matters: Reloads stop before the Pool does, the drain ends open event streams and WebSockets before the
+// server waits for what it serves, and the monitoring server reads the balancer on every /stats and /metrics request,
+// so it stops before the balancer does. monitoringServer is nil when monitoring.disabled is set.
+func performGracefulShutdown(srv server.Server, monitoringServer *monitoring.Server, stopReloads func(), balancer core.LoadBalancer, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -204,6 +203,9 @@ func performGracefulShutdown(srv server.Server, monitoringServer *monitoring.Ser
 
 	go func() {
 		stopReloads()
+
+		zap.S().Info("Ending open event streams and WebSockets...")
+		balancer.BeginDrain()
 
 		zap.S().Info("Shutting down HTTP server...")
 		if err := srv.Shutdown(ctx); err != nil {

@@ -47,12 +47,20 @@ func accessLogFieldsEmittedWhenEveryFieldIsSet(t *testing.T) []string {
 		entry.FailedBackends = []string{"backend-2:8080"}
 		entry.ShortCircuit = true
 		LogAccess(entry)
+		entry.ShortCircuit = false
+		LogWebSocketAccess(entry, 77)
 	})
 
-	var line map[string]any
-	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(stdout)), &line))
-	fields := make([]string, 0, len(line))
-	for field := range line {
+	fieldSet := map[string]bool{}
+	for _, rawLine := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		var line map[string]any
+		require.NoError(t, json.Unmarshal([]byte(rawLine), &line))
+		for field := range line {
+			fieldSet[field] = true
+		}
+	}
+	fields := make([]string, 0, len(fieldSet))
+	for field := range fieldSet {
 		fields = append(fields, field)
 	}
 	return fields

@@ -61,6 +61,7 @@ var (
 	ErrInvalidHealthCheckPath           = errors.New("health_check_path must start with /")
 	ErrInvalidHealthCheckStatus         = errors.New("health_check_status must be a final HTTP status (200-599)")
 	ErrInvalidStreamIdleTimeout         = errors.New("server.stream_idle_timeout must not be negative")
+	ErrInvalidWebSocketIdleTimeout      = errors.New("server.websocket_idle_timeout must not be negative")
 )
 
 const (
@@ -92,6 +93,9 @@ const (
 
 	// No "unlimited" setting exists either; see development/adr/0007-opt-in-response-streaming.md.
 	DefaultStreamIdleTimeout = time.Minute * 5
+
+	// No "unlimited" setting exists either; see development/adr/0017-websockets-are-the-one-upgrade-forwarded-as-bytes.md.
+	DefaultWebSocketIdleTimeout = time.Minute * 5
 
 	DefaultMaxRequestBodySize = fasthttp.DefaultMaxRequestBodySize
 
@@ -160,6 +164,7 @@ type Backend struct {
 	DNSCacheDuration          time.Duration             `yaml:"-"`
 	Streaming                 bool                      `yaml:"-"`
 	StreamIdleTimeout         time.Duration             `yaml:"-"`
+	WebSocketIdleTimeout      time.Duration             `yaml:"-"`
 }
 
 // ProbeURLAt is the URL a Probe of the entry's Backend at dialedAddress asks.
@@ -222,6 +227,9 @@ type Server struct {
 	// One Attempt per client request: no Retry after a Connection failure (ADR 0011).
 	DisableRetry bool        `yaml:"disable_retry"`
 	HTTP2        HTTP2Config `yaml:"http2"`
+	// A WebSocket handshake reaches the Backend as a plain GET, as in 1.x (ADR 0017).
+	DisableWebSockets    bool          `yaml:"disable_websockets"`
+	WebSocketIdleTimeout time.Duration `yaml:"websocket_idle_timeout"`
 	// Opt-in for 1.0 (ADR 0007); see CONTEXT.md, Streamed response.
 	Streaming         bool          `yaml:"streaming"`
 	StreamIdleTimeout time.Duration `yaml:"stream_idle_timeout"`
@@ -463,6 +471,7 @@ func (c *Config) prepareBackends() error {
 		b.DNSCacheDuration = c.Server.DNSCacheDuration
 		b.Streaming = c.Server.Streaming
 		b.StreamIdleTimeout = c.Server.StreamIdleTimeout
+		b.WebSocketIdleTimeout = c.Server.WebSocketIdleTimeout
 	}
 
 	if c.Type == WeightedRoundRobinType {
@@ -679,6 +688,13 @@ func (s *Server) applyServerDefaults() error {
 	}
 	if s.StreamIdleTimeout == 0 {
 		s.StreamIdleTimeout = DefaultStreamIdleTimeout
+	}
+
+	if s.WebSocketIdleTimeout < 0 {
+		return fmt.Errorf("%w, got %v", ErrInvalidWebSocketIdleTimeout, s.WebSocketIdleTimeout)
+	}
+	if s.WebSocketIdleTimeout == 0 {
+		s.WebSocketIdleTimeout = DefaultWebSocketIdleTimeout
 	}
 
 	if s.MaxRequestBodySize <= 0 {

@@ -24,7 +24,7 @@ High
 - [x] [F5 — A load-aware least-response-time](#f5)
 - [x] [F6 — One Backend per DNS record](#f6)
 - [x] [F7 — The Client IP behind a trusted proxy](#f7)
-- [ ] [F10 — WebSockets](#f10)
+- [x] [F10 — WebSockets](#f10)
 
 Medium
 - [ ] [F1b — A failed attempt triggers an immediate Probe](#f1b)
@@ -69,10 +69,11 @@ matters; this says what comes first, and why.
    IP.
 5. **Kubernetes:** [F6](#f6) after F1a, implemented (2026-12-10); [F9](#f9)
    gets its own session.
-6. **Streams:** end open streams when the drain begins
-   ([TODO.md](TODO.md#streaming)), then [F19](#f19) together with
-   [F16](#f16) (the flip alone triples the memory of a large response), then
-   [F10](#f10). F19's buffer sizing is a one-line fix that can go at once.
+6. **Streams:** [F10](#f10), implemented (2026-12-13), its first ticket
+   ending open event streams when the drain begins
+   ([TODO.md](TODO.md#streaming)). Next, [F19](#f19) together with
+   [F16](#f16) (the flip alone triples the memory of a large response).
+   F19's buffer sizing is a one-line fix that can go at once.
 7. **After measuring:** [F1b](#f1b), only if F1a and F1c leave a gap worth
    it.
 8. **On a real request:** [F8b](#f8b) with [F11](#f11), [F12](#f12),
@@ -1044,7 +1045,22 @@ unchanged: no measurable cost.
 
 Reviewed 2026-11-16: moved from Medium to High, as its last and largest item.
 "Connection upgrades" in general and WebSocket over HTTP/2 are cut, and
-ending open streams at shutdown becomes a prerequisite.
+ending open streams at shutdown becomes a prerequisite. Grilled 2026-12-13:
+decided, in full in
+[ADR 0017](development/adr/0017-websockets-are-the-one-upgrade-forwarded-as-bytes.md);
+the Shape below is as decided. Three departures from the review: the
+prerequisite is this feature's first ticket instead of earlier work, a
+WebSocket does not count against `max_conn`, and the drain cuts event
+streams only, not every Streamed response. Implemented 2026-12-13 on
+`feature/websockets` (`.scratch/websockets/`) for 1.2.0, as the ADR decided.
+Settled while building: divisor writes the `101` itself on both stacks once
+it holds the client connection (fasthttp's no-response hijack, which
+shutdown never skips), and the drain's 503 is decided in the step that
+decides the switch, so a handshake whose Backend answers anything but `101`
+after the drain began passes that answer on. fasthttp and the HTTP/2 stack
+turn an empty chunked body into no body before the handshake rule runs, so a
+`GET` with an empty chunked body is a handshake (raised with the user, not
+yet confirmed).
 
 - **Gap:** unsupported ([README.md:23-26](README.md#L23-L26)). `Upgrade` and
   `Connection` are stripped as hop-by-hop headers
@@ -1058,67 +1074,91 @@ ending open streams at shutdown becomes a prerequisite.
     than [F2](#f2) or [F4](#f4) do. It is last in High because it is the most
     expensive item reviewed: one to two weeks, in the code that owns
     connection lifetimes.
-- **Other proxies** (recalled on 2026-11-16, not re-read: confirm before an
-  ADR cites them): HAProxy, Caddy, Traefik and AWS ALB pass WebSockets
-  automatically. nginx needs `proxy_set_header` lines for `Upgrade` and
-  `Connection`, Envoy needs `upgrade_configs`. No general HTTP load balancer
-  lacks it. nginx's 60s `proxy_read_timeout` closing a silent WebSocket is
-  the most common complaint about WebSockets behind nginx.
-- **Verified in the code** (2026-11-16, fasthttp v1.78.0):
-  - fasthttp's server can hand over the client connection (`Hijack`,
-    `KeepHijackedConns` in `server.go`). Its client has no such call
-    (`client.go` has no hijack), so divisor has to dial the Backend itself
-    for an upgraded connection, outside `HostClient` and its `max_conn`
+- **Other proxies** (read on 2026-12-13 in their documentation and source;
+  the refs are in ADR 0017): HAProxy, Caddy, Traefik and AWS ALB pass
+  WebSockets with no configuration. nginx needs `proxy_set_header` lines for
+  `Upgrade` and `Connection`, and Envoy an `upgrade_configs` entry. No
+  general HTTP load balancer lacks it. A silent WebSocket is closed after
+  60s by nginx (`proxy_read_timeout`) and after 5m by Envoy
+  (`stream_idle_timeout`); Caddy and Traefik have no idle timeout on one by
+  default. At shutdown HAProxy lets them run until `hard-stop-after`, and
+  Caddy closes them at once with a best-effort Close frame (1001).
+- **Verified in the code** (2026-11-16 on fasthttp v1.78.0, again on
+  2026-12-13 on v1.81.0 and Go 1.27.0):
+  - fasthttp's server can hand over the client connection (`Hijack` in
+    `server.go`). Its client cannot keep one: `HostClient` closes the
+    connection on a `101` (`client.go:3805`). So divisor has to dial the
+    Backend itself for a WebSocket, outside `HostClient` and its `max_conn`
     count.
+  - fasthttp forgets a hijacked connection: it releases the `concurrency`
+    slot, takes the connection out of its open count, and
+    `ShutdownWithContext` neither waits for it nor closes it. Only
+    `max_conns_per_ip` keeps counting it, until it closes. With
+    `CloseOnShutdown`, which divisor sets, it skips the hijack once shutdown
+    began.
   - The HTTP/2 stack is net/http, which also answers HTTP/1.1 clients over
-    TLS ([README.md:23-26](README.md#L23-L26)).
+    TLS ([README.md:23-26](README.md#L23-L26)). Its `Shutdown` "does not
+    attempt to close nor wait for hijacked connections", and its HTTP/2
+    server does not offer extended CONNECT unless `GODEBUG=http2xconnect=1`.
   - Nothing ends an open Streamed response at shutdown: one still open at
     `graceful_shutdown_timeout` makes divisor exit 1 (ADR 0007).
-- **Shape:**
-  - `websocket` only: a request whose `Upgrade` names `websocket`. Any other
-    `Upgrade` stays stripped, as today.
-  - The handshake is forwarded to the picked Backend on a connection divisor
-    dials itself. Only when the Backend answers `101 Switching Protocols`
-    does divisor take over the client connection and copy bytes both ways.
-    Any other answer goes back as a normal response.
+  - `max_conn` defaults to 512 and `max_conn_duration` to 10s
+    ([pkg/config/config.go:79-81](pkg/config/config.go#L79-L81)).
+- **Shape** (as decided, ADR 0017):
+  - On by default. `server.disable_websockets` (restart-only) restores what
+    1.x did: `Upgrade` stripped, the Backend sees a plain GET.
+  - A WebSocket handshake is an HTTP/1.1 GET without a body whose
+    `Connection` lists `upgrade` and whose `Upgrade` is `websocket`. Divisor
+    judges nothing else. Any other `Upgrade` stays stripped, as today.
+  - The handshake is one Attempt, on a new connection divisor dials itself.
+    Only the Backend's `101` with `Upgrade: websocket` makes the switch: a
+    `101` naming anything else is a 502, any other answer goes back as an
+    ordinary response, read whole.
+  - `proxy_timeout` bounds it until the `101`. A failed dial is a Connection
+    failure and is Retried; once connected nothing is retried.
+  - Middleware: `OnRequest` on the handshake, `OnResponse` on the `101`
+    under the Streamed response contract. Nothing after the switch.
   - On both stacks: fasthttp's `Hijack`, and net/http's `Hijacker` for the
     HTTP/1.1 requests the HTTP/2 stack serves, which is where browsers send
     WebSockets.
-  - An open WebSocket is a Pending request until either side closes, and
-    counts against the Backend's `max_conn` by divisor's own count.
-  - Its own idle timeout: no byte in either direction for that long closes
-    both sides. `read_timeout` and `write_timeout` stop applying after the
-    switch.
-  - Graceful shutdown closes open WebSockets, so a restart never waits out
-    the timeout.
+  - An open WebSocket is a Pending request until it closes. It does not
+    count against `max_conn`, and there is no cap of its own.
+  - `server.websocket_idle_timeout`, 5m by default, with
+    `stream_idle_timeout`'s rules: no byte forwarded in either direction for
+    that long closes both sides. `read_timeout`, `write_timeout` and
+    `max_conn_duration` do not apply after the switch.
+  - The first end closes both connections: either side closing or failing,
+    the idle timeout, the drain. No WebSocket Close frame is ever written.
+  - Graceful shutdown closes open WebSockets and event streams when the
+    drain begins. A handshake in flight then gets 503.
+  - Access log: one line at close, `status` 101, the whole duration,
+    `bytes_out` to the client and a new `bytes_in` to the Backend.
+  - Metrics: the `101` counts when it arrives, the duration histogram takes
+    the time to it, and `divisor_open_websockets{address, entry, index}` is
+    new. `divisor_client_connections` keeps counting a WebSocket.
 - **Cut, and why:**
   - *Connection upgrades in general.* Passing any `Upgrade` through allows
     h2c smuggling: a client upgrades to cleartext HTTP/2, and its later
     requests bypass the proxy's rules. An allow-list of one.
   - *WebSocket over HTTP/2 (RFC 8441, extended CONNECT).* Browsers use it
     only when the server offers it, and fall back to HTTP/1.1 by themselves.
-- **Prerequisite:** ending open streams when the drain begins
-  ([TODO.md](TODO.md#streaming)). WebSockets stay open for hours: without it,
-  every restart of divisor waits the whole `graceful_shutdown_timeout` and
-  exits 1.
-- **Decisions:**
-  - An ADR.
-  - What Middleware sees: `OnRequest` for the handshake (authentication on it
-    is the common need), `OnResponse` for the `101`? Nothing per frame.
-  - The idle timeout's name and default: `stream_idle_timeout`'s 5m, or its
-    own? Many apps keep a WebSocket silent for minutes.
-  - How shutdown closes them: at once when the drain begins, or after a
-    grace? A WebSocket Close frame (1001), or just closing the connection?
-  - The Access log line: at close, like a Streamed response, with the
-    duration and the bytes each way?
-  - least-response-time's Score: the handshake's answer time, as a stream's
-    first byte.
-  - [F1a](#f1a): a handshake whose connection fails is retried like any
-    request.
-  - [F4](#f4): a gauge of open WebSockets, and how the `101` is counted.
-  - Limits: a cap on open WebSockets? What `max_conns_per_ip` and
-    `concurrency` mean after the switch.
-- **Docs:** README.md:23-26, the [FD1](#fd1) line, docs/configuration.md.
+  - *A WebSocket Close frame at shutdown.* Writing one safely means knowing
+    where the Backend's current frame ends, and divisor reads no frame.
+  - *A cap on open WebSockets.* On a real request.
+- **First ticket:** ending open event streams when the drain begins
+  ([TODO.md](TODO.md#streaming)), shippable on its own. WebSockets use the
+  same way to reach every long-lived connection from the drain.
+- **Tests:** raw `101` and bytes over `net.Conn` in the main module, with no
+  new dependency. The Integration suite uses a real WebSocket library on
+  both ends and gives the Echo backend a `/ws` echo endpoint. Six Scenarios:
+  echo on each listener stack, the idle timeout, SIGTERM with a WebSocket
+  and an event stream open, a killed Backend, `disable_websockets`, and the
+  gauge with `bytes_in`.
+- **Docs:** README.md:23-26, the [FD1](#fd1) line, docs/configuration.md
+  (the two keys, a WebSockets section), docs/observability.md (the gauge,
+  `bytes_in`). Stated as a behavior change of the next minor: a handshake
+  that reached the Backend as a plain GET now switches, and a restart cuts
+  event streams. The Helm chart and the Kubernetes example set neither key.
 
 ## Medium
 
@@ -1793,7 +1833,7 @@ file: about half a day, and it is the only item that helps users today.
       a proxy that speaks HTTP the Client IP is the client's since
       [F7](#f7): list the proxy in `trusted_proxies`.)
     - ip-hash behind NAT ([F8b](#f8b)).
-    - No WebSockets ([F10](#f10)) and no gRPC ([F18](#f18)).
+    - No gRPC ([F18](#f18)).
     - Event streams need `server.streaming: true` ([F16](#f16)).
     - Responses with a declared length are held whole in memory
       ([F19](#f19)), and uploads are buffered

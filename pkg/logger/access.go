@@ -25,6 +25,7 @@ func loadAccessLogger() *zap.Logger {
 
 const accessLogTimeLayout = "2006-01-02T15:04:05.000Z07:00"
 
+// short_circuit and bytes_in never share a line: a Middleware's own response is never a WebSocket.
 const fieldCountOfALineWithEveryOptionalField = 12
 
 // One slot fewer than such a line needs, so only it grows its fields: a twelfth slot puts every line's fields in the
@@ -85,6 +86,16 @@ func AccessLogEnabled() bool {
 }
 
 func LogAccess(entry *AccessLogEntry) {
+	loadAccessLogger().Info("", accessLogFields(entry)...)
+}
+
+// LogWebSocketAccess writes a WebSocket's line, written when it ends: entry's fields, then bytes_in, the bytes it wrote
+// to its Backend after the handshake. Only this line has bytes_in.
+func LogWebSocketAccess(entry *AccessLogEntry, bytesIn int64) {
+	loadAccessLogger().Info("", append(accessLogFields(entry), zap.Int64("bytes_in", bytesIn))...)
+}
+
+func accessLogFields(entry *AccessLogEntry) []zap.Field {
 	fields := make([]zap.Field, 0, accessLogFieldCapacity)
 	fields = append(fields, zap.String("client_ip", entry.ClientIP))
 	if entry.TrustedProxy != "" {
@@ -114,5 +125,5 @@ func LogAccess(entry *AccessLogEntry) {
 	if entry.ShortCircuit {
 		fields = append(fields, zap.Bool("short_circuit", true))
 	}
-	loadAccessLogger().Info("", fields...)
+	return fields
 }

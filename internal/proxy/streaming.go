@@ -47,6 +47,7 @@ func (h *ProxyClient) forwardAllowingStream(req *fasthttp.Request, res *fasthttp
 	backendRes.CopyTo(res)
 	h.openStreamCount.Add(1)
 	return &streamedBody{
+		isEventStream:   isEventStream(backendRes.Header.ContentType()),
 		backendResponse: backendRes,
 		backendBody:     backendRes.BodyStream().(fasthttp.ReadCloserWithError), //nolint:forcetypeassert
 		backendConn:     backendConnOf(backendRes),
@@ -103,6 +104,7 @@ const (
 	streamEndClientDisconnected   streamEndCause = "client disconnected"
 	streamEndWriteTimeout         streamEndCause = "write timeout"
 	streamEndReplacedByMiddleware streamEndCause = "replaced by middleware"
+	streamEndShutdown             streamEndCause = "shutdown"
 )
 
 type streamEnd struct {
@@ -119,13 +121,18 @@ var errClientGone = fmt.Errorf("client went away mid-stream: %w", io.ErrUnexpect
 // streamedBody is a Streamed response's body. Whoever ends it first names the
 // cause: Read for the Backend, CloseWithError or a client watch for the client.
 type streamedBody struct {
-	backendResponse     *fasthttp.Response
-	backendBody         fasthttp.ReadCloserWithError
-	backendConn         *backendConn
-	idleTimeout         time.Duration
-	onEnd               func(streamEnd)
-	stopWatchingClient  func() (clientSentData bool)
-	clientWriteDeadline *clientWriteDeadline
+	// isEventStream is the Backend's media type: an event stream ends when the drain begins.
+	isEventStream      bool
+	backendResponse    *fasthttp.Response
+	backendBody        fasthttp.ReadCloserWithError
+	backendConn        *backendConn
+	idleTimeout        time.Duration
+	onEnd              func(streamEnd)
+	stopWatchingClient func() (clientSentData bool)
+	// Stored by the listener stack after the drain may already reach the stream.
+	clientWriteDeadline atomic.Pointer[clientWriteDeadline]
+	// endsAtTheDrain is the registry the stream leaves when it ends; nil unless it is an event stream.
+	endsAtTheDrain *openEventStreamsAndWebSockets
 	// Only the goroutine calling Read touches these two.
 	bytesAwaitingWrite int
 	backendReadErr     error
@@ -151,8 +158,12 @@ func (s *streamedBody) Read(p []byte) (int, error) {
 		}
 	}
 	n, err := s.backendBody.Read(p)
-	if s.clientWriteDeadline != nil {
-		s.clientWriteDeadline.arm()
+	if clientWriteDeadline := s.clientWriteDeadline.Load(); clientWriteDeadline != nil {
+		clientWriteDeadline.arm()
+	}
+	// After arming: a drain that interrupted the client writes before this deadline ended the stream first.
+	if end := s.ended.Load(); end != nil {
+		return 0, end.err
 	}
 	if n == 0 && err != nil {
 		return 0, s.endWith(backendReadEndCause(err), err)
@@ -179,6 +190,9 @@ func (s *streamedBody) endWith(cause streamEndCause, err error) error {
 	s.endOnce.Do(func() {
 		end := &streamEnd{cause: cause, err: err, forwardedBytes: s.forwardedBytes.Load()}
 		s.ended.Store(end)
+		if cause == streamEndShutdown {
+			s.interruptClientWrites()
+		}
 		if s.backendConn != nil {
 			// A connection going back to the pool must not keep the idle deadline.
 			s.backendConn.SetReadDeadline(time.Time{}) //nolint:errcheck
@@ -192,6 +206,9 @@ func (s *streamedBody) endWith(cause streamEndCause, err error) error {
 		s.backendBody.CloseWithError(backendCloseErr) //nolint:errcheck
 		fasthttp.ReleaseResponse(s.backendResponse)
 		s.onEnd(*end)
+		if s.endsAtTheDrain != nil {
+			s.endsAtTheDrain.ended(s)
+		}
 	})
 	return s.ended.Load().err
 }
@@ -207,10 +224,11 @@ func (s *streamedBody) CloseWithError(err error) error {
 }
 
 func (s *streamedBody) clientWriteEndCause(writeErr error) streamEndCause {
+	clientWriteDeadline := s.clientWriteDeadline.Load()
 	switch {
 	case !errors.Is(writeErr, os.ErrDeadlineExceeded):
 		return streamEndClientDisconnected
-	case s.clientWriteDeadline != nil && !s.clientWriteDeadline.armedDeadlineIsWriteTimeout.Load():
+	case clientWriteDeadline != nil && !clientWriteDeadline.armedDeadlineIsWriteTimeout.Load():
 		return streamEndIdleTimeout
 	default:
 		return streamEndWriteTimeout
@@ -223,18 +241,28 @@ func (s *streamedBody) boundClientWrites(setWriteDeadline func(time.Time) error,
 	if s.idleTimeout <= 0 {
 		return
 	}
-	s.clientWriteDeadline = &clientWriteDeadline{
+	clientWriteDeadline := &clientWriteDeadline{
 		setWriteDeadline:   setWriteDeadline,
 		idleTimeout:        s.idleTimeout,
 		writeTimeoutExpiry: writeTimeoutExpiry,
 		boundSince:         time.Now(),
 	}
-	s.clientWriteDeadline.arm()
+	clientWriteDeadline.arm()
+	s.clientWriteDeadline.Store(clientWriteDeadline)
+}
+
+// interruptClientWrites fails a client write in flight, and every later one: a client that stopped reading would
+// otherwise hold the drain until stream_idle_timeout.
+func (s *streamedBody) interruptClientWrites() {
+	if clientWriteDeadline := s.clientWriteDeadline.Load(); clientWriteDeadline != nil {
+		clientWriteDeadline.setWriteDeadline(deadlineInThePast) //nolint:errcheck
+	}
 }
 
 // clientWriteDeadlineExpired reports whether a client write outlasted its deadline.
 func (s *streamedBody) clientWriteDeadlineExpired() bool {
-	return s.clientWriteDeadline != nil && s.clientWriteDeadline.expired()
+	clientWriteDeadline := s.clientWriteDeadline.Load()
+	return clientWriteDeadline != nil && clientWriteDeadline.expired()
 }
 
 type clientWriteDeadline struct {

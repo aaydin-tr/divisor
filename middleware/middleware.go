@@ -41,6 +41,11 @@ func NewContext(ctx *fasthttp.RequestCtx) *Context {
 //
 // On a Streamed response (CONTEXT.md) OnResponse sees the status and headers, never the body: status and header
 // changes are forwarded, a body set there is dropped, and ErrShortCircuit replaces the stream with ctx.Response.
+//
+// On a WebSocket handshake (CONTEXT.md) OnRequest sees Connection: Upgrade and Upgrade: websocket; the Backend gets
+// both whatever OnRequest does to them, so refuse a handshake with ErrShortCircuit. An Upgrade set on any other
+// request is dropped. OnResponse sees the Backend's 101 as it sees a Streamed response, and divisor switches only if
+// ctx.Response is still a 101 once every hook returned. No hook sees a byte sent after the switch.
 type Middleware interface {
 	OnRequest(ctx *Context) error
 	OnResponse(ctx *Context, err error) error

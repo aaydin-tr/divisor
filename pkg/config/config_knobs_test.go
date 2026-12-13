@@ -421,6 +421,24 @@ func TestRetry(t *testing.T) {
 	})
 }
 
+func TestWebSockets(t *testing.T) {
+	t.Parallel()
+
+	t.Run("are on unless disabled", func(t *testing.T) {
+		config := oneBackendConfig()
+		assert.NoError(t, config.PrepareConfig())
+		assert.False(t, config.Server.DisableWebSockets)
+	})
+
+	t.Run("disable_websockets parses from the server section", func(t *testing.T) {
+		path := writeConfig(t, "port: \"8000\"\nbackends:\n  - url: localhost:2000\nserver:\n  disable_websockets: true\n")
+		config, err := ParseConfigFile(path)
+		assert.NoError(t, err)
+		assert.NoError(t, config.PrepareConfig())
+		assert.True(t, config.Server.DisableWebSockets)
+	})
+}
+
 func TestHostHeader(t *testing.T) {
 	t.Parallel()
 
@@ -511,6 +529,49 @@ func TestStreamIdleTimeout(t *testing.T) {
 		assert.NoError(t, config.PrepareConfig())
 		for _, b := range config.Backends {
 			assert.Equal(t, 45*time.Second, b.StreamIdleTimeout)
+		}
+	})
+}
+
+func TestWebSocketIdleTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unset means the default, never unlimited", func(t *testing.T) {
+		server := Server{}
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
+		assert.Equal(t, 5*time.Minute, server.WebSocketIdleTimeout)
+	})
+
+	t.Run("zero means the default", func(t *testing.T) {
+		path := writeConfig(t, "port: \"8000\"\nbackends:\n  - url: localhost:2000\nserver:\n  websocket_idle_timeout: 0s\n")
+		config, err := ParseConfigFile(path)
+		assert.NoError(t, err)
+		assert.NoError(t, config.PrepareConfig())
+		assert.Equal(t, 5*time.Minute, config.Server.WebSocketIdleTimeout)
+	})
+
+	t.Run("a set value passes unchanged", func(t *testing.T) {
+		server := Server{WebSocketIdleTimeout: 30 * time.Second}
+		assert.NoError(t, server.prepareServer(readCertificateFiles))
+		assert.Equal(t, 30*time.Second, server.WebSocketIdleTimeout)
+	})
+
+	t.Run("a negative value fails with an error of its own naming the key", func(t *testing.T) {
+		server := Server{WebSocketIdleTimeout: -time.Second}
+		err := server.prepareServer(readCertificateFiles)
+		assert.ErrorIs(t, err, ErrInvalidWebSocketIdleTimeout)
+		assert.NotErrorIs(t, err, ErrInvalidStreamIdleTimeout)
+		assert.Contains(t, err.Error(), "server.websocket_idle_timeout")
+	})
+
+	t.Run("is its own key: stream_idle_timeout leaves it alone", func(t *testing.T) {
+		path := writeConfig(t, "port: \"8000\"\nbackends:\n  - url: localhost:2000\n  - url: localhost:3000\nserver:\n  stream_idle_timeout: 45s\n  websocket_idle_timeout: 20m\n")
+		config, err := ParseConfigFile(path)
+		assert.NoError(t, err)
+		assert.NoError(t, config.PrepareConfig())
+		for _, b := range config.Backends {
+			assert.Equal(t, 45*time.Second, b.StreamIdleTimeout)
+			assert.Equal(t, 20*time.Minute, b.WebSocketIdleTimeout, "it reaches every backend")
 		}
 	})
 }

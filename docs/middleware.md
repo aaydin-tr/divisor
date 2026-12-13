@@ -128,7 +128,13 @@ request body is complete (`ctx.Request.Body()`): requests are buffered, never
 streamed. Header names are normalized, so
 `ctx.Request.Header.Peek("X-Api-Key")` matches whatever case the client sent.
 Whatever you change is what the Backend receives, the forwarding headers
-included.
+included, with two exceptions, both about `Upgrade`, the header a client asks
+to switch its connection to another protocol with: on a
+[WebSocket handshake](#websockets), the request a client sends to open a
+WebSocket, the Backend receives
+`Connection: Upgrade` and `Upgrade: websocket` whatever you did to them, and
+on any other request an `Upgrade` you set is removed, so a Middleware cannot
+turn a request into a handshake.
 
 `Host` is the client's `Host`: `ctx.Request.Header.Host()` reads it as sent,
 `ctx.Host()` and `ctx.Request.Host()` lowercased. The `Host` you set is the one
@@ -368,6 +374,37 @@ event stream, reaches `OnResponse` whole, as with streaming off, so body
 rewrites keep working on it. A Middleware that must rewrite bodies needs its
 Backends to declare a length, or streaming off.
 
+## WebSockets
+
+A WebSocket handshake is the `GET` a client sends to open a WebSocket, with
+`Connection: Upgrade` and `Upgrade: websocket`. A Backend accepts it with
+`101 Switching Protocols`, and from then on divisor carries the connection's
+bytes both ways (see [WebSockets](configuration.md#websockets)). Your hooks
+see the handshake and the Backend's answer, and nothing after:
+
+- `OnRequest` runs on the handshake as on any request and sees
+  `Connection: Upgrade` and `Upgrade: websocket`, so it can check a token or
+  an `Origin` before a WebSocket opens. To refuse one, Short-circuit with your
+  own status (`401`, `403`, ...): the Backend is never asked. Deleting the two
+  headers does not refuse it, since the Backend receives them anyway.
+- `OnResponse` runs on the Backend's answer. On a `101` it sees the status
+  and headers with an empty body, as on a
+  [Streamed response](#streamed-responses): header changes reach the client
+  with the `101`, and a body you set is dropped. Divisor opens the WebSocket
+  only if `ctx.Response` is still a `101` once every hook has returned:
+  changing the status, Short-circuiting or returning an error closes the
+  Backend's connection, and the client gets your response (or the `500`)
+  instead.
+- To Short-circuit in `OnResponse`, start from `ctx.Response.Reset()` and set
+  your own status. Otherwise the `101` and its headers
+  (`Sec-WebSocket-Accept`, ...) are still in `ctx.Response`, and a response
+  you send as a `101` opens no WebSocket: the client gets a bare `101` with
+  nothing behind it.
+- A handshake the Backend answered with any other status, or that failed,
+  reaches `OnResponse` like any request, `err` included.
+- No hook sees a byte sent after the `101`: divisor reads no WebSocket
+  message, so a Middleware cannot filter, log or rewrite them.
+
 ## Request lifecycle
 
 1. A Backend is picked. (None Alive: `503`, no Middleware runs.)
@@ -390,7 +427,8 @@ Backends to declare a length, or streaming off.
 6. Hop-by-hop headers are removed from the response. If every `OnResponse`
    returned `nil` and the Backend failed, divisor writes its `502`/`504`.
 7. The response is sent; a Streamed response's body follows as the Backend
-   sends it.
+   sends it, and after a Backend's `101` to a WebSocket handshake divisor
+   carries the connection's bytes both ways, with no hook running again.
 
 ```mermaid
 flowchart TD

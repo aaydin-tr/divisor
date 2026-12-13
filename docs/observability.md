@@ -76,7 +76,19 @@ their state, once. Every line has the entry's `url` in `entry`:
 
 At `debug` level divisor also logs every Streamed response's end
 (`Streamed response ended`, with its `backend`, `cause` and
-`forwarded_bytes`).
+`forwarded_bytes`), and every [WebSocket](configuration.md#websockets)'s end
+(`WebSocket closed`, with its `backend`, `cause`, and the bytes it carried
+after the `101`: `bytes_to_client` and `bytes_to_backend`). A WebSocket's
+`cause` says why it closed, whichever happened first:
+
+| `cause` | The WebSocket closed because |
+| --- | --- |
+| `client closed` | The client closed its connection |
+| `backend closed` | The Backend closed its connection |
+| `client failed` | Reading from or writing to the client failed, a reset connection for one; the line adds the `error` |
+| `backend failed` | Reading from or writing to the Backend failed; the line adds the `error` |
+| `idle timeout` | No byte passed either way, or a write stayed blocked, for `server.websocket_idle_timeout` |
+| `shutdown` | Graceful shutdown began |
 
 ## Access log
 
@@ -92,14 +104,25 @@ stream. Off, it costs the request path one disabled-check.
 {"time":"2026-10-29T16:45:47.134Z","client_ip":"172.20.0.1","method":"GET","path":"/down","status":503,"duration_ms":0,"bytes_out":35}
 {"time":"2026-12-10T19:01:04.849Z","client_ip":"172.20.0.1","method":"GET","path":"/","status":200,"backend":"10.0.0.7:8080","request_seq":1,"backend_entry":"app:8080","duration_ms":0.436978,"bytes_out":24}
 {"time":"2026-12-12T10:15:02.118Z","client_ip":"203.0.113.9","trusted_proxy":"10.0.0.5","method":"GET","path":"/hello","status":200,"backend":"whoami-1:80","request_seq":3,"duration_ms":0.512,"bytes_out":198}
+{"time":"2026-12-13T09:12:40.552Z","client_ip":"172.20.0.1","method":"GET","path":"/chat","status":101,"backend":"chat-1:80","request_seq":4,"duration_ms":93514.204,"bytes_out":48213,"bytes_in":3170}
 ```
 
 A line is written when the response is ready: for a buffered response, once
 divisor has it in full; for a [Streamed response](configuration.md#streamed-responses),
 when the stream ends, however it ends (the Backend finished, the stream sat
 idle past `server.stream_idle_timeout`, the client disconnected or stopped
-reading). An open stream has no line yet, and its one line covers the whole
-stream.
+reading, graceful shutdown cut it). An open stream has no line yet, and its
+one line covers the whole stream.
+
+A [WebSocket](configuration.md#websockets) (a connection a client opens with
+a WebSocket handshake, which divisor forwards to a Backend and then carries
+both ways until either side closes it) gets its one line when it closes,
+however it closes, graceful shutdown included: an open WebSocket has no line
+yet. The line has `status` `101`, the duration of the whole WebSocket, and the
+bytes it carried each way: `bytes_out` to the client and `bytes_in` to the
+Backend. A handshake the Backend answers with any other status, or that
+fails, gets its line at once, like any request. The `WebSocket closed` debug
+line above says why one closed.
 
 Requests the server rejects before divisor routes them get no line: a body
 over `server.max_request_body_size` (`413`), a malformed request (`400`), an
@@ -114,13 +137,14 @@ oversized header (`431`) or a read timeout (`408`).
 | `trusted_proxy` | string | only when the connection came from a trusted proxy | The address the connection came from: the trusted proxy that handed divisor the request, the one address on the line a client cannot choose. Equal to `client_ip` when the proxy's `X-Forwarded-For` named no other address (its own health check, for one); nothing else reports that case. With `server.trusted_proxies` empty, the default, no line has this field |
 | `method` | string | always | The method as the client sent it; a Middleware rewrite is not logged |
 | `path` | string | always | The path exactly as the client sent it, without the query string: no percent-decoding or normalizing (`/a//b/../c%20d?q=1` logs `/a//b/../c%20d`); a Middleware rewrite is not logged |
-| `status` | number | always | The status divisor sent: the Backend's, `502` for a Backend that failed or that divisor could not connect to (after any [Retry](configuration.md#retry)), `504` when `server.proxy_timeout` expired, `500` when a Middleware returned an error, a Short-circuit's own status, or `503` with no Alive Backend. A Streamed response cut short keeps the status it started with |
+| `status` | number | always | The status divisor sent: the Backend's, `502` for a Backend that failed or that divisor could not connect to (after any [Retry](configuration.md#retry)), `504` when `server.proxy_timeout` expired, `500` when a Middleware returned an error, a Short-circuit's own status, or `503` with no Alive Backend, or for a WebSocket handshake its Backend accepted once graceful shutdown had begun. A Streamed response cut short keeps the status it started with |
 | `backend` | string | omitted only on the `503` no-Alive-Backend line | The address of the Backend the request's last attempt went to: the one that served it, the last one that failed, or the one a Middleware short-circuited (a Short-circuit from `OnRequest` names the Backend that was picked). The Backends tried before it are in `failed_backends` |
 | `request_seq` | number | with `backend` | The Request sequence number of the last attempt: its position among all requests routed to the Backend in `backend` since start, the value its `$incremental` custom header carries. A short-circuited request consumes one too, and so does each failed attempt at its own Backend |
 | `backend_entry` | string | only for a Backend of a `resolve: true` entry | The entry the Backend in `backend` comes from, its `url` (`app:8080`). Pod and container addresses change; this names the app. Every other line is as without `resolve` |
 | `failed_backends` | array of strings | only when the request was [Retried](configuration.md#retry) | The addresses of the Backends divisor could not connect to before the one in `backend`, in the order it tried them: one or two. A line without it was not Retried |
-| `duration_ms` | number | always | Milliseconds from the request reaching divisor's proxy to the response being ready, Middlewares and every attempt included; for a Streamed response, until the stream ended. `0` on the `503` no-Alive-Backend line |
-| `bytes_out` | number | always | Response body bytes, headers excluded; for a Streamed response, the bytes forwarded to the client before it ended. A body a Middleware sets as a stream logs `0` |
+| `duration_ms` | number | always | Milliseconds from the request reaching divisor's proxy to the response being ready, Middlewares and every attempt included; for a Streamed response, until the stream ended; for a WebSocket, until it closed. `0` on the `503` no-Alive-Backend line |
+| `bytes_out` | number | always | Response body bytes, headers excluded; for a Streamed response, the bytes forwarded to the client before it ended; for a WebSocket, the bytes written to the client after the `101`. A body a Middleware sets as a stream logs `0` |
+| `bytes_in` | number | only on a WebSocket's line | The bytes the WebSocket wrote to the Backend after the handshake. A line without it is not a WebSocket's |
 | `short_circuit` | bool | only when a Middleware answered | Always `true`: a Middleware [Short-circuited](middleware.md#short-circuiting) the request, from `OnRequest` or `OnResponse` |
 
 A Middleware replacing a Streamed response before its first body byte is a
@@ -173,7 +197,7 @@ entry's Backends by ascending IP address), Down Backends included:
 | `total_req_count` | Requests routed to the Backend since start, failed and short-circuited ones included (its latest `request_seq`). It counts every attempt at the Backend, a [Retried](configuration.md#retry) request's failed attempt included, where `divisor_requests_total` counts each client request once, under the Backend of its last attempt, so the two can differ |
 | `avg_res_time` | Lifetime average response time of the Backend's successful requests, in milliseconds; a Streamed response counts its time to the first response byte |
 | `last_use_time` | The last time divisor used a connection to the Backend |
-| `conns_count` | Open connections from divisor to the Backend, busy and idle |
+| `conns_count` | Open connections from divisor to the Backend, busy and idle, an open WebSocket's own connection not included (see [Open WebSockets](#open-websockets)) |
 | `is_host_alive` | `true` while the Backend is Alive, `false` while it is Down |
 | `backend_hash` | The Backend's Index: its position in this list at boot, and a number never used before for a Backend added later, by a Reload or by a DNS lookup |
 
@@ -182,7 +206,11 @@ is the CPU the divisor process used since the previous reading (at least one
 second ago; for the first reading, since divisor started), in percent of one
 CPU; `cpu.total_percent` and `memory.total_percent` are the whole host's.
 `open_conn_count` is the open client connections on the HTTP/1.1 listener,
-always `0` with `server.http_version: http2`. `/metrics` carries none of the
+open WebSockets included, always `0` with `server.http_version: http2`. A
+Backend's row has no count of its open WebSockets (that is
+`divisor_open_websockets`): a WebSocket handshake counts in
+`total_req_count`, and `avg_res_time` takes its time to the `101`.
+`/metrics` carries none of the
 CPU and memory numbers: use the standard `process_*` series, or node_exporter
 for the host.
 
@@ -197,8 +225,9 @@ a request is in the very next scrape:
 | `divisor_request_duration_seconds` | `address`, `entry`, `index` | Histogram of how long divisor took to answer those requests, in seconds, by the Backend of the last attempt (see [Request latency](#request-latency)) |
 | `divisor_backend_failures_total` | `address`, `entry`, `index`, `reason` | Counter of the attempts at a Backend that got no response, by why: `connect`, `timeout`, `no_free_connection` or `other` (see [Backend failures](#backend-failures)) |
 | `divisor_backend_alive` | `address`, `entry`, `index` | Gauge: `1` while the Backend is Alive, `0` while it is Down |
-| `divisor_backend_connections` | `address`, `entry`, `index` | Gauge of the open connections from divisor to the Backend, busy and idle |
-| `divisor_client_connections` | | Gauge of the open client connections on the HTTP/1.1 listener. Absent with `server.http_version: http2`, where divisor does not count them, rather than a misleading `0` |
+| `divisor_backend_connections` | `address`, `entry`, `index` | Gauge of the open connections from divisor to the Backend, busy and idle; an open WebSocket's own connection is counted in `divisor_open_websockets` instead |
+| `divisor_client_connections` | | Gauge of the open client connections on the HTTP/1.1 listener, a client's open WebSocket included. Absent with `server.http_version: http2`, where divisor does not count them, rather than a misleading `0` |
+| `divisor_open_websockets` | `address`, `entry`, `index` | Gauge of the WebSockets open to the Backend (see [Open WebSockets](#open-websockets)) |
 | `divisor_tls_certificate_expiry_timestamp_seconds` | | Gauge: when the TLS certificate divisor serves expires, in Unix seconds. Absent without TLS (see [Certificate expiry](#certificate-expiry)) |
 
 The `address` label is the Backend address, `entry` the entry it comes from
@@ -273,6 +302,11 @@ that line's `status` as `code` and its `backend` as `address` and `index`
 - A [Streamed response](configuration.md#streamed-responses) counts when its
   headers arrive, not when its stream ends, so a long event stream is in the
   request rate from its start (its Access log line comes at the end).
+- A WebSocket handshake the Backend accepts counts under `code="101"` when
+  its `101` arrives, not when the WebSocket closes, so handshakes are in the
+  request rate as they happen (see [Open WebSockets](#open-websockets)). A
+  handshake the Backend refused, or that failed, counts under the status the
+  client got, as any request.
 - Requests the server rejects before divisor routes them are not counted,
   just as they get no Access log line: a body over
   `server.max_request_body_size`, a malformed request, an oversized header or
@@ -303,7 +337,8 @@ every request `divisor_requests_total` counts under a Backend, so a Backend's
   in the histogram of the Backend that answered it, with the time its failed
   attempts took. It is the Access log's `duration`, except
   for a Streamed response, whose duration ends when its headers arrive, so an
-  hour-long stream does not drown the histogram.
+  hour-long stream does not drown the histogram. A WebSocket's observation is
+  likewise the time to its `101`, never how long it stayed open.
 - Failed requests are observed too: a `504` lands at about
   `server.proxy_timeout`, so hanging Backends show in the high percentiles.
 - The bucket bounds are fixed, in seconds: 0.00025, 0.0005, 0.001, 0.0025,
@@ -348,6 +383,11 @@ Backend that got no response from it, by `reason`:
   about the Backend, not about what the client got.
 - A [Streamed response](configuration.md#streamed-responses) cut after its
   headers is not a failure: the Backend did respond.
+- A WebSocket handshake that fails counts under `connect`, `timeout` or
+  `other`, as any request; never under `no_free_connection`, since divisor
+  opens a connection of its own for each handshake, outside
+  `backends[].max_conn`. A WebSocket that ends after the `101`, however it
+  ends, is not a failure.
 - Every Backend has all four `reason` series, at `0` from startup.
 
 The two counters answer different questions. `divisor_requests_total` counts
@@ -367,6 +407,38 @@ sum by (address) (increase(divisor_backend_failures_total{reason="connect"}[5m])
 
 # A Backend's connection limit is too small
 sum by (address) (rate(divisor_backend_failures_total{reason="no_free_connection"}[5m])) > 0
+```
+
+### Open WebSockets
+
+A WebSocket is a long-lived connection a client opens with a WebSocket
+handshake (a `GET` with `Connection: Upgrade` and `Upgrade: websocket`): once
+the Backend answers `101 Switching Protocols`, divisor carries bytes both ways
+between the client and that Backend until either side closes, the idle
+timeout passes or divisor shuts down (see
+[WebSockets](configuration.md#websockets)).
+`divisor_open_websockets` is how many are open to each Backend right now: it
+rises when the `101` reaches divisor and falls when the WebSocket ends.
+
+- Every Backend has the series, at `0` from startup.
+- When a Reload or a DNS lookup removes a Backend, its series disappears with
+  its other series, while the WebSockets already open to it keep running until
+  they end.
+- On the HTTP/1.1 listener `divisor_client_connections` keeps counting a
+  client's connection while its WebSocket is open.
+- Nothing but the open file limit bounds how many WebSockets divisor holds:
+  they do not count against `backends[].max_conn` or `server.concurrency`.
+  This gauge is the number to watch.
+- Each one that closes gets its Access log line, with `bytes_in`, when the
+  Access log is on (see [Access log](#access-log)), and a `WebSocket closed`
+  debug line naming why (see [Application logs](#application-logs)).
+
+```promql
+# Open WebSockets per entry, whatever pods hold them
+sum by (entry) (divisor_open_websockets)
+
+# WebSocket handshakes the Backends accepted, per second per Backend address
+sum by (address) (rate(divisor_requests_total{code="101"}[5m]))
 ```
 
 ### Certificate expiry

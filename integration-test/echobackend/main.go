@@ -23,6 +23,9 @@
 //	                          its client (divisor) closes it before the last frame
 //	GET  /bytes?size=N&seed=S -> N pseudo-random bytes (ChaCha8 keyed by S) with a
 //	                          Content-Length, X-Body-Seed: S and X-Body-Sha256: their hex SHA-256
+//	GET  /ws               -> a WebSocket handshake switches (its 101 carries X-Backend-Id) to a
+//	                          WebSocket that echoes every message, Pings answered, until either
+//	                          side closes; a request that is no handshake gets the echo JSON
 //	*    /*                -> echo JSON (Host and the headers as received), with query knobs:
 //	     delay=<dur>            sleep before responding
 //	     status=<code>          respond with this status code
@@ -47,6 +50,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 const maxInlineBody = 64 * 1024
@@ -189,6 +194,28 @@ func (s *server) handleBytes(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+func (s *server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.handleEcho(w, r)
+		return
+	}
+	w.Header().Set("X-Backend-Id", s.id)
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return // Accept has answered the refused handshake
+	}
+	defer conn.CloseNow()
+	for {
+		messageType, message, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if err := conn.Write(r.Context(), messageType, message); err != nil {
+			return
+		}
+	}
+}
+
 func (s *server) handleEcho(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
@@ -292,6 +319,7 @@ func main() {
 	mux.HandleFunc("/counters/all", s.handleAllCounters)
 	mux.HandleFunc("/stream", s.handleStream)
 	mux.HandleFunc("/bytes", s.handleBytes)
+	mux.HandleFunc("/ws", s.handleWebSocket)
 	mux.HandleFunc("/", s.handleEcho)
 
 	// Port 8080 is the harness's fixed contract (containerPort); a knob here

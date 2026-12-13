@@ -342,11 +342,13 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   Backend is dialed at its resolved `ip:port` and sends the entry's `url`. `internal/proxy/dialed_address_and_host_test.go` builds clients where they differ.
   `Stat()`/`Metrics()` carry the entry's `url` as `Entry`; `ResolvedEntry()` is that `url` only for a Resolved entry's
   Backend (the Access log's `backend_entry`, the Pool's log lines), else empty
-- Removes hop-by-hop headers (Connection, Keep-Alive, etc.)
+- Removes hop-by-hop headers (Connection, Keep-Alive, Upgrade, etc.); a WebSocket handshake gets `Connection: Upgrade` and
+  `Upgrade: websocket` written back (below)
 - Appends the TCP peer, never the Client IP, to `X-Forwarded-For` (a chain, not a Forwarding header; `appendForwardedFor`), whoever sent the chain: behind a Trusted proxy the Backend receives `client, proxy`
 - Forwards headers as the client sent them: no default `Content-Type` or `User-Agent`; URI userinfo becomes `Authorization: Basic` in `prepareClientRequest` (a client Authorization header wins)
 - Supports custom headers with special variables: `$remote_addr` (the Client IP), `$time`, `$uuid`, `$incremental`
-- Tracks metrics: total requests, average response time, last use time, Pending requests (an open stream counts until it ends) for `/stats`;
+- Tracks metrics: total requests, average response time, last use time, Pending requests (an open stream counts until it ends,
+  a WebSocket handshake from its Attempt until its WebSocket ends: `webSocketPendingRequestCount`) for `/stats`;
   for `/metrics` (ADR 0014), fixed arrays of atomics read by `ProxyClient.Metrics()`: status-code counts
   (`answered_requests.go`) and the duration histogram (`request_durations.go`), both fed once per client request
   where the Access log entry completes, and failed-Attempt counts by `types.BackendFailureReason` (its `String()`
@@ -380,6 +382,60 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   Handler) reads `ctx.Conn()`, the net/http adapter uses
   `context.AfterFunc(r.Context())` — so anything `endWith` reads is atomic
   and copied out of ctx
+- WebSockets (ADR 0017; `websocket_handshake.go`, `websocket.go`, `websocket_idle_timeout.go`,
+  `websocket_access_log.go`). The rule `isWebSocketHandshake` (GET, `IsHTTP11()`, exactly one `Upgrade` line
+  equal-folding `websocket`, `Connection` listing `upgrade` over every line, no declared body: `ContentLength() > 0`,
+  `-1` or any `Transfer-Encoding`; fasthttp and the net/http adapter turn an empty chunked body into none first, so
+  such a GET is a handshake) runs once in `Serve` (`recognizeWebSocketHandshake`, before `prepareClientRequest` strips
+  the headers; never with `DisableWebSockets`) and marks the request with a user value (`markAsWebSocketHandshake`: a
+  field on `Attempt` would move `clientRequestState` up a size class). The adapter deletes `Upgrade` from a request
+  received over HTTP/2 first (`isNeverAWebSocketHandshake`). `runOnRequest` shows OnRequest both headers on a
+  handshake (`setTheWebSocketUpgradeHeaders`, which `switchTo` uses on the 101 too) and deletes an `Upgrade` OnRequest set on any other request.
+  `ForwardAttempt` sends a handshake through `forwardWebSocketHandshake`: its own connection from
+  `ProxyClient.dialBackend` (the pool's `boundDialByRequestTimeLeft(dialTCP)`: `HostClient` closes the connection
+  on a 101), the Attempt's deadline on it until the answer, both headers written again right before `req.Write`,
+  the answer read whole by `ReadLimitBody(br, 0)` (`handshakeFailure` maps a deadline to `fasthttp.ErrTimeout` and an
+  early EOF to `ErrConnectionClosed`, so `classifyBackendFailure` is shared). A 101 not naming websocket is
+  `errSwitchToAnotherProtocol` (`other`, 502); any other status closes the connection and is an ordinary response;
+  the Score samples the time to the answer. A 101 leaves a `webSocket` on the handshake. After OnResponse `Serve`
+  calls `switchUnlessTheDrainBegan`: still a 101 → `switchTo(res)` (renders the 101 head, attaches the webSocket as
+  the body stream: `webSocketOf(res)`), else `closeBeforeTheSwitch`. The stack takes the client connection over
+  after `Serve` returns: `takeOverClientConn` (fasthttp `HijackSetNoResponse(true)` + `Hijack`, never skipped
+  during shutdown; closes through `UnsafeConn()`, `connectionUnder`, as the hijacked conn's `Close` is a no-op; counts
+  it in `HandedOverClientConnections`, whose `EndTheWebSocketOfAConnectionClosedBeforeTheTakeover`, the fasthttp
+  server's `ConnState`, ends with `client failed` a switched WebSocket whose hijack fasthttp dropped after a failed flush
+  or deadline reset: fasthttp then closes the conn and never releases the ctx, so no body-stream `Close` comes) or `takeOverHTTP1ClientConn` (net/http `ResponseController.Hijack`; a failure
+  is `notCarried` + `ErrAbortHandler`). `carryBytes` writes the 101 head itself (the same bytes on every stack),
+  copies both ways (`copyBytes`: what was read is written before the read's error ends it) on the stack's own
+  goroutine plus one, and returns once both copies stopped; `reportEnd` (once) then runs `onEnd`
+  (`ProxyClient.webSocketEnded`: open and Pending counts down, debug `WebSocket closed` with `backend`, `cause`,
+  `bytes_to_client`, `bytes_to_backend`, `error` on a failed cause; wrapped by `logAccessAtEnd` for the Access log line
+  in `Serve`'s deferred step, before the takeover) and leaves the drain. `endWith` ends once (first cause wins:
+  `client closed`, `backend closed`, `client failed`, `backend failed`, `idle timeout`, `shutdown`) and closes both
+  connections at once, never a half-close; nothing after the switch is a failed Attempt or a Score sample. The idle
+  rule (`webSocketIdleWatch`) is one `time.AfterFunc` timer per WebSocket, no deadline: no byte written either way
+  for `websocket_idle_timeout`, or a write in flight that long, ends it (closing under a Write in flight makes
+  `tls.Conn.Close` skip close_notify). Both stacks clear the client conn's deadlines at the takeover, so the server
+  timeouts stop applying; `max_conn_duration` never touches the dialed connection. A Backend that goes Down or is
+  removed keeps its WebSockets: closing a proxy client closes pooled connections only
+- The drain (`drain.go`, ADR 0017 amending ADR 0007): `ClientRequestHandler` owns `openEventStreamsAndWebSockets`,
+  the registry of what Graceful shutdown ends instead of waiting for. A member is an `endedByTheDrain`
+  (`endBecauseTheDrainBegan()`: end with the cause `shutdown`, return once its Access log line is written).
+  An event stream (`streamedBody.isEventStream`, the Backend's media type) joins in `Serve`'s deferred step after
+  its Access log entry is set up (`completeDrainRegistration` → `opened`) and leaves from `endWith` (`ended`). A WebSocket
+  registers in the step that decides its switch (`switchUnlessTheDrainBegan` → `openUnlessTheDrainBegan`): once the
+  drain began its 101 becomes a 503 (`refuseBecauseTheDrainBegan`, Backend connection closed), so no client gets a 101
+  without a WebSocket; `completeDrainRegistration` closes its `drainRegistration.setUp` (`webSocketDrainRegistration`) after the Access log wrap, and it leaves from
+  `reportEnd` (`leaveTheDrain`). Its `endBecauseTheDrainBegan` reports the end itself when no listener stack took it
+  over. `BeginDrain()` (`LoadBalancer.BeginDrain` →
+  `ClientRequestHandler.BeginDrain`) marks the registry, ends every member outside the lock, all at once (Go's TLS
+  gives each closing client conn up to 5s of close_notify), and returns after the last; from then on `opened` ends a
+  member at once, so an event stream whose headers arrive later is cut as it opens (headers sent, then the cut). `errCutByTheDrain` wraps
+  `io.ErrUnexpectedEOF` so fasthttp does not log it; a cut on the `shutdown` cause also sets the client write
+  deadline in the past (`interruptClientWrites`, after `ended` is stored; `Read` checks `ended` after arming),
+  so a client that stopped reading cannot hold the drain until `stream_idle_timeout` (net/http over TLS still
+  spends up to Go's 5s `close_notify` write on it). Any other Streamed response is not a member and runs
+  through the drain like a buffered request
 
 ### Configuration System
 
@@ -394,6 +450,11 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 - Under w-round-robin, a Backend `weight` above 1000 once divided by the gcd of every configured weight is a startup error naming the Backend's index (that bounds its slots under any Alive subset); other Balancers ignore `weight`, so it is not bounded there
 - w-round-robin gives each Alive Backend weight/gcd slots (gcd over the Alive weights), so every Join/Leave rebuilds every Backend's slots
 - `server.host_header` (`client` | `backend`, default `client`, `HostHeaderClient`/`HostHeaderBackend`; any other value is `ErrInvalidHostHeader`) and `server.trusted_proxies` (list of CIDRs or bare IPv4/IPv6 addresses, default empty = trusts nobody), both restart-only (ADR 0013). `prepareServer` parses the list into `Server.TrustedProxyList` (`yaml:"-"`, `trustedproxy.Parse`; `PlanReload` compares the strings): a CIDR with host bits set is masked, an IPv4-mapped entry matches as the IPv4 range it names, one wider than `::ffff:0:0/96` is `trustedproxy.ErrIPv4MappedEntryWiderThanTheMappedRange`; an empty string, hostname, port, brackets, zone, range or surrounding whitespace is a startup error naming the entry's index (`trustedproxy.ErrInvalidEntry`). `Server.ServesTLS()` (cert_file and key_file both set) decides `X-Forwarded-Proto` once at startup. The one list also decides whose `X-Forwarded-For` the Client IP is read from (ADR 0016: no key, second list or switch was added, and a Reload still rejects a changed list). The Helm chart and the Kubernetes example set neither key
+- `server.disable_websockets` (bool, `ClientRequestPreparation.DisableWebSockets`) and `server.websocket_idle_timeout`
+  (default `DefaultWebSocketIdleTimeout` 5m, `0` = default, negative = `ErrInvalidWebSocketIdleTimeout`, no unlimited
+  setting; copied onto every `config.Backend.WebSocketIdleTimeout`, `yaml:"-"`, in `prepareBackends`, as
+  `StreamIdleTimeout` is, and from there onto the proxy client), both restart-only (ADR 0017). The Helm chart and the
+  Kubernetes example set neither key
 - `PlanReload(running, newYAML)` is the pure Reload classifier (ADR 0006): it
   parses and prepares the new config, rejects it as invalid
   (`ErrReloadInvalidConfig`) or for changed restart-only keys
@@ -418,7 +479,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   from the validated config after `PrepareConfig`. The access logger lives in
   `pkg/logger/access.go`; `internal/proxy` emits at request completion
   (`ClientRequestHandler.Serve` and the `NoAliveBackends` 503 path; a Streamed
-  response's line at stream end, `streamedBody.logAccessAtEnd`), gated by
+  response's line at stream end, `streamedBody.logAccessAtEnd`; a WebSocket's at its end, `webSocket.logAccessAtEnd`
+  through `logger.LogWebSocketAccess`, the only line with `bytes_in`, written last; `AccessLogEntry` gained no field,
+  being 160 bytes, a size class), gated by
   `logger.AccessLogEnabled()`. One line per client request: `backend` and
   `request_seq` are the last Attempt's, `failed_backends` (`AccessLogEntry.FailedBackends`,
   omitted when empty, so a line without a Retry is unchanged) the earlier ones in Attempt order
@@ -428,7 +491,8 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   peer's address, written only when that peer is a Trusted proxy, on all three kinds of line (answered, Streamed at its end, the
   no-Alive-Backend 503), so a line from any other peer is unchanged; `client_ip` equal to `trusted_proxy` is the only report of a
   chain that gave nothing. `accessLogFieldCapacity` stays 11 although a line with every optional field has 12: a twelfth slot
-  moves every line's field slice up a size class. The Application log gets one Info line per failed Attempt
+  moves every line's field slice up a size class. `short_circuit` and `bytes_in` never share a line (a Short-circuit
+  replaces the 101), so 12 holds for a WebSocket's line too. The Application log gets one Info line per failed Attempt
   (`logAttemptFailure`), the last one included, written in Attempt order once the last Attempt
   returns and before `OnResponse`, whatever `OnResponse` then does
 
@@ -450,6 +514,15 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   and `index`. Names and rules: ADR 0014 (`entry`: ADR 0015); the old-to-new table: `docs/observability.md`.
   Neither the Client IP nor the Trusted proxy is a label or a series, here or in `/stats` (ADR 0016): the Access log's
   `client_ip` and `trusted_proxy` are their only report
+- WebSockets (ADR 0017): `divisor_open_websockets{address, entry, index}` reads `BackendMetrics.OpenWebSockets`
+  (`ProxyClient.OpenWebSocketCount()`), every Backend at 0 included, so a removed Backend's series stops while its
+  WebSocket runs on. `divisor_requests_total{code="101"}` and the histogram are fed at the switch, by `Serve`'s
+  deferred `RecordAnsweredRequest` like any request, never at the WebSocket's end. On fasthttp,
+  `ClientConnectionsCount()` (so `divisor_client_connections` and the dashboard's `open_conn_count`) adds
+  `proxy.HandedOverClientConnections`, the client conns handed to WebSockets, which fasthttp stops counting; the
+  HTTP/2 stack stays unmeasured. A WebSocket's own Backend connection is in neither `conns_count` nor
+  `divisor_backend_connections` (both read `HostClient`). `/stats` rows gain nothing: Pending requests already include
+  open WebSockets
 - `divisor_tls_certificate_expiry_timestamp_seconds` (ADR 0012): a `GaugeFunc` reading
   `ServedCertificate.NotAfter()` at scrape time, so it follows every Certificate reload; registered only
   when main hands `monitoring.Start` a non-nil `*certificate.ServedCertificate` (TLS on)
@@ -534,6 +607,13 @@ Implemented in `performGracefulShutdown()`:
   waiting for its pass in flight, whose answers are dropped), then the config file watch and the Reloader
   (`stopReloading`), waiting for a Reload in flight (it may be Probing the Backends it adds), so no
   Reload or Lookup touches the Pool and no Certificate reload swaps the certificate during shutdown
+- Begins the drain (`LoadBalancer.BeginDrain`, `internal/proxy/drain.go`): every open event stream is cut and every
+  open WebSocket closed (both connections, no Close frame), all at once, each with its Access log line and the cause
+  `shutdown`; it returns once every line is written. Later an event stream is cut as it opens and a handshake whose
+  Backend answered `101` gets 503 (its Backend connection closed): a WebSocket registers in the step that decides its
+  switch (`switchUnlessTheDrainBegan`), so the drain either ends it or the handshake is refused. The drain reports the
+  end of a WebSocket no listener stack took over. Neither server's own
+  shutdown waits for or closes a handed-over connection, so this is what ends WebSockets
 - Stops accepting new connections; every response written during the drain carries `Connection: close`
   (fasthttp's `CloseOnShutdown` in `internal/server`; net/http does it by itself)
 - Waits for in-flight requests to complete
@@ -541,8 +621,10 @@ Implemented in `performGracefulShutdown()`:
 - Stops the Probe loop and waits for a round in flight (capped by `types.HealthCheckerStopTimeout`)
 - Closes idle connections via `balancer.Shutdown()` → `Pool.Shutdown()`
 - Timeout from `server.graceful_shutdown_timeout` enforced (default 30s);
-  hitting it exits 1. Nothing ends an open Streamed response on shutdown, so
-  one still open at the timeout does exactly that (ADR 0007)
+  hitting it exits 1. A Streamed response that is not an event stream (a
+  download without a declared length) is waited for, so one still open at the
+  timeout does exactly that (ADR 0007, ADR 0017). `main_graceful_shutdown_test.go`
+  runs `performGracefulShutdown` with only event streams open, `main_websocket_shutdown_test.go` with only WebSockets
 
 ## Release / distribution
 
@@ -630,7 +712,7 @@ The Pool owns it: one Probe loop per process, stopped by closing a channel and d
 Uses `pkg/consistent` package implementing consistent hashing ring for stable IP-to-backend mapping. `Pick` and `PickUntried` hash `ctx.RemoteIP()`: the Client IP, which `MakeClientIPTheRemoteAddress` has already put there behind a Trusted proxy (ADR 0016), so a client reaches the same Backend directly or through a proxy and the Balancer never reads `X-Forwarded-For`.
 
 ### HTTP/2 Support
-When `server.http_version: http2`, divisor serves via `net/http` (its built-in HTTP/2 server, enabled through `http.Server.Protocols`) instead of fasthttp; `internal/proxy/nethttp_adapter.go` bridges each request into a synthetic `fasthttp.RequestCtx` (via `fasthttpadaptor.ConvertNetHTTPRequestToFastHTTPRequest`) so the balancer/proxy path stays shared. A Streamed response leaves that synthetic buffered write: `forwardStreamedBody` flushes the headers, then every write (`flushingWriter`), and any error ends in `panic(http.ErrAbortHandler)` so a cut stream never ends cleanly. TLS is mandatory on this path (no h2c). Backends always speak HTTP/1.1 over plain HTTP.
+When `server.http_version: http2`, divisor serves via `net/http` (its built-in HTTP/2 server, enabled through `http.Server.Protocols`) instead of fasthttp; `internal/proxy/nethttp_adapter.go` bridges each request into a synthetic `fasthttp.RequestCtx` (via `fasthttpadaptor.ConvertNetHTTPRequestToFastHTTPRequest`) so the balancer/proxy path stays shared. A Streamed response leaves that synthetic buffered write: `forwardStreamedBody` flushes the headers, then every write (`flushingWriter`), and any error ends in `panic(http.ErrAbortHandler)` so a cut stream never ends cleanly. A WebSocket handshake reaches this path as an HTTP/1.1 request over TLS (a browser that is not offered extended CONNECT, which Go's HTTP/2 server offers only under `GODEBUG=http2xconnect=1`, opens its WebSocket over HTTP/1.1): after the handler the adapter hijacks the connection through `http.ResponseController` (`takeOverHTTP1ClientConn`; Go clears its deadlines, and `Server.Shutdown` neither waits for nor closes it) and runs `carryBytes` on the connection's goroutine; a request received over HTTP/2 is never a handshake. TLS is mandatory on this path (no h2c). Backends always speak HTTP/1.1 over plain HTTP.
 
 ## Testing Notes
 
@@ -651,6 +733,28 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
 - The Client IP (ADR 0016) is tested at two seams. The walk: `pkg/trustedproxy/client_ip_test.go` (the table `TestClientIPIsReadFromATrustedProxysXForwardedFor` with `forwardedForLines(lines...)`, every accepted and malformed entry form, one spelling, no cap, no allocation). Through `core.NewBalancer` + the real proxy client on every listener stack and `server.streaming` value: `core/client_ip_test.go` (the test client connects from loopback, so `trustingTheLoopbackClient` makes it a Trusted proxy and `trustingThe10Network` or an empty list does not (`listsUnderWhichTheLoopbackClientIsNotATrustedProxy`), set by `withTrustedProxies`; `startDivisorTrusting` serves a config under a list behind a listener stack with the Access log observed; `newBalancerRecordingTheClientIP` serves one recording Backend that sees `$remote_addr` as `X-Client` and what a yaegi `OnRequest` read from `ctx.RemoteIP()`, and `startDivisorRecordingTheClientIP` puts it behind a listener stack; `getWithForwardedFor`, `getWithForwardedForOnAConnection` (reports httptrace `Reused`), `loggedClientIPs`, `newEventStreamBackend`, `requestFromATrustedProxy` (a synthetic ctx: Go's HTTP/2 client refuses a `Connection` request header), `newIPHashBalancer`, `backendsServingEachChainClient`): `client_ip`, `$remote_addr`, the chain the Backend receives, the 503 and the Streamed lines, no header but `X-Forwarded-For` naming the Client IP, ip-hash spreading chain clients as direct ones and Retrying at the ring's next owner, and `TestEachRequestOfAKeptAliveConnectionGetsTheClientIPOfItsOwnXForwardedFor`, the test that fails if fasthttp's remote address override outlives its request; `TestMaxConnsPerIPStillCountsTheTCPPeerBehindATrustedProxy` reads the over-the-limit 429 off a bare connection (fasthttp answers before reading a request, which net/http's client takes for an unsolicited response). `core/client_ip_entry_forms_test.go` sends the entry forms and spellings through the same seam. `core/trusted_proxy_access_log_test.go` covers `trusted_proxy` on every kind of line (`kindsOfAccessLogLine`, `fieldNamesOf`, `onlyAccessLogLine`, `forbiddingMiddleware`) and its cost (`allocationsTheAccessLogCostsARequest` with `lineDroppingCore`: an enabled Access log whose core takes no line, so zap's pooled encoder, unstable under `-race`, is never reached; `TestARequestFromATrustedProxyThatIsItselfTheClientIPAllocatesWhatOneFromAnyOtherPeerDoes` compares absolute counts, Access log on and off); `pkg/logger/access_test.go` pins the field's place, and `pkg/logger/access_docs_test.go` (`TestObservabilityGuideDocumentsEveryAccessLogField`) that `docs/observability.md` lists exactly the fields a full line has. `TestReadingTheClientIPAllocatesNothingUnlessTheTCPPeerIsATrustedProxy` (`internal/proxy/forwarding_test.go`) guards the default path
 - `/metrics` is tested as requests in, scraped text out: `internal/monitoring/scraped_divisor_test.go`'s `startScrapedDivisor` runs `core.NewBalancer` + the real proxy client on a listener stack (`onEveryListenerStack`) with the Monitoring server, and tests assert parsed series (`requests_total_test.go`, `request_duration_test.go`, `backend_failures_total_test.go`, `prometheus_test.go`; `certificate_expiry_test.go` swaps the pair on the net/http HTTP/2 stack and checks the gauge is absent on plain fasthttp)
 - `internal/server/graceful_shutdown_test.go` guards the Graceful shutdown guarantee through the real proxy path (`core.NewBalancer` + `proxy.NewProxyClient` in front of an `httptest` Backend that records the requests it served): keep-alive POST clients and a few shutdowns on every listener stack (fasthttp plain and over TLS; net/http with HTTP/1.1 and HTTP/2 clients), and no served request may go unanswered; the same for pipelining clients on the fasthttp stacks. Statistical, not deterministic: red on fasthttp v1.77.0 (before its idle-claim fix) on nearly every run
+- WebSockets (ADR 0017) are tested at the started server, speaking a raw `101` and plain bytes over `net.Conn` (no
+  WebSocket library in the main module): `internal/server/websocket_test.go`'s `startDivisorInFrontOf(t, stack,
+  configure, backendAddresses...)` runs the real `Start` + `core.NewBalancer` + recorded real proxy clients
+  (`proxyClientOf`) with Probes stubbed (`backendsAlive`) and the Application log observed at Debug; every case runs
+  on `listenerStacksCarryingAHandshake` (fasthttp plain, fasthttp over TLS, net/http with an HTTP/1.1 client: a
+  `tls.Dial` with no ALPN) through `onEveryListenerStackCarryingAHandshake`. The Backend is `startRawBackend`
+  (`receiveRequest`, `switchEveryHandshake`, `switchingProtocolsToWebSocket`); the client `sendRequest`,
+  `webSocketHandshake(extraHeaderLines...)`, `openWebSocket`, `requireCarriesBytesBothWays`, `resetByPeer`. Files:
+  `websocket_test.go` (the switch, what the Backend receives, refusals, not-a-handshake, HTTP/2 never a handshake via
+  a synthetic request, Retry, Pending, end causes, `max_conn`/`max_conn_duration`, Down and removed Backends, the
+  servers' own shutdown, a hijack fasthttp drops: `startDivisorListeningOn` with
+  `listenerWhoseConnectionsKeepTheirDeadlines`), `websocket_idle_timeout_test.go`, `websocket_middleware_test.go` (`handshakeMiddleware`, a
+  yaegi Middleware configured per hook; `withHandshakeMiddleware`), `websocket_access_log_test.go`
+  (`observeAccessLog`, `requireAccessLogLines`, filtered by `backend` since a WebSocket of an earlier subtest may end
+  late), `websocket_drain_test.go` (the drain, the 503 after its mark, the mixed WebSocket + event stream + download
+  shutdown, 40 handshakes interleaved with a drain); event streams at the drain in `internal/server/drain_test.go`
+  (`startStreamsBackend`, `startStreamingDivisor`, `streamingDivisor.shutDown`) and `internal/proxy/drain_test.go`;
+  `internal/proxy/websocket_drain_test.go` a WebSocket no stack took over. `/metrics`:
+  `internal/monitoring/websockets_test.go` on the scraped divisor (Go's own client gets the switched connection as
+  `res.Body`; `answerWebSocketHandshakes`). `pkg/logger/websocket_access_test.go` pins `bytes_in`'s place and
+  absence elsewhere; `main_websocket_shutdown_test.go` and `main_graceful_shutdown_test.go` run `performGracefulShutdown`
+  with only WebSockets, or only event streams, open. Config: `pkg/config/config_knobs_test.go` and `reload_test.go`
 - The benchmark module (`benchmark/`, its own Go module) runs its unit tests with `-race` and its own golangci-lint step in the Test and Linter workflows. The "Benchmark smoke" PR check (`.github/workflows/benchmark-smoke.yml`, wired into `pr.yml` like the Release dry-run: a detect job runs it only when `benchmark/`, `.github/workflows/benchmark*.yml`, or the release image inputs it rebuilds — `Dockerfile`, `main.go`, `.goreleaser.yaml` — changed) builds the PR's divisor and runs `release-benchmark --smoke`: every Contender must be ready, answer only 2xx, spread evenly over the 4 Benchmark backends, forward `X-Forwarded-For` and keep its Backend connections alive (`benchmark/equivalentsetup`), else the job fails naming the Contender and the check
 - `integration-test/` is a black-box Docker suite (dockertest): divisor and
   purpose-built echo backends run as containers (divisor from the suite's own
@@ -719,7 +823,22 @@ When `server.http_version: http2`, divisor serves via `net/http` (its built-in H
   them by address in ascending order, one started later (`addBackend`) joins with no Reload, one killed
   leaves `/stats` while a load whose answers carry `Connection: close` (no pooled connection to the
   killed one, so every request to it fails to connect and is Retried) gets only 200s, and the echoed
-  `host` is the entry's name and port.)
+  `host` is the entry's name and port;
+  WebSockets — `websocket_test.go`, with `github.com/coder/websocket` on both ends (the suite's module and the
+  Echo backend's, nowhere else): the Echo backend's `/ws` switches a handshake to a WebSocket that echoes every
+  message and answers Pings, its 101 carrying `X-Backend-Id`, and gives any other request the echo JSON.
+  `Scenario.dialWebSocket`/`openWebSocket` return a `webSocketClient` (`servedBy` is the 101's `X-Backend-Id`;
+  one goroutine reads every message into `received`, so Pings get their Pongs and `requireClosedWithin` sees the
+  close); a wss client offers only `http/1.1`. Scenarios: messages echoed on plain HTTP/1.1, TLS on fasthttp and
+  the HTTP/2 stack (`webSocketListenerStacks`); `ScenarioSpec.WebSocketIdleTimeout` closes a silent WebSocket
+  while a pinging one outlives four timeouts; SIGTERM with a WebSocket and an event stream open ends both at once,
+  exits 0 and writes both Access log lines; a killed one of three Echo backends closes its WebSockets, the others
+  carry on, and every reconnecting handshake gets a 101 from a live one (no Probe runs, so round-robin keeps picking
+  the killed one and the Retry is asserted through its `connect` failures); `ScenarioSpec.DisableWebSockets` gives
+  the handshake the Echo backend's plain answer, without `Upgrade`; `divisor_open_websockets` follows the open
+  WebSockets and a closed one's Access log line has the exact `bytes_in`/`bytes_out` of its frames (`CloseNow`
+  sends no Close frame; `clientFrameOverhead`, `serverFrameOverhead`). Where divisor ends a WebSocket (idle
+  timeout, SIGTERM) `requireAbnormalClosure` checks the client got no Close frame.)
 
 ## Agent skills
 

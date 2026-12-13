@@ -58,8 +58,16 @@ func (a *NetHttpAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var ctx fasthttp.RequestCtx
 	ctx.Init(&fasthttp.Request{}, parseRemoteAddr(r.RemoteAddr), nil)
 	fasthttpadaptor.ConvertNetHTTPRequestToFastHTTPRequest(r, &ctx.Request)
+	if isNeverAWebSocketHandshake(r) {
+		// Without Upgrade the handshake rule refuses it; the hop-by-hop handling strips Upgrade anyway.
+		ctx.Request.Header.Del(fasthttp.HeaderUpgrade)
+	}
 
 	a.handler(&ctx)
+	if switchingWebSocket, isSwitch := webSocketOf(&ctx.Response); isSwitch {
+		takeOverHTTP1ClientConn(w, switchingWebSocket)
+		return
+	}
 
 	ctx.Response.Header.All()(func(k []byte, v []byte) bool {
 		// Content-Length is skipped because fasthttp's Response.SetBody (what
@@ -78,6 +86,23 @@ func (a *NetHttpAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx.Response.BodyWriteTo(w) //nolint:errcheck
+}
+
+// isNeverAWebSocketHandshake is decided from the request net/http received: the adaptor writes an HTTP/2 request's
+// protocol as HTTP/1.1.
+func isNeverAWebSocketHandshake(r *http.Request) bool {
+	return r.ProtoMajor != 1
+}
+
+// takeOverHTTP1ClientConn hands the client connection to the WebSocket; net/http has written nothing on it, so divisor
+// writes the 101 itself, as on the fasthttp stack. Hijack's reader holds what the client sent behind its handshake.
+func takeOverHTTP1ClientConn(w http.ResponseWriter, switchingWebSocket *webSocket) {
+	clientConn, clientConnBuffers, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		switchingWebSocket.notCarried(err)
+		panic(http.ErrAbortHandler)
+	}
+	switchingWebSocket.carryBytes(clientConn, clientConnBuffers.Reader)
 }
 
 // forwardStreamedBody sends the headers at once, then each Read of the

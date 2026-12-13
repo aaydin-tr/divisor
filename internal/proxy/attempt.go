@@ -172,11 +172,13 @@ func (h *ProxyClient) PrepareRetry(req *fasthttp.Request, failedBackendHostPerAt
 // with its response afterwards.
 func (h *ProxyClient) ForwardAttempt(req *fasthttp.Request, res *fasthttp.Response, attemptStartedAt, deadline time.Time) AttemptOutcome {
 	var outcome AttemptOutcome
-	if h.streaming {
+	switch handshake := webSocketHandshakeOf(req); {
+	case handshake != nil:
+		outcome.err = h.forwardWebSocketHandshake(handshake, req, res, attemptStartedAt, deadline)
+	case h.streaming:
 		outcome.stream, outcome.err = h.forwardAllowingStream(req, res, attemptStartedAt, deadline)
-	} else {
-		outcome.err = h.doBeforeDeadlineOrWithinProxyTimeout(deadline, req, res)
-		h.recordOutcome(outcome.err, time.Since(attemptStartedAt))
+	default:
+		outcome.err = h.forwardWholeResponse(req, res, attemptStartedAt, deadline)
 	}
 	if outcome.err != nil {
 		outcome.failureReason = classifyBackendFailure(outcome.err, takeReachedAConnectionNote(req))
@@ -189,4 +191,10 @@ func (h *ProxyClient) ForwardAttempt(req *fasthttp.Request, res *fasthttp.Respon
 		res.Reset()
 	}
 	return outcome
+}
+
+func (h *ProxyClient) forwardWholeResponse(req *fasthttp.Request, res *fasthttp.Response, attemptStartedAt, deadline time.Time) error {
+	err := h.doBeforeDeadlineOrWithinProxyTimeout(deadline, req, res)
+	h.recordOutcome(err, time.Since(attemptStartedAt))
+	return err
 }

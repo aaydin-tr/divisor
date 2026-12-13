@@ -20,10 +20,11 @@ import (
 // ClientRequestHandler serves the part of a client request that belongs to no single Backend: its once-only
 // preparation, the Middleware hooks, the answer and the Access log line. Attempts do the rest.
 type ClientRequestHandler struct {
-	preparation          ClientRequestPreparation
-	forwardedProto       []byte
-	customHeadersSetHost bool
-	middlewareExecutor   *middlewarePkg.Executor
+	preparation                   ClientRequestPreparation
+	forwardedProto                []byte
+	customHeadersSetHost          bool
+	middlewareExecutor            *middlewarePkg.Executor
+	openEventStreamsAndWebSockets openEventStreamsAndWebSockets
 }
 
 // ClientRequestPreparation is what a client request's once-only preparation takes from the config.
@@ -36,6 +37,8 @@ type ClientRequestPreparation struct {
 	// TrustedProxies is server.trusted_proxies: a request from one keeps the Forwarding headers it carries, and its
 	// X-Forwarded-For names the Client IP.
 	TrustedProxies trustedproxy.List
+	// DisableWebSockets is server.disable_websockets: every WebSocket handshake is an ordinary request, its Upgrade stripped.
+	DisableWebSockets bool
 }
 
 func NewClientRequestHandler(preparation ClientRequestPreparation, middlewareExecutor *middlewarePkg.Executor) *ClientRequestHandler {
@@ -148,6 +151,7 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer, 
 		}
 	}
 
+	handshake := c.recognizeWebSocketHandshake(req)
 	c.prepareClientRequest(req, addresses)
 	// OnRequest runs on a prepared Attempt: under host_header: backend, it sees that Backend as Host.
 	state.firstAttempt = prepareAttempt(firstBackend, req, res)
@@ -164,10 +168,11 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer, 
 			accessLog.FailedBackends = backendAddresses(failedAttempts)
 			completeAccessLogEntry(accessLog, res, shortCircuited, startedAt)
 		}
+		c.completeDrainRegistration(res)
 	}()
 
 	if c.middlewareExecutor != nil {
-		if err := c.runOnRequest(&state.middlewareContext, req); err != nil {
+		if err := c.runOnRequest(&state.middlewareContext, req, handshake); err != nil {
 			state.firstAttempt.backend.HandBackTrialRequest()
 			removeResponseHopHeaders(res)
 			if isShortCircuit(err) {
@@ -185,6 +190,7 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer, 
 		logAttemptFailure(failedAttempt.failureError())
 	}
 	serverErr, stream := lastAttempt.outcome.err, lastAttempt.outcome.stream
+	switchingWebSocket := handshake.switchingWebSocket()
 	var failureReason types.BackendFailureReason
 	if serverErr != nil {
 		logAttemptFailure(lastAttempt.failureError())
@@ -195,6 +201,9 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer, 
 		if err := c.middlewareExecutor.RunOnResponse(&state.middlewareContext, serverErr); err != nil {
 			if stream != nil {
 				stream.endWith(streamEndReplacedByMiddleware, err) //nolint:errcheck
+			}
+			if switchingWebSocket != nil {
+				switchingWebSocket.closeBeforeTheSwitch()
 			}
 			removeResponseHopHeaders(res)
 			if isShortCircuit(err) {
@@ -213,13 +222,46 @@ func (c *ClientRequestHandler) Serve(ctx *fasthttp.RequestCtx, tcpPeer TCPPeer, 
 	if stream != nil {
 		stream.forwardTo(res)
 	}
+	if switchingWebSocket != nil {
+		c.switchUnlessTheDrainBegan(switchingWebSocket, res)
+	}
 	return serverErr
+}
+
+// recognizeWebSocketHandshake runs before the hop-by-hop headers it reads are stripped, and before OnRequest could fake
+// a handshake; nil for a request that is not one.
+func (c *ClientRequestHandler) recognizeWebSocketHandshake(req *fasthttp.Request) *webSocketHandshake {
+	if c.preparation.DisableWebSockets || !isWebSocketHandshake(&req.Header) {
+		return nil
+	}
+	return markAsWebSocketHandshake(req)
+}
+
+// switchOrCloseBeforeTheSwitch switches only if the response divisor is about to send is still the Backend's 101.
+func switchOrCloseBeforeTheSwitch(switchingWebSocket *webSocket, res *fasthttp.Response) {
+	if res.StatusCode() != fasthttp.StatusSwitchingProtocols {
+		switchingWebSocket.closeBeforeTheSwitch()
+		return
+	}
+	switchingWebSocket.switchTo(res)
 }
 
 // The snapshot of the URI's host stays on the stack up to this length; a longer host allocates.
 const hostSnapshotStackBytes = 64
 
-func (c *ClientRequestHandler) runOnRequest(middlewareContext *middleware.Context, req *fasthttp.Request) error {
+// runOnRequest shows OnRequest a handshake as the Backend receives it, its two hop-by-hop headers included, and
+// drops an Upgrade OnRequest set on any other request: a Middleware cannot make one a handshake (ADR 0017).
+func (c *ClientRequestHandler) runOnRequest(middlewareContext *middleware.Context, req *fasthttp.Request, handshake *webSocketHandshake) error {
+	if handshake != nil {
+		setTheWebSocketUpgradeHeaders(&req.Header)
+		return c.runOnRequestSendingTheHostItSet(middlewareContext, req)
+	}
+	err := c.runOnRequestSendingTheHostItSet(middlewareContext, req)
+	req.Header.DelBytes(upgradeHeader)
+	return err
+}
+
+func (c *ClientRequestHandler) runOnRequestSendingTheHostItSet(middlewareContext *middleware.Context, req *fasthttp.Request) error {
 	// Under host_header: backend, Host is the Attempt's Backend address and OnRequest keeps 1.x's contract, unless a
 	// custom header sets Host.
 	if hostIsPerAttempt(req) && c.preparation.SendBackendAddressAsHost {

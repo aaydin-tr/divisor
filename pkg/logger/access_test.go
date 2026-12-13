@@ -231,3 +231,22 @@ func TestReplaceAccessLoggerObservesEntries(t *testing.T) {
 	restore()
 	assert.False(t, AccessLogEnabled())
 }
+
+// lineDroppingCore is an Access log that is on and takes no line: the fields are built, and zap's encoder, whose
+// sync.Pools drop objects at random under the race detector, never blurs the count.
+type lineDroppingCore struct{ zapcore.Core }
+
+func (lineDroppingCore) Enabled(zapcore.Level) bool { return true }
+
+func (lineDroppingCore) Check(_ zapcore.Entry, checked *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return checked
+}
+
+// One allocation, the field slice, as before LogWebSocketAccess shared LogAccess's fields.
+func TestAnAccessLogLineAllocatesOnlyItsFields(t *testing.T) {
+	t.Cleanup(ReplaceAccessLogger(zap.New(lineDroppingCore{zapcore.NewNopCore()})))
+	entry := fullAccessLogEntry()
+
+	assert.Equal(t, 1.0, testing.AllocsPerRun(200, func() { LogAccess(entry) }), "an answered request's line")
+	assert.Equal(t, 1.0, testing.AllocsPerRun(200, func() { LogWebSocketAccess(entry, 64) }), "a WebSocket's line")
+}

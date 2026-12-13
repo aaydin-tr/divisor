@@ -139,6 +139,13 @@ type ProxyClient struct {
 	streaming            bool
 	streamIdleTimeout    time.Duration
 	openStreamCount      atomic.Int64
+	// dialBackend opens the connection a WebSocket handshake goes out on, as the connection pool dials its own.
+	dialBackend fasthttp.DialFuncWithTimeout
+	// webSocketPendingRequestCount is the handshakes in flight plus the open WebSockets: Pending requests fasthttp does
+	// not count, since they never go through its connection pool.
+	webSocketPendingRequestCount atomic.Int64
+	openWebSocketCount           atomic.Int64
+	webSocketIdleTimeout         time.Duration
 
 	answeredRequestCounts    statusCodeCounts
 	answeredRequestDurations requestDurations
@@ -178,6 +185,10 @@ func completeAccessLogEntry(accessLog *logger.AccessLogEntry, res *fasthttp.Resp
 	accessLog.ShortCircuit = shortCircuited
 	if forwardedStream, isStreamed := streamedBodyOf(res); isStreamed {
 		forwardedStream.logAccessAtEnd(accessLog, start)
+		return
+	}
+	if switchedWebSocket, isSwitch := webSocketOf(res); isSwitch {
+		switchedWebSocket.logAccessAtEnd(accessLog, start)
 		return
 	}
 	accessLog.Duration = time.Since(start)
@@ -425,6 +436,7 @@ func (h *ProxyClient) Metrics() types.BackendMetrics {
 		RequestCounts:    h.answeredRequestCounts.answeredCodes(),
 		RequestDurations: h.answeredRequestDurations.histogram(),
 		Failures:         h.failedAttemptCounts.counts(),
+		OpenWebSockets:   h.OpenWebSocketCount(),
 	}
 }
 
@@ -434,10 +446,10 @@ func (h *ProxyClient) TotalRequestCount() uint64 {
 	return atomic.LoadUint64(h.totalRequestCount)
 }
 
-// PendingRequests counts a Streamed response until it closes; fasthttp's own
-// count ends when the headers arrive.
+// PendingRequests counts a Streamed response until it closes, fasthttp's own
+// count ending when the headers arrive, and a WebSocket until it ends.
 func (h *ProxyClient) PendingRequests() int {
-	return h.proxy.PendingRequests() + int(h.openStreamCount.Load())
+	return h.proxy.PendingRequests() + int(h.openStreamCount.Load()) + int(h.webSocketPendingRequestCount.Load())
 }
 
 // AvgResponseTime returns the lifetime average over successful requests in
@@ -574,6 +586,8 @@ func NewProxyClientDialing(entryConfig *config.Backend, dialedAddress string, cu
 		proxyTimeout:         entryConfig.ProxyTimeout,
 		streaming:            entryConfig.Streaming,
 		streamIdleTimeout:    entryConfig.StreamIdleTimeout,
+		dialBackend:          boundDialByRequestTimeLeft(dialTCP),
+		webSocketIdleTimeout: entryConfig.WebSocketIdleTimeout,
 	}
 }
 
