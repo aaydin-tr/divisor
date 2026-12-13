@@ -389,7 +389,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   such a GET is a handshake) runs once in `Serve` (`recognizeWebSocketHandshake`, before `prepareClientRequest` strips
   the headers; never with `DisableWebSockets`) and marks the request with a user value (`markAsWebSocketHandshake`: a
   field on `Attempt` would move `clientRequestState` up a size class). The adapter deletes `Upgrade` from a request
-  received over HTTP/2 first (`isNeverAWebSocketHandshake`). `runOnRequest` shows OnRequest both headers on a
+  received over HTTP/2 first (`arrivedOverHTTP2`). `runOnRequest` shows OnRequest both headers on a
   handshake (`setTheWebSocketUpgradeHeaders`, which `switchTo` uses on the 101 too) and deletes an `Upgrade` OnRequest set on any other request.
   `ForwardAttempt` sends a handshake through `forwardWebSocketHandshake`: its own connection from
   `ProxyClient.dialBackend` (the pool's `boundDialByRequestTimeLeft(dialTCP)`: `HostClient` closes the connection
@@ -425,8 +425,8 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   its Access log entry is set up (`completeDrainRegistration` → `opened`) and leaves from `endWith` (`ended`). A WebSocket
   registers in the step that decides its switch (`switchUnlessTheDrainBegan` → `openUnlessTheDrainBegan`): once the
   drain began its 101 becomes a 503 (`refuseBecauseTheDrainBegan`, Backend connection closed), so no client gets a 101
-  without a WebSocket; `completeDrainRegistration` closes its `drainRegistration.setUp` (`webSocketDrainRegistration`) after the Access log wrap, and it leaves from
-  `reportEnd` (`leaveTheDrain`). Its `endBecauseTheDrainBegan` reports the end itself when no listener stack took it
+  without a WebSocket; `completeDrainRegistration` closes its `drainRegistration.endSetUp` (`webSocketDrainRegistration`) after the Access log wrap, and it leaves from
+  `reportEnd` (`leaveTheDrainReportingTheEnd`). Its `endBecauseTheDrainBegan` reports the end itself when no listener stack took it
   over. `BeginDrain()` (`LoadBalancer.BeginDrain` →
   `ClientRequestHandler.BeginDrain`) marks the registry, ends every member outside the lock, all at once (Go's TLS
   gives each closing client conn up to 5s of close_notify), and returns after the last; from then on `opened` ends a

@@ -88,9 +88,9 @@ const shuttingDownMessage = `{"message":"shutting down"}`
 // webSocketDrainRegistration is what the drain needs of a WebSocket from its switch to its end.
 type webSocketDrainRegistration struct {
 	registeredIn *openEventStreamsAndWebSockets
-	// setUp closes once the handshake's Serve has set up the WebSocket's end, its Access log line included.
-	setUp    chan struct{}
-	reported chan struct{}
+	// endSetUp closes once the handshake's Serve has set up the WebSocket's end, its Access log line included.
+	endSetUp    chan struct{}
+	endReported chan struct{}
 }
 
 // switchUnlessTheDrainBegan registers a WebSocket in the same step that decides its switch, so the drain either ends
@@ -98,7 +98,7 @@ type webSocketDrainRegistration struct {
 func (c *ClientRequestHandler) switchUnlessTheDrainBegan(switchingWebSocket *webSocket, res *fasthttp.Response) {
 	if res.StatusCode() == fasthttp.StatusSwitchingProtocols {
 		switchingWebSocket.drainRegistration = webSocketDrainRegistration{registeredIn: &c.openEventStreamsAndWebSockets,
-			setUp: make(chan struct{}), reported: make(chan struct{})}
+			endSetUp: make(chan struct{}), endReported: make(chan struct{})}
 		if !c.openEventStreamsAndWebSockets.openUnlessTheDrainBegan(switchingWebSocket) {
 			switchingWebSocket.closeBeforeTheSwitch()
 			refuseBecauseTheDrainBegan(res)
@@ -124,8 +124,8 @@ func (c *ClientRequestHandler) completeDrainRegistration(res *fasthttp.Response)
 		stream.endsAtTheDrain = &c.openEventStreamsAndWebSockets
 		c.openEventStreamsAndWebSockets.opened(stream)
 	}
-	if switchedWebSocket, isSwitch := webSocketOf(res); isSwitch && switchedWebSocket.drainRegistration.setUp != nil {
-		close(switchedWebSocket.drainRegistration.setUp)
+	if switchedWebSocket, isSwitch := webSocketOf(res); isSwitch && switchedWebSocket.drainRegistration.endSetUp != nil {
+		close(switchedWebSocket.drainRegistration.endSetUp)
 	}
 }
 
@@ -133,11 +133,11 @@ func (c *ClientRequestHandler) completeDrainRegistration(res *fasthttp.Response)
 // it ended.
 func (w *webSocket) endBecauseTheDrainBegan() {
 	w.endWith(webSocketEndShutdown, nil)
-	<-w.drainRegistration.setUp
+	<-w.drainRegistration.endSetUp
 	if !w.carriedByAListenerStack() {
 		w.reportEnd()
 	}
-	<-w.drainRegistration.reported
+	<-w.drainRegistration.endReported
 }
 
 func (w *webSocket) carriedByAListenerStack() bool {
@@ -146,9 +146,9 @@ func (w *webSocket) carriedByAListenerStack() bool {
 	return w.clientConn != nil
 }
 
-func (w *webSocket) leaveTheDrain() {
+func (w *webSocket) leaveTheDrainReportingTheEnd() {
 	if w.drainRegistration.registeredIn != nil {
 		w.drainRegistration.registeredIn.ended(w)
-		close(w.drainRegistration.reported)
+		close(w.drainRegistration.endReported)
 	}
 }

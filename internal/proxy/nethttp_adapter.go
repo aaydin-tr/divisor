@@ -58,7 +58,7 @@ func (a *NetHttpAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var ctx fasthttp.RequestCtx
 	ctx.Init(&fasthttp.Request{}, parseRemoteAddr(r.RemoteAddr), nil)
 	fasthttpadaptor.ConvertNetHTTPRequestToFastHTTPRequest(r, &ctx.Request)
-	if isNeverAWebSocketHandshake(r) {
+	if arrivedOverHTTP2(r) {
 		// Without Upgrade the handshake rule refuses it; the hop-by-hop handling strips Upgrade anyway.
 		ctx.Request.Header.Del(fasthttp.HeaderUpgrade)
 	}
@@ -88,9 +88,9 @@ func (a *NetHttpAdapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx.Response.BodyWriteTo(w) //nolint:errcheck
 }
 
-// isNeverAWebSocketHandshake is decided from the request net/http received: the adaptor writes an HTTP/2 request's
-// protocol as HTTP/1.1.
-func isNeverAWebSocketHandshake(r *http.Request) bool {
+// arrivedOverHTTP2 reads the request net/http received, since the adaptor writes an HTTP/2 request's protocol as
+// HTTP/1.1. Such a request is never a WebSocket handshake.
+func arrivedOverHTTP2(r *http.Request) bool {
 	return r.ProtoMajor != 1
 }
 

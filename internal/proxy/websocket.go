@@ -121,9 +121,9 @@ func (w *webSocket) carryBytes(clientConn net.Conn, clientReader io.Reader) {
 	backendToClientStopped := make(chan struct{})
 	go func() {
 		defer close(backendToClientStopped)
-		w.copyBytes(w.backendReader, w.idleWatch.writesTo(clientConn, &w.idleWatch.writesToClient), &w.bytesToClient, backendSideOfAWebSocket, clientSideOfAWebSocket)
+		w.copyBytes(w.backendReader, w.idleWatch.watchedWritesToClient(clientConn), &w.bytesToClient, backendSideOfAWebSocket, clientSideOfAWebSocket)
 	}()
-	w.copyBytes(clientReader, w.idleWatch.writesTo(w.backendConn, &w.idleWatch.writesToBackend), &w.bytesToBackend, clientSideOfAWebSocket, backendSideOfAWebSocket)
+	w.copyBytes(clientReader, w.idleWatch.watchedWritesToBackend(w.backendConn), &w.bytesToBackend, clientSideOfAWebSocket, backendSideOfAWebSocket)
 	<-backendToClientStopped
 }
 
@@ -201,6 +201,6 @@ func (w *webSocket) reportEnd() {
 		end := *w.end.Load()
 		end.bytesToClient, end.bytesToBackend = w.bytesToClient.Load(), w.bytesToBackend.Load()
 		w.onEnd(end)
-		w.leaveTheDrain()
+		w.leaveTheDrainReportingTheEnd()
 	})
 }

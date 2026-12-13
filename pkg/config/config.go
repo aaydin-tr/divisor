@@ -94,7 +94,7 @@ const (
 	// No "unlimited" setting exists either; see development/adr/0007-opt-in-response-streaming.md.
 	DefaultStreamIdleTimeout = time.Minute * 5
 
-	// No "unlimited" setting exists either; see development/adr/0017-websockets-are-the-one-upgrade-forwarded-as-bytes.md.
+	// No "unlimited" setting exists; see development/adr/0017-websockets-are-the-one-upgrade-forwarded-as-bytes.md.
 	DefaultWebSocketIdleTimeout = time.Minute * 5
 
 	DefaultMaxRequestBodySize = fasthttp.DefaultMaxRequestBodySize

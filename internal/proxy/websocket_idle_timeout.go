@@ -59,13 +59,12 @@ func (watch *webSocketIdleWatch) elapsed() int64 {
 }
 
 func (watch *webSocketIdleWatch) checkIdle(endIdle func()) {
-	expiresAt := watch.lastForwardedAt.Load() + int64(watch.idleTimeout)
-	for _, writeInFlightSince := range []int64{watch.writesToClient.inFlightSince.Load(), watch.writesToBackend.inFlightSince.Load()} {
-		if writeInFlightSince != noWriteInFlight {
-			expiresAt = min(expiresAt, writeInFlightSince+int64(watch.idleTimeout))
-		}
+	idleSince := watch.lastForwardedAt.Load()
+	// A write in flight began after the last byte forwarded: the WebSocket is idle only once it has blocked that long.
+	if earliestWriteInFlightSince, isAWriteInFlight := watch.earliestWriteInFlightSince(); isAWriteInFlight {
+		idleSince = earliestWriteInFlightSince
 	}
-	untilExpiry := expiresAt - watch.elapsed()
+	untilExpiry := idleSince + int64(watch.idleTimeout) - watch.elapsed()
 	if untilExpiry <= 0 {
 		endIdle()
 		return
@@ -77,9 +76,24 @@ func (watch *webSocketIdleWatch) checkIdle(endIdle func()) {
 	}
 }
 
-// writesTo is to with every write told to the watch: when it starts, and the bytes it forwarded.
-func (watch *webSocketIdleWatch) writesTo(to io.Writer, writes *watchedWrites) io.Writer {
-	return idleWatchedWriter{to: to, watch: watch, writes: writes}
+func (watch *webSocketIdleWatch) earliestWriteInFlightSince() (int64, bool) {
+	earliest, isAWriteInFlight := int64(0), false
+	for _, writeInFlightSince := range []int64{watch.writesToClient.inFlightSince.Load(), watch.writesToBackend.inFlightSince.Load()} {
+		if writeInFlightSince != noWriteInFlight && (!isAWriteInFlight || writeInFlightSince < earliest) {
+			earliest, isAWriteInFlight = writeInFlightSince, true
+		}
+	}
+	return earliest, isAWriteInFlight
+}
+
+// watchedWritesToClient is clientConn with every write told to the watch: when it starts, and the bytes it forwarded.
+func (watch *webSocketIdleWatch) watchedWritesToClient(clientConn io.Writer) io.Writer {
+	return idleWatchedWriter{to: clientConn, watch: watch, writes: &watch.writesToClient}
+}
+
+// watchedWritesToBackend is backendConn with every write told to the watch, as watchedWritesToClient.
+func (watch *webSocketIdleWatch) watchedWritesToBackend(backendConn io.Writer) io.Writer {
+	return idleWatchedWriter{to: backendConn, watch: watch, writes: &watch.writesToBackend}
 }
 
 type idleWatchedWriter struct {
