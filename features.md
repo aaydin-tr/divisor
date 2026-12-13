@@ -18,6 +18,7 @@ parts that were cut included, for the grilling session before its spec.
 High
 - [x] [F1a — Retry on another Backend when the connection fails](#f1a)
 - [x] [F1c — A shorter default Probe interval](#f1c)
+- [ ] [F1d — A Probe's dial ends when an Attempt's would](#f1d)
 - [x] [F2 — TLS certificate reload without a restart](#f2)
 - [x] [F3 — Forward the client's Host, X-Forwarded-Proto and X-Forwarded-Host](#f3)
 - [x] [F4 — Request metrics: status codes and latency](#f4)
@@ -27,7 +28,6 @@ High
 - [x] [F10 — WebSockets](#f10)
 
 Medium
-- [ ] [F1b — A failed attempt triggers an immediate Probe](#f1b)
 - [ ] [F8a — ip-hash on a request header](#f8a)
 - [ ] [F9 — Helm chart values for real clusters](#f9)
 - [ ] [F16 — Streaming on by default](#f16)
@@ -43,6 +43,8 @@ Low (or large and later)
 - [ ] [F18 — gRPC, and HTTP/2 to Backends](#f18)
 
 Not planned (reviewed and declined)
+- [F1b — A failed Attempt triggers an immediate Probe](#f1b): 0.4s gained
+  at the defaults; [F1d](#f1d) instead
 - [F14 — Per-Backend proxy_timeout](#f14): no use case
 
 Docs
@@ -62,7 +64,8 @@ matters; this says what comes first, and why.
    [F4](#f4), at least its failure counters, before [F1a](#f1a), so the
    retry's effect can be measured. Then F1a.
 3. **Small and independent, at any time:** [F2](#f2), implemented
-   (2026-12-08).
+   (2026-12-08). [F1d](#f1d) (decided 2026-12-13), for 1.2.0, on its own
+   branch.
 4. **One release together:** [F3](#f3) and [F7](#f7), which share the
    `trusted_proxies` list. Both are implemented: F3 on 2026-12-06, with the
    list, and F7 on 2026-12-12. Then [F8a](#f8a), which builds on F7's Client
@@ -74,9 +77,7 @@ matters; this says what comes first, and why.
    ([TODO.md](TODO.md#streaming)). Next, [F19](#f19) together with
    [F16](#f16) (the flip alone triples the memory of a large response).
    F19's buffer sizing is a one-line fix that can go at once.
-7. **After measuring:** [F1b](#f1b), only if F1a and F1c leave a gap worth
-   it.
-8. **On a real request:** [F8b](#f8b) with [F11](#f11), [F12](#f12),
+7. **On a real request:** [F8b](#f8b) with [F11](#f11), [F12](#f12),
    [F15](#f15) with [F18](#f18), [F17](#f17). [F13](#f13) is revisited when
    the High list is done. [FD3](#fd3) before a public announcement.
 
@@ -91,7 +92,9 @@ Reviewed 2026-11-12. The entry was "Retry on another Backend, and passive
 ejection": three features in one. It is now [F1a](#f1a) (the retry, High),
 [F1c](#f1c) (a shorter default Probe interval: High, nearly free, so first)
 and [F1b](#f1b) (faster detection, Medium). Three parts of the old shape were
-cut. This section holds what the three entries share.
+cut. This section holds what the three entries share. F1b was reviewed and
+declined on 2026-12-13; [F1d](#f1d) (a Probe's dial bounded like an
+Attempt's) came out of that review.
 
 - **Gap:** failure detection is Probe-only. `Serve` makes one Pick and one
   attempt ([core/balancer.go:104-113](core/balancer.go#L104-L113)), and a
@@ -112,14 +115,15 @@ cut. This section holds what the three entries share.
 - **Other proxies** (from their documentation as recalled on 2026-11-12, not
   re-read: confirm before an ADR cites them; the HAProxy row was re-read on
   2026-12-06 from the 3.2 manual, `doc/configuration.txt` at v3.2.0, and its
-  source for the `retries` default):
+  source for the `retries` default; the passive ejection column was re-read
+  on 2026-12-13, with its sources in [F1b](#f1b)):
 
   | Proxy | Retry on a connection failure | Passive ejection |
   |---|---|---|
   | nginx | On by default: `proxy_next_upstream error timeout`. A non-idempotent request is not passed on once it was sent (`non_idempotent` lifts that) | On by default: `max_fails=1 fail_timeout=10s`. It is the only health check in open-source nginx (active checks are NGINX Plus). Ignored for a group of one server |
-  | HAProxy | `retries 3` by default (`CONN_RETRIES` in its source; the manual names no default), only on connection failures by default (`retry-on conn-failure`: "the connection or the SSL handshake failed and the request could not be sent"), on the same server after a turn-around of min(`timeout connect`, 1s). `option redispatch`, off by default, moves the last retry to another server (`option redispatch <interval>` sets which retries) | Opt-in: `observe` (layer4 or layer7, "disabled" by default, needs health checks) with `on-error`, whose default mode `fail-check` counts the error as a failed health check instead of marking the server down |
+  | HAProxy | `retries 3` by default (`CONN_RETRIES` in its source; the manual names no default), only on connection failures by default (`retry-on conn-failure`: "the connection or the SSL handshake failed and the request could not be sent"), on the same server after a turn-around of min(`timeout connect`, 1s). `option redispatch`, off by default, moves the last retry to another server (`option redispatch <interval>` sets which retries) | Opt-in: `observe` (layer4 or layer7, "disabled" by default, needs health checks) with `on-error`, which acts after `error-limit` consecutive errors (10 by default) and whose default mode `fail-check` then counts one failed health check (one step of `fall 3`) instead of marking the server down |
   | Caddy | Opt-in (`lb_try_duration`, `lb_retries`). A failed dial is always retryable; once connected, only requests matching `lb_retry_match` (GET by default) | Opt-in (`fail_duration`, `max_fails`) |
-  | Traefik | Opt-in Retry middleware (`attempts`) | Not looked up |
+  | Traefik | Opt-in Retry middleware (`attempts`) | Opt-in since v3.6.0: `passiveHealthCheck` (`maxFailedAttempts` 1 within a `failureWindow` of 10s, out for that long) |
   | Envoy | Opt-in retry policy (`retry_on: connect-failure`) | Opt-in outlier detection, guarded by `max_ejection_percent` (default 10%) and an ejection time that grows with each ejection |
 
   Every upstream Contender of the Release benchmark (Caddy, nginx, Traefik)
@@ -165,7 +169,8 @@ cut. This section holds what the three entries share.
     moves the overload to the next Backend. A separate decision if it is ever
     wanted.
   - *Passive ejection: N consecutive failed attempts mark a Backend Down.*
-    Replaced by [F1b](#f1b), because:
+    Replaced by [F1b](#f1b) (itself declined on 2026-12-13, where passive
+    ejection was weighed again and stayed cut), because:
     - With F1a in place it prevents no errors. It only saves latency, and
       only for a black-holed Backend (3s per attempt): retrying past a
       refused connection costs under a millisecond.
@@ -341,6 +346,64 @@ after Concurrent Probe rounds ([TODO.md](TODO.md#kubernetes)).
     [bugs.md D2](bugs.md#d2) and [FD1](#fd1) follow.
   - The benchmark Contender keeps its explicit 30s, so results stay
     comparable across releases and with Caddy and Traefik.
+
+<a id="f1d"></a>
+### F1d. A Probe's dial ends when an Attempt's would
+
+Decided 2026-12-13, in the review that declined [F1b](#f1b). For 1.2.0, on
+its own branch. Not implemented yet.
+
+- **Gap:** a Probe has one deadline, `health_checker_timeout` (5s), over
+  dial, write and read ([pkg/http/http.go](pkg/http/http.go)), while an
+  Attempt's dial ends after 3s (ADR 0003). So:
+  - A Probe to a black-holed address fails only after the whole 5s. With the
+    defaults such a Backend is Down 5 to 10s after it dies, 7.5s on average
+    (the model is in F1b). A client that keeps sending pays about one 3s
+    stall per 3s of that time.
+  - A Probe can call a Backend Alive that no Attempt could connect to: one
+    whose connection takes 3 to 5s to open.
+- **Shape:** a Probe's dial ends after 3s or when `health_checker_timeout`
+  runs out, whichever comes first. Waiting for the health endpoint's answer
+  keeps the whole timeout, so F1c's reason for 5s (an endpoint that touches
+  a database, a GC pause) is untouched. A black-holed Backend is Down 3 to
+  8s after it dies, 5.5s on average: more than F1b's triggered Probe gained
+  (7.1s), with no new mechanism.
+- **Precedent:** HAProxy bounds a check's connect phase by the traffic
+  connect timeout: "If set, HAProxy uses min("timeout connect", "inter") as
+  a connect timeout for check and "timeout check" as an additional read
+  timeout" (`timeout check`, `doc/configuration.txt` at v3.2.0, read
+  2026-12-13). It does so only when `timeout check` is set; otherwise
+  `inter` covers connect and read together.
+- **Decided** (2026-12-13):
+  - Every Probe: a round's, the boot's, and those of the Backends a Reload
+    or a Lookup adds.
+  - No key. The 3s is the Attempt's own constant
+    (`fasthttp.DefaultDialTimeout`), so the two cannot drift; a key would
+    let the Probe disagree with traffic again. A `health_checker_timeout`
+    under 3s still bounds the dial.
+  - Accepted: a Backend whose connection takes 3 to 5s to open passes Probes
+    today and will be Down (every Attempt that needs a new connection to it
+    already fails). Raising `health_checker_timeout` no longer buys connect
+    time, only time for the answer. A round, or a Reload adding Backends,
+    that meets a black-holed address holds `transitionsMu` for 3s, not 5s.
+  - No ADR: reversible in a line. ADR 0003's dial paragraph gets a dated
+    sentence, with the HAProxy precedent.
+- **Tests:** beside `TestProbeTimeoutBoundsTheDial`, through
+  `newProbeClient`'s injected dial: the dial is handed 3s under a longer
+  Probe timeout and what is left under a shorter one.
+- **Docs** (with the implementation, not before):
+  - CONTEXT.md, Probe: "one deadline covering dial, write and read; the dial
+    ends after 3 seconds at most, as an Attempt's does". No new term.
+  - docs/configuration.md: the `health_checker_timeout` row adds "connecting
+    ends after 3 seconds at most". "What a Retry costs" gains the bound
+    (`health_checker_time` plus 3s: 8s with the defaults) and the lever (a
+    lower `health_checker_time`), and one sentence on a host that goes
+    silent (see F1b, "What no shape of it reaches": confirm the
+    idle-connection part with a run before the docs state it).
+  - docs/getting-started.md: the `docker stop` step says "at most 8 seconds
+    with the defaults"; 10s stays the bound for a Backend that accepts a
+    connection and then hangs.
+  - CLAUDE.md's Probe line, and the [FD1](#fd1) line.
 
 <a id="f2"></a>
 ### F2. TLS certificate reload without a restart
@@ -1162,45 +1225,6 @@ yet confirmed).
 
 ## Medium
 
-<a id="f1b"></a>
-### F1b. A failed attempt triggers an immediate Probe
-
-Split from [F1](#f1) on 2026-11-12. It replaces "passive ejection": F1's cut
-list has the reasons.
-
-- **Gap:** after [F1a](#f1a), a Down Backend the Probe has not noticed yet
-  costs no errors, but every request Picked for it pays a failed attempt
-  first. For a refused connection that is nothing. For a black-holed Backend
-  it is the 3s dial timeout, on its share of requests, until the next Probe
-  round ends.
-- **Shape:** a failed attempt asks the Pool to Probe that Backend now. The
-  result goes through `updateLiveness` under `transitionsMu` like a round's,
-  so the Probe stays the only judge of liveness and the Pool the Balancer's
-  one writer. At most one triggered Probe per Backend at a time. A refused
-  Backend is Down within milliseconds; a black-holed one after the dial
-  timeout plus the Probe's own timeout (about 8s with the defaults, not 10s).
-  No threshold and no time window to configure.
-- **Precedent:** HAProxy's `on-error fail-check` (its default mode) and
-  `fastinter`: a traffic error feeds or speeds up the health check instead of
-  deciding liveness by itself.
-- **Risk:** faster detection widens the exposure to a network blip on
-  divisor's side. Today only a blip during a Probe round takes Backends Down,
-  for one interval. With this, any blip that fails a request and the Probe
-  right after it does. So a Backend that a triggered Probe took Down should
-  be Probed again sooner than the next round (HAProxy's `fastinter` and
-  `downinter`), unless [F1c](#f1c) already made the interval short.
-- **Decisions:**
-  - Is it still needed once F1a and F1c have shipped? What is left is a 3s
-    delay on a black-holed Backend's share of requests for one short
-    interval. Measure that before building this.
-  - A Probe round holds `transitionsMu` for at most one Probe timeout, so a
-    triggered Probe waits at most that long behind it.
-  - The limit on triggered Probes: one in flight per Backend; a minimum gap
-    between two?
-  - Whether a Backend it took Down gets an early Probe.
-  - A triggered Probe is not a Probe round: `ProbeRoundStarted`
-    (least-response-time's clock) must not fire for it.
-
 <a id="f8"></a>
 ### F8. Affinity by header or cookie
 
@@ -1761,6 +1785,100 @@ recorded decision. It is not scheduled.
 Reviewed and declined. The entries stay so the reasoning is not lost, and so
 the idea is not proposed again without something new.
 
+<a id="f1b"></a>
+### F1b. A failed Attempt triggers an immediate Probe
+
+Reviewed 2026-12-13: declined. With the defaults [F1c](#f1c) shipped it
+gains 0.4s, and it turns quick restarts into Down and Rejoin cycles.
+[F1d](#f1d) gains more in a few lines. Split from [F1](#f1) on 2026-11-12 as
+the replacement for passive ejection, which this review weighed again.
+
+- **What it was:** a failed Attempt asks the Pool to Probe that Backend now
+  instead of waiting for the next Probe round. The result goes through
+  `updateLiveness` under `transitionsMu` like a round's, so the Probe stays
+  the only judge of liveness. At most one triggered Probe per Backend at a
+  time; no threshold, no window.
+- **The gap it aimed at:** after [F1a](#f1a) a Backend that died costs no
+  errors once its connections are closed, but until a Probe marks it Down
+  every request Picked for it pays a failed Attempt first: nothing for a
+  refused connection, the 3s dial timeout for a black-holed one.
+- **Why it is declined:**
+  - *The gain, black-holed.* The round after the Backend dies starts a time
+    U later, anywhere in one `health_checker_time`, and its Probe fails at
+    `health_checker_timeout` (5s): Down after U + 5s. The first failed
+    Attempt returns after the 3s dial timeout and the Probe it triggers
+    fails 5s later: Down after 8s, which is sooner only when U is above 3s.
+    The mean gain is (interval − 3s)² / (2 × interval), and nothing at 3s or
+    less:
+
+    | `health_checker_time` | Down after, today (mean) | With the triggered Probe (mean) | Gain |
+    |---|---|---|---|
+    | 1s | 5.5s | 5.5s | 0 |
+    | 5s (the default) | 7.5s | 7.1s | 0.4s |
+    | 10s | 10s | 7.55s | 2.45s |
+    | 30s (the default before 1.2.0) | 20s | 7.85s | 12.15s |
+
+    The model matches F1a's measured run: Probes every second put Down 5 to
+    6s after the kill, which is two 3s stalls for each of the 16 clients,
+    the "32 in every run". So it helps only a config that raised the
+    interval, which can lower it again.
+  - *The gain, refused.* None: a Retry past a refused connection costs under
+    a millisecond.
+  - *The cost, refused.* A Backend restarting in place refuses connections
+    for a moment. Today that is invisible unless a round's Probe lands
+    inside the restart (about 1 in 10 for half a second). With this, the
+    first refused Attempt triggers a Probe milliseconds later, it is refused
+    too, and the Backend is Down until the next round (2.5s on average):
+    pooled connections closed on Rejoin, the Score reset, ip-hash clients
+    moved twice. An early Probe after a triggered Down would be a second
+    mechanism to fix the first.
+  - *The cost in code.* A second path into the Pool beside the round: a
+    Probe run outside `transitionsMu` (a round holds it for up to one Probe
+    timeout) whose result is applied under it, possibly after a newer
+    round's, for a Backend a Reload or a Lookup may have removed meanwhile,
+    behind a per-Backend gate.
+  - *No precedent* (read 2026-12-13 in each project's documentation and
+    source: HAProxy v3.5.0 `doc/configuration.txt` and `src/check.c`, the
+    keyword text identical at v3.2.0; Envoy `aa00c7e`, latest release
+    v1.40.2; nginx.org; Caddy v2.11.9; Traefik v3.8.2; Finagle `ca472de`).
+    No proxy runs an active check because a request failed. HAProxy's
+    `observe`, which the old entry cited, is "disabled" by default, acts
+    only after `error-limit` consecutive errors ("By default it is set to 10
+    consecutive errors"), and its default `on-error fail-check` then
+    simulates one failed check, one step of `fall 3`. No mode checks at
+    once: `__health_adjust` only wakes the check task to re-time it to
+    `fastinter`, and only when `fastinter` is set. Caddy's active checker
+    runs only from its ticker. Finagle's Fail Fast starts background
+    reconnects on a connection failure, but marks the host down first.
+- **Passive ejection, weighed again:** a dial timeout marking the Backend
+  Down by itself is the only shape that shrinks the time much (3s flat, one
+  stall per client instead of 2 to 4). It stays rejected, as in F1 and ADR
+  0011:
+  - A blip of 3s or more on divisor's side would take every Backend Down at
+    once: 503s for up to one interval after it ends. Today that takes a blip
+    covering a whole Probe.
+  - Request failures become a second judge of liveness.
+  - The gain is latency on one rare event (a dead host, a killed container);
+    the cost is errors on another.
+  - It is the common answer elsewhere, mostly opt-in (same sources): nginx
+    by default (`max_fails` "By default, the number of unsuccessful attempts
+    is set to 1", `fail_timeout` "By default, the parameter is set to 10
+    seconds"); Caddy once `fail_duration` is above 0 (`max_fails` 1);
+    Traefik's `passiveHealthCheck` since v3.6.0 (1 within 10s); Envoy's
+    outlier detection (5 consecutive, 30s out, at most 10% of hosts);
+    HAProxy's `on-error mark-down` (10 consecutive).
+- **What no shape of it reaches:** a host that freezes or loses power keeps
+  its pooled connections looking open. A request on one gets 504 at
+  `proxy_timeout` and is not Retried, since it reached a connection
+  (`TestPausedBackendBoundedFailure` pins the 504). So do requests that
+  take one of its idle connections after it went silent, until the first
+  failed dial closes the idle ones: reasoned from fasthttp's pool, not from
+  a run. The only remedy would be cutting requests in flight when a Backend
+  goes Down, which ADR 0011 rules out and which would cut the requests of a
+  Backend that only fails its health endpoint.
+- **Reopen** only on a report from a deployment that cannot lower
+  `health_checker_time`.
+
 <a id="f14"></a>
 ### F14. Per-Backend proxy_timeout
 
@@ -1820,12 +1938,15 @@ file: about half a day, and it is the only item that helps users today.
       the TLS.
     - No TCP or UDP balancing and no HTTP/3
       ([README.md:23-26](README.md#L23-L26)).
+    - Only a Probe marks a Backend Down ([F1b](#f1b), declined): a request
+      already sent on a connection to a Backend that stops gets 502; one
+      on a connection to a host that went silent (frozen, powered off) gets
+      504 at `proxy_timeout`; and a Backend whose address stops answering
+      costs each request routed to it up to 3s (then a Retry) until a Probe
+      marks it Down, at most `health_checker_time` plus 3s once
+      [F1d](#f1d) ships: a lower `health_checker_time`, and [FD4](#fd4)'s
+      way of deploying.
   - **Not yet** (each line goes when its feature ships):
-    - Probe-only failure detection ([F1b](#f1b)): a request already sent
-      on a connection to a Backend that stops gets 502, and a Backend whose
-      address stops answering costs each request routed to it up to 3s (then
-      a Retry) until a Probe marks it Down: a lower `health_checker_time`,
-      and [FD4](#fd4)'s way of deploying.
     - No metrics by status code ([F4](#f4)): alert from the Access log.
     - Behind a load balancer that passes TCP through, the Client IP is
       that load balancer ([F17](#f17)), and behind any proxy
