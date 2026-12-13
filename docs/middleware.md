@@ -119,7 +119,10 @@ more entries, including `file` Middlewares and a disabled one.
 ### `OnRequest(ctx)`
 
 Runs once per request, before the Backend is asked. The Backend is already
-picked, and `ctx.Request` is the request as divisor will forward it:
+picked, so no header you set changes which one, not even the one
+[`ip_hash.header`](configuration.md#ip-hash-on-a-request-header) names (a
+Retry after a failed connection reads it again, as you left it), and
+`ctx.Request` is the request as divisor will forward it:
 hop-by-hop headers removed, the address the connection came from appended to
 `X-Forwarded-For`,
 `X-Forwarded-Proto` and `X-Forwarded-Host` set (see

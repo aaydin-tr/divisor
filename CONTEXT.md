@@ -39,11 +39,11 @@ The dialable `host:port` divisor connects to, derived from the config `url` key 
 _Avoid_: backend URL, upstream address
 
 **Address occurrence**:
-How many Backends before a Backend in the current Backend list share its Backend address: `0` for the first, `1` for the second. Unlike the Index it comes from the config and the Lookups' latest answers alone, so a Reload or a Lookup can change it, and divisor instances running one config with the same answers and the same Backends Alive route each ip-hash Client IP alike whatever their history.
+How many Backends before a Backend in the current Backend list share its Backend address: `0` for the first, `1` for the second. Unlike the Index it comes from the config and the Lookups' latest answers alone, so a Reload or a Lookup can change it, and divisor instances running one config with the same answers and the same Backends Alive route each ip-hash Hash key alike whatever their history.
 _Avoid_: duplicate index, ordinal
 
 **Probe**:
-A single health-check request (GET on the Backend's `health_check_path`) sent to a Backend to decide whether it is Alive. A Probe succeeds when the Backend answers with a 2xx or 3xx status within the Probe timeout (`health_checker_timeout`, one deadline covering dial, write and read); a connection failure, a timeout, or any other status is a failed Probe. A Backend with a `health_check_status` overrides that rule: only that exact status is a successful Probe. Redirects are not followed.
+A single health-check request (GET on the Backend's `health_check_path`) sent to a Backend on a new connection to decide whether it is Alive. A Probe succeeds when the Backend answers with a 2xx or 3xx status within the Probe timeout (`health_checker_timeout`, one deadline covering dial, write and read; the dial ends after 3 seconds at most, as an Attempt's does); a connection failure, a timeout, or any other status is a failed Probe. A Backend with a `health_check_status` overrides that rule: only that exact status is a successful Probe. Redirects are not followed.
 _Avoid_: ping, heartbeat
 
 **Probe round**:
@@ -87,7 +87,7 @@ fasthttp sending an idempotent request (GET, HEAD, PUT, QUERY) again to the same
 _Avoid_: resend, re-send, try, retry (a Retry goes to another Backend)
 
 **Client IP**:
-The address divisor takes as the client's: the TCP peer, unless that is a Trusted proxy, in which case the rightmost entry of the `X-Forwarded-For` chain it sent that is not a Trusted proxy's address. When every entry is a Trusted proxy's address it is the leftmost one, an entry that is not an address ends the search at the last address before it, and without a chain it is the TCP peer. It is written one way per address, as a TCP peer's is. It is what ip-hash hashes, what the Access log's `client_ip` and `$remote_addr` carry, and what a Middleware reads from `ctx.RemoteIP()`. An `X-Forwarded-For` from any other peer never decides it, and with `server.trusted_proxies` empty, the default, it is always the TCP peer.
+The address divisor takes as the client's: the TCP peer, unless that is a Trusted proxy, in which case the rightmost entry of the `X-Forwarded-For` chain it sent that is not a Trusted proxy's address. When every entry is a Trusted proxy's address it is the leftmost one, an entry that is not an address ends the search at the last address before it, and without a chain it is the TCP peer. It is written one way per address, as a TCP peer's is. It is ip-hash's Hash key unless `ip_hash.header` names one the request carries, what the Access log's `client_ip` and `$remote_addr` carry, and what a Middleware reads from `ctx.RemoteIP()`. An `X-Forwarded-For` from any other peer never decides it, and with `server.trusted_proxies` empty, the default, it is always the TCP peer.
 _Avoid_: real IP, remote address, origin IP
 
 **TCP peer**:
@@ -102,8 +102,12 @@ _Avoid_: upstream proxy, edge proxy, front proxy
 every `X-Forwarded-*` header but `X-Forwarded-For` (`X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Ssl`...), plus `Forwarded`, `Front-End-Https` and `X-Url-Scheme`: the headers that tell a Backend how the client reached the first proxy. Divisor deletes every one a client sent, underscore spellings (`X_Forwarded_Proto`) included, then sets the first two, and does neither to what a Trusted proxy sent. `X-Forwarded-For` is not one of them: it is a chain divisor always appends to.
 _Avoid_: proxy headers, X-headers
 
+**Hash key**:
+The value ip-hash places a request by: the value of the header `ip_hash.header` names, byte for byte from the header's first line as the client (or a Trusted proxy) sent it, when the request carries it non-empty; else the Client IP. A Middleware's `OnRequest` runs after the Pick, so it cannot change it. A Retry reads it again from the request as divisor prepared it and `OnRequest` left it, so a header either rewrote moves the Retry off the value's Backend. Never logged or exported: it may be an API key.
+_Avoid_: hash value, affinity key, sticky key
+
 **Virtual node**:
-One of the several positions a Backend occupies on the ip-hash ring so that client IPs spread evenly across Backends; a Backend leaves or rejoins the ring with all of its virtual nodes at once. Placed by the Backend address and Address occurrence (`addr#0`, `addr#1`), never by Index.
+One of the several positions a Backend occupies on the ip-hash ring so that Hash keys spread evenly across Backends; a Backend leaves or rejoins the ring with all of its virtual nodes at once. Placed by the Backend address and Address occurrence (`addr#0`, `addr#1`), never by Index.
 _Avoid_: replica, vnode
 
 **TLS termination**:

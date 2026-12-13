@@ -153,12 +153,16 @@ stopped container's address on a Docker network does. So with divisor in
 Docker, some of these requests take 3 seconds.
 
 That lasts until the next Probe round reaches `whoami-2`: at most
-`health_checker_time`, how often divisor Probes each Backend, plus
-`health_checker_timeout`, the bound on one Probe, so at most 10 seconds with
-the defaults (`5s` each). A round Probes every Backend at the same time and
-acts on the results once the slowest Probe has answered, so the 10 seconds
-hold however many Backends are down. Then divisor logs `Backend is Down,
-leaving rotation` and sends `whoami-2` nothing more.
+`health_checker_time`, how often divisor Probes each Backend, plus the 3
+seconds a Probe waits for a connection, so at most 8 seconds with the
+defaults (`health_checker_time: 5s`). A Backend that accepts the connection
+and then does not answer takes up to `health_checker_timeout`, the bound on
+one Probe, instead: 10 seconds with the defaults. A round Probes every
+Backend at the same time and acts on the results once the slowest Probe has
+answered. So however many Backends are down, the 8 seconds hold while every
+Backend still up answers its Probe within 3 seconds, and the 10 seconds hold
+in any case. Then divisor logs `Backend is Down, leaving rotation` and sends
+`whoami-2` nothing more.
 
 A Retry cannot save a request divisor had already sent to `whoami-2` when it
 stopped. Divisor keeps connections to its Backends open between requests,

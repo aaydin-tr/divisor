@@ -1,7 +1,9 @@
 package ip_hash
 
 import (
+	"bufio"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/aaydin-tr/divisor/core/pool"
@@ -9,6 +11,7 @@ import (
 	"github.com/aaydin-tr/divisor/pkg/config"
 	"github.com/aaydin-tr/divisor/pkg/helper"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
@@ -269,6 +272,94 @@ func TestIPHashPickUntriedFindsNothingOnceEveryAliveBackendIsTried(t *testing.T)
 
 	mocks.JoinAll(ih, backends)
 	assert.Nil(t, ih.PickUntried(client, backends))
+}
+
+const tenantHeader = "X-Tenant-ID"
+
+func ipHashOnTheTenantHeader(backends ...*pool.Backend) pool.Balancer {
+	cfg := ipHashConfig(len(backends))
+	cfg.IPHash.Header = tenantHeader
+	ih := New(cfg)
+	mocks.JoinAll(ih, backends)
+	return ih
+}
+
+// requestFrom parses the request as fasthttp's server does, so header values are trimmed as on the wire.
+func requestFrom(t *testing.T, clientIP string, headerLines ...string) *fasthttp.RequestCtx {
+	t.Helper()
+	ctx := mocks.RequestFrom(clientIP)
+	raw := "GET / HTTP/1.1\r\nHost: divisor.example\r\n" + strings.Join(headerLines, "") + "\r\n"
+	require.NoError(t, ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))))
+	return ctx
+}
+
+func tenant(i int) string { return fmt.Sprintf("tenant-%d", i) }
+
+func TestIPHashOnAHeaderSendsEveryRequestOfOneValueToOneBackendWhateverItsClientIP(t *testing.T) {
+	ih := ipHashOnTheTenantHeader(mocks.NewBackends(3)...)
+
+	seen := map[*pool.Backend]int{}
+	for tenantNumber := 0; tenantNumber < 64; tenantNumber++ {
+		tenantLine := tenantHeader + ": " + tenant(tenantNumber) + "\r\n"
+		first := ih.Pick(requestFrom(t, clientIP(0), tenantLine))
+		for i := 1; i < 16; i++ {
+			assert.Same(t, first, ih.Pick(requestFrom(t, clientIP(i), tenantLine)), "%s from client %d", tenant(tenantNumber), i)
+		}
+		seen[first]++
+	}
+	assert.Len(t, seen, 3, "header values spread over every Alive Backend")
+}
+
+func TestIPHashOnAHeaderHashesItsValueInPlaceOfTheClientIP(t *testing.T) {
+	backends := mocks.NewBackends(3)
+	onTheHeader, onTheClientIP := ipHashOnTheTenantHeader(backends...), ipHashWith(backends...)
+
+	for i := 0; i < clientSamples; i++ {
+		carryingAnAddress := requestFrom(t, "192.0.2.1", tenantHeader+": "+clientIP(i)+"\r\n")
+		assert.Same(t, onTheClientIP.Pick(mocks.RequestFrom(clientIP(i))), onTheHeader.Pick(carryingAnAddress), "value %s", clientIP(i))
+	}
+}
+
+func TestIPHashOnAHeaderFallsBackToTheClientIPWithoutANonEmptyValue(t *testing.T) {
+	backends := mocks.NewBackends(3)
+	onTheHeader, onTheClientIP := ipHashOnTheTenantHeader(backends...), ipHashWith(backends...)
+
+	for name, headerLines := range map[string][]string{
+		"absent":          nil,
+		"empty":           {tenantHeader + ":\r\n"},
+		"only whitespace": {tenantHeader + ":   \t \r\n"},
+		"another header":  {"X-Other: acme\r\n"},
+	} {
+		for i := 0; i < clientSamples; i++ {
+			assert.Same(t, onTheClientIP.Pick(mocks.RequestFrom(clientIP(i))), onTheHeader.Pick(requestFrom(t, clientIP(i), headerLines...)), "%s, client %d", name, i)
+		}
+	}
+}
+
+func TestIPHashOnAHeaderSentTwiceHashesItsFirstLine(t *testing.T) {
+	ih := ipHashOnTheTenantHeader(mocks.NewBackends(3)...)
+
+	for i := 0; i < clientSamples; i++ {
+		firstLineAlone := ih.Pick(requestFrom(t, clientIP(i), tenantHeader+": "+tenant(i)+"\r\n"))
+		twoLines := requestFrom(t, clientIP(i), tenantHeader+": "+tenant(i)+"\r\n", tenantHeader+": "+tenant(i+1)+"\r\n")
+		assert.Same(t, firstLineAlone, ih.Pick(twoLines), "%s", tenant(i))
+	}
+}
+
+// A Retry walks the ring on from the header value's position, as from a Client IP's.
+func TestIPHashOnAHeaderPickUntriedIsTheBackendTheValueMapsToOnceTheTriedOneLeaves(t *testing.T) {
+	backends := mocks.NewBackends(4)
+	ih := ipHashOnTheTenantHeader(backends...)
+	withoutEach := map[*pool.Backend]pool.Balancer{}
+	for left := range backends {
+		withoutEach[backends[left]] = ipHashOnTheTenantHeader(append(append([]*pool.Backend{}, backends[:left]...), backends[left+1:]...)...)
+	}
+
+	for i := 0; i < clientSamples; i++ {
+		request := requestFrom(t, clientIP(0), tenantHeader+": "+tenant(i)+"\r\n")
+		firstAttempt := ih.Pick(request)
+		assert.Same(t, withoutEach[firstAttempt].Pick(request), ih.PickUntried(request, []*pool.Backend{firstAttempt}), "%s", tenant(i))
+	}
 }
 
 func TestIPHashPickUntriedTellsApartBackendsSharingAnAddress(t *testing.T) {

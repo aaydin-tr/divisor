@@ -62,6 +62,8 @@ var (
 	ErrInvalidHealthCheckStatus         = errors.New("health_check_status must be a final HTTP status (200-599)")
 	ErrInvalidStreamIdleTimeout         = errors.New("server.stream_idle_timeout must not be negative")
 	ErrInvalidWebSocketIdleTimeout      = errors.New("server.websocket_idle_timeout must not be negative")
+	ErrInvalidIPHashHeader              = errors.New("ip_hash.header must be a header name")
+	ErrIPHashOptionWithoutIPHash        = errors.New("ip_hash.header needs type: ip-hash")
 )
 
 const (
@@ -256,8 +258,15 @@ func (s *Server) TLSMinVersionValue() uint16 {
 	return 0
 }
 
+// IPHash holds ip-hash's options; only `type: ip-hash` accepts them.
+type IPHash struct {
+	// Header names the request header whose value is the Hash key (CONTEXT.md); empty is the Client IP alone.
+	Header string `yaml:"header"`
+}
+
 type Config struct {
 	CustomHeaders        map[string]string `yaml:"custom_headers"`
+	IPHash               IPHash            `yaml:"ip_hash"`
 	HealthCheckerFunc    types.IsHostAlive `yaml:"-"`
 	LookupFunc           types.Lookup      `yaml:"-"`
 	HashFunc             types.HashFunc    `yaml:"-"`
@@ -360,6 +369,10 @@ func (c *Config) prepareConfig(certificateFiles certificateFileChecks) error {
 		return fmt.Errorf("Please choose valid load balancing type e.g %v", ValidTypes)
 	}
 
+	if err := c.checkIPHashOptions(); err != nil {
+		return err
+	}
+
 	if c.HealthCheckerTime <= 0 {
 		c.HealthCheckerTime = DefaultHealthCheckerTime
 	}
@@ -412,6 +425,37 @@ func (c *Config) prepareConfig(certificateFiles certificateFileChecks) error {
 	c.LookupFunc = lookup.NewSystemLookup()
 
 	return c.prepareBackends()
+}
+
+func (c *Config) checkIPHashOptions() error {
+	if c.IPHash.Header == "" {
+		return nil
+	}
+	if c.Type != IPHashType {
+		return fmt.Errorf("%w, got type %s", ErrIPHashOptionWithoutIPHash, c.Type)
+	}
+	if !isHeaderNameToken(c.IPHash.Header) {
+		return fmt.Errorf("%w, got %q", ErrInvalidIPHashHeader, c.IPHash.Header)
+	}
+	return nil
+}
+
+// tokenPunctuation is every tchar of RFC 9110 that is not a letter or a digit.
+const tokenPunctuation = "!#$%&'*+-.^_`|~"
+
+// isHeaderNameToken is RFC 9110's token: one or more tchar.
+func isHeaderNameToken(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		character := name[i]
+		isAlphanumeric := 'a' <= character && character <= 'z' || 'A' <= character && character <= 'Z' || '0' <= character && character <= '9'
+		if !isAlphanumeric && !strings.ContainsRune(tokenPunctuation, rune(character)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Config) prepareBackends() error {

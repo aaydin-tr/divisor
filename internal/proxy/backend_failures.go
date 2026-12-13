@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/aaydin-tr/divisor/core/types"
+	probe "github.com/aaydin-tr/divisor/pkg/http"
 	"github.com/valyala/fasthttp"
 )
 
@@ -92,15 +93,11 @@ func (e *dialCutShortByRequestTimeLeftError) Error() string { return e.dialErr.E
 
 func (e *dialCutShortByRequestTimeLeftError) Unwrap() error { return e.dialErr }
 
-// boundDialByRequestTimeLeft ends each dial at DefaultDialTimeout or the request's time left, whichever is first, and
-// marks why it failed. fasthttp passes 0 for a request with no timeout or one waiting on a free connection (own timer).
+// boundDialByRequestTimeLeft ends each dial by probe.DialTimeoutWithin, the rule a Probe's dial shares, and marks
+// why it failed.
 func boundDialByRequestTimeLeft(dialTCP fasthttp.DialFuncWithTimeout) fasthttp.DialFuncWithTimeout {
 	return func(addr string, requestTimeLeft time.Duration) (net.Conn, error) {
-		dialTimeout := fasthttp.DefaultDialTimeout
-		requestTimeLeftBoundsDial := requestTimeLeft > 0 && requestTimeLeft < dialTimeout
-		if requestTimeLeftBoundsDial {
-			dialTimeout = requestTimeLeft
-		}
+		dialTimeout, requestTimeLeftBoundsDial := probe.DialTimeoutWithin(requestTimeLeft)
 		dialStartedAt := time.Now()
 		conn, err := dialTCP(addr, dialTimeout)
 		if err == nil {

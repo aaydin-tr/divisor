@@ -141,7 +141,7 @@ helm install divisor oci://ghcr.io/aaydin-tr/charts/divisor -f values.yaml
   calls it. round-robin, random and least-connection Pick as usual over the
   untried (`Rotation.UntriedAliveBackends`); w-round-robin takes turns over the
   untried Backends' slots only; ip-hash takes the ring's next untried owner
-  (`ConsistentHash.OwnerOfSkipping`: where that Client IP lands once the tried
+  (`ConsistentHash.OwnerOfSkipping`: where that Hash key lands once the tried
   ones Leave); least-response-time compares two untried Backends (the median
   taken over them), never claims a Trial request and skips a suspect Backend
   (`IProxyClient.ScoreExpired()`: its Trial request due or in flight), nil when
@@ -305,7 +305,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   host and, after `OnRequest`, `sendTheHostOnRequestSet` copies a changed one into the Host header and recomputes
   `UseHostHeader`, so `Request.SetHost` and `Header.SetHost` both reach the Backend; under `backend` (no custom
   `Host`) OnRequest keeps 1.x's contract. Probes are built in `pkg/http` (`types.IsHostAlive(url, host, expectedStatus)`): one connects where its URL
-  says and always sends the `Host` it is given, the Backend's `pool.Backend.ProbeHost` (its `Host` per Attempt)
+  says and always sends the `Host` it is given, the Backend's `pool.Backend.ProbeHost` (its `Host` per Attempt). Every Probe
+  opens a new connection (`Connection: close`), and its dial ends as an Attempt's does (`DialTimeoutWithin`, applied in
+  `newProbeClient` around the injected dial); `health_checker_timeout` stays one deadline over dial, write and read
 - Forwarding headers (`setForwardingHeaders`, after `appendForwardedFor`, before custom headers so those win):
   from a peer that is not a Trusted proxy, every Forwarding header is deleted (`deleteForwardingHeaders`, one
   name scan, no allocation): `isAForwardingHeader` matches any `X-Forwarded-*` but `X-Forwarded-For`, plus `Forwarded`,
@@ -328,7 +330,7 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
   took a connection) notes it on the request, and the failure path takes the note
   (`takeReachedAConnectionNote`): `other`, 502, not Retried, idle connections still closed. The proxy client pins `DialTimeout`, not `Dial` (fasthttp passes only
   `DialTimeout` what is left of the request's timeout), so each dial ends by min(3s `DefaultDialTimeout`, the
-  Attempt's share of the `proxy_timeout` budget): a dial the budget cut short is a timeout (504, never Retried), a
+  Attempt's share of the `proxy_timeout` budget), the rule a Probe's dial shares (`http.DialTimeoutWithin` in `pkg/http`): a dial the budget cut short is a timeout (504, never Retried), a
   dial that timed out on its own 3s a Connection failure. Tests inject a black-holed dial through
   `proxy.NewProxyClientDialing` (`core/dial_bound_test.go`). A Connection failure, or a connection the Backend closed
   (`fasthttp.ErrConnectionClosed`) or reset (errno, `connection_reset_*.go`), closes that Backend's idle pooled
@@ -450,6 +452,9 @@ Attempt stays one pointer bigger), so the failed ones are listed in order.
 - Under w-round-robin, a Backend `weight` above 1000 once divided by the gcd of every configured weight is a startup error naming the Backend's index (that bounds its slots under any Alive subset); other Balancers ignore `weight`, so it is not bounded there
 - w-round-robin gives each Alive Backend weight/gcd slots (gcd over the Alive weights), so every Join/Leave rebuilds every Backend's slots
 - `server.host_header` (`client` | `backend`, default `client`, `HostHeaderClient`/`HostHeaderBackend`; any other value is `ErrInvalidHostHeader`) and `server.trusted_proxies` (list of CIDRs or bare IPv4/IPv6 addresses, default empty = trusts nobody), both restart-only (ADR 0013). `prepareServer` parses the list into `Server.TrustedProxyList` (`yaml:"-"`, `trustedproxy.Parse`; `PlanReload` compares the strings): a CIDR with host bits set is masked, an IPv4-mapped entry matches as the IPv4 range it names, one wider than `::ffff:0:0/96` is `trustedproxy.ErrIPv4MappedEntryWiderThanTheMappedRange`; an empty string, hostname, port, brackets, zone, range or surrounding whitespace is a startup error naming the entry's index (`trustedproxy.ErrInvalidEntry`). `Server.ServesTLS()` (cert_file and key_file both set) decides `X-Forwarded-Proto` once at startup. The one list also decides whose `X-Forwarded-For` the Client IP is read from (ADR 0016: no key, second list or switch was added, and a Reload still rejects a changed list). The Helm chart and the Kubernetes example set neither key
+- `ip_hash.header` (`Config.IPHash.Header`, restart-only): the header whose value is ip-hash's Hash key;
+  `checkIPHashOptions` makes it a startup error under any other `type` (`ErrIPHashOptionWithoutIPHash`) or when it
+  is not an RFC 9110 token (`ErrInvalidIPHashHeader`, `isHeaderNameToken`); empty is unset
 - `server.disable_websockets` (bool, `ClientRequestPreparation.DisableWebSockets`) and `server.websocket_idle_timeout`
   (default `DefaultWebSocketIdleTimeout` 5m, `0` = default, negative = `ErrInvalidWebSocketIdleTimeout`, no unlimited
   setting; copied onto every `config.Backend.WebSocketIdleTimeout`, `yaml:"-"`, in `prepareBackends`, as
@@ -709,7 +714,7 @@ A new balancer is one package implementing `Join`/`Leave`/`Pick`/`PickUntried` p
 The Pool owns it: one Probe loop per process, stopped by closing a channel and drained on `Shutdown`. A Down Backend stays registered (and in `Stats()`) and Rejoins when a Probe succeeds, its pooled connections closed first (it may have restarted while Down).
 
 ### Consistent Hashing (IP-Hash)
-Uses `pkg/consistent` package implementing consistent hashing ring for stable IP-to-backend mapping. `Pick` and `PickUntried` hash `ctx.RemoteIP()`: the Client IP, which `MakeClientIPTheRemoteAddress` has already put there behind a Trusted proxy (ADR 0016), so a client reaches the same Backend directly or through a proxy and the Balancer never reads `X-Forwarded-For`.
+Uses `pkg/consistent` package implementing consistent hashing ring for stable IP-to-backend mapping. `Pick` and `PickUntried` hash the Hash key (`hashKeyOf`): the first line of the header `ip_hash.header` names (`Header.Peek`, byte for byte) when the request carries it non-empty, else `ctx.RemoteIP()`: the Client IP, which `MakeClientIPTheRemoteAddress` has already put there behind a Trusted proxy (ADR 0016), so a client reaches the same Backend directly or through a proxy and the Balancer never reads `X-Forwarded-For`. `Pick` runs before `OnRequest`, so a Middleware never changes the Hash key; it is never logged or exported. `PickUntried` reads the header again, after `prepareClientRequest` and `OnRequest` rewrote the request, so a key divisor or a Middleware changed (`X-Forwarded-For`, `Host` under `host_header: backend`, a stripped API key) moves a Retry: accepted (PR #81 review), since keeping the key costs an allocation per request. Tests: `core/ip-hash/ip_hash_test.go` (`requestFrom` parses a raw request, so values are trimmed as on the wire) and `core/hash_key_test.go` through `NewBalancer`.
 
 ### HTTP/2 Support
 When `server.http_version: http2`, divisor serves via `net/http` (its built-in HTTP/2 server, enabled through `http.Server.Protocols`) instead of fasthttp; `internal/proxy/nethttp_adapter.go` bridges each request into a synthetic `fasthttp.RequestCtx` (via `fasthttpadaptor.ConvertNetHTTPRequestToFastHTTPRequest`) so the balancer/proxy path stays shared. A Streamed response leaves that synthetic buffered write: `forwardStreamedBody` flushes the headers, then every write (`flushingWriter`), and any error ends in `panic(http.ErrAbortHandler)` so a cut stream never ends cleanly. A WebSocket handshake reaches this path as an HTTP/1.1 request over TLS (a browser that is not offered extended CONNECT, which Go's HTTP/2 server offers only under `GODEBUG=http2xconnect=1`, opens its WebSocket over HTTP/1.1): after the handler the adapter hijacks the connection through `http.ResponseController` (`takeOverHTTP1ClientConn`; Go clears its deadlines, and `Server.Shutdown` neither waits for nor closes it) and runs `carryBytes` on the connection's goroutine; a request received over HTTP/2 is never a handshake. TLS is mandatory on this path (no h2c). Backends always speak HTTP/1.1 over plain HTTP.

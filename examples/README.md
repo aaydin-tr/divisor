@@ -87,7 +87,9 @@ Read these limits before choosing `ip-hash` or `least-response-time`:
   share of the clients. Keep session state somewhere every Backend can read
   it, or expect clients to lose it then. Several divisor instances running the
   same config send a Client IP to the same Backend while the same Backends
-  are Alive on each.
+  are Alive on each. To keep requests together by a value they carry (a
+  tenant ID, an API key) instead of by address, set `ip_hash.header`: see
+  [ip-hash on a request header](../docs/configuration.md#ip-hash-on-a-request-header).
 - **`least-response-time`** compares two Backends drawn at random by their
   recent response times, weighted by the requests each has in flight. Those
   times mix every path, so with fast and slow endpoints a Backend that served

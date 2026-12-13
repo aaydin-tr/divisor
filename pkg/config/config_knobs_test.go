@@ -467,6 +467,62 @@ func TestHostHeader(t *testing.T) {
 	})
 }
 
+func TestIPHashHeader(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parses from the ip_hash section under type ip-hash", func(t *testing.T) {
+		path := writeConfig(t, "port: \"8000\"\ntype: ip-hash\nip_hash:\n  header: X-Tenant-ID\nbackends:\n  - url: localhost:2000\n")
+		config, err := ParseConfigFile(path)
+		require.NoError(t, err)
+		require.NoError(t, config.PrepareConfig())
+		assert.Equal(t, "X-Tenant-ID", config.IPHash.Header)
+	})
+
+	t.Run("hashes the Client IP alone unless set", func(t *testing.T) {
+		config := oneBackendConfig()
+		config.Type = IPHashType
+		require.NoError(t, config.PrepareConfig())
+		assert.Empty(t, config.IPHash.Header)
+	})
+
+	for _, headerName := range []string{"Host", "Authorization", "x-api-key", "Connection", "!#$%&'*+-.^_`|~09az"} {
+		t.Run("any header-name token is accepted: "+headerName, func(t *testing.T) {
+			config := oneBackendConfig()
+			config.Type = IPHashType
+			config.IPHash.Header = headerName
+			assert.NoError(t, config.PrepareConfig())
+		})
+	}
+
+	for _, headerName := range []string{"X Tenant", "X-Tenant:", " X-Tenant", "Tenant\r\nX", "X-Ténant", "(X)"} {
+		t.Run(fmt.Sprintf("a name that is not a header-name token is a startup error naming the key: %q", headerName), func(t *testing.T) {
+			config := oneBackendConfig()
+			config.Type = IPHashType
+			config.IPHash.Header = headerName
+			err := config.PrepareConfig()
+			assert.ErrorIs(t, err, ErrInvalidIPHashHeader)
+			assert.ErrorContains(t, err, fmt.Sprintf("ip_hash.header must be a header name, got %q", headerName))
+		})
+	}
+
+	for _, balancerType := range []string{RoundRobinType, WeightedRoundRobinType, RandomType, LeastConnectionType, LeastResponseTimeType} {
+		t.Run("is a startup error under "+balancerType, func(t *testing.T) {
+			config := oneBackendConfig()
+			config.Type = balancerType
+			config.IPHash.Header = "X-Tenant-ID"
+			err := config.PrepareConfig()
+			assert.ErrorIs(t, err, ErrIPHashOptionWithoutIPHash)
+			assert.ErrorContains(t, err, fmt.Sprintf("ip_hash.header needs type: ip-hash, got type %s", balancerType))
+		})
+	}
+
+	t.Run("is a startup error under the default type", func(t *testing.T) {
+		config := oneBackendConfig()
+		config.IPHash.Header = "X-Tenant-ID"
+		assert.ErrorIs(t, config.PrepareConfig(), ErrIPHashOptionWithoutIPHash)
+	})
+}
+
 func TestTrustedProxies(t *testing.T) {
 	t.Parallel()
 
