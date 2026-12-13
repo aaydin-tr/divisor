@@ -14,8 +14,9 @@ import (
 // ipHash owns one ring position set per Backend; Join and Leave add or remove
 // all of its virtual nodes at once.
 type ipHash struct {
-	ring     *consistent.ConsistentHash[*pool.Backend]
-	hashFunc types.HashFunc
+	ring          *consistent.ConsistentHash[*pool.Backend]
+	hashFunc      types.HashFunc
+	hashKeyHeader string
 }
 
 var _ pool.RingBalancer = (*ipHash)(nil)
@@ -30,8 +31,9 @@ const virtualNodesPerBackend = 100
 // not constructed with.
 func New(cfg *config.Config) pool.Balancer {
 	return &ipHash{
-		ring:     consistent.NewConsistentHash[*pool.Backend](virtualNodesPerBackend, cfg.HashFunc),
-		hashFunc: cfg.HashFunc,
+		ring:          consistent.NewConsistentHash[*pool.Backend](virtualNodesPerBackend, cfg.HashFunc),
+		hashFunc:      cfg.HashFunc,
+		hashKeyHeader: cfg.IPHash.Header,
 	}
 }
 
@@ -64,13 +66,24 @@ func ringKey(addr string, addressOccurrence int) string {
 }
 
 func (h *ipHash) Pick(ctx *fasthttp.RequestCtx) *pool.Backend {
-	backend, _ := h.ring.OwnerOf(h.hashFunc(helper.S2B(ctx.RemoteIP().String())))
+	backend, _ := h.ring.OwnerOf(h.hashFunc(h.hashKeyOf(ctx)))
 	return backend
 }
 
 // PickUntried walks the ring on to the next untried owner: the Backend this
-// Client IP maps to once the tried ones are Down and Leave.
+// Hash key maps to once the tried ones are Down and Leave.
 func (h *ipHash) PickUntried(ctx *fasthttp.RequestCtx, triedBackends []*pool.Backend) *pool.Backend {
-	backend, _ := h.ring.OwnerOfSkipping(h.hashFunc(helper.S2B(ctx.RemoteIP().String())), triedBackends)
+	backend, _ := h.ring.OwnerOfSkipping(h.hashFunc(h.hashKeyOf(ctx)), triedBackends)
 	return backend
+}
+
+// hashKeyOf reads the request as it arrived: Pick runs before OnRequest. Peek
+// returns the header's first line, already trimmed of whitespace.
+func (h *ipHash) hashKeyOf(ctx *fasthttp.RequestCtx) []byte {
+	if h.hashKeyHeader != "" {
+		if headerValue := ctx.Request.Header.Peek(h.hashKeyHeader); len(headerValue) > 0 {
+			return headerValue
+		}
+	}
+	return helper.S2B(ctx.RemoteIP().String())
 }

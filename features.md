@@ -28,7 +28,7 @@ High
 - [x] [F10 — WebSockets](#f10)
 
 Medium
-- [ ] [F8a — ip-hash on a request header](#f8a)
+- [x] [F8a — ip-hash on a request header](#f8a)
 - [ ] [F9 — Helm chart values for real clusters](#f9)
 - [ ] [F16 — Streaming on by default](#f16)
 - [ ] [F19 — Large responses are held whole in memory](#f19)
@@ -69,7 +69,7 @@ matters; this says what comes first, and why.
 4. **One release together:** [F3](#f3) and [F7](#f7), which share the
    `trusted_proxies` list. Both are implemented: F3 on 2026-12-06, with the
    list, and F7 on 2026-12-12. Then [F8a](#f8a), which builds on F7's Client
-   IP.
+   IP, implemented (2026-12-13) for 1.2.0 with [F1d](#f1d).
 5. **Kubernetes:** [F6](#f6) after F1a, implemented (2026-12-10); [F9](#f9)
    gets its own session.
 6. **Streams:** [F10](#f10), implemented (2026-12-13), its first ticket
@@ -1349,14 +1349,33 @@ Split from [F8](#f8).
   and the new value hashes to another Backend. That case is [F8b](#f8b).
 - **Order:** right after [F7](#f7), which already changes where ip-hash gets
   its key.
-- **Decisions:**
-  - Config shape: an option of `type: ip-hash`, or a Balancer type of its
-    own?
-  - A cookie's value as the key too? The same limit applies.
-  - A header that is present but empty.
-  - One hot key puts all its load on one Backend. Bounded-load hashing is
-    not proposed: say so in the docs.
-  - With [F1a](#f1a)'s retry: the ring's next owner, as for the Client IP.
+- **Decided and implemented** (2026-12-13), for 1.2.0, in one PR with [F1d](#f1d):
+  - **Config:** a top-level section `ip_hash:` with `header:`, an option of
+    ip-hash, not a Balancer type of its own: the fallback to the Client IP
+    keeps it ip-hash, and the section leaves room for a `cookie:`. Under any
+    other `type` it is a startup error naming the key. Restart-only, like
+    `type`.
+  - **The name:** a valid header-name token, else a startup error; empty
+    means unset. Any name, `Host` (one virtual host per Backend) and
+    hop-by-hop ones included: the Pick reads the request before they are
+    stripped.
+  - **The key** (the Hash key, CONTEXT.md): the header's first line, byte for
+    byte (`Acme` and `acme` are two keys, no splitting on commas). Present
+    but empty (or only whitespace) counts as absent: the Client IP.
+  - **A cookie's value:** not now. The same limit applies; add `ip_hash.cookie`
+    on a real request.
+  - **From any client,** not only a Trusted proxy: tenant IDs and API keys
+    come from clients, as in HAProxy, nginx and Caddy. The docs say a client
+    can choose its key, so it is a spreading rule, not a security boundary.
+  - **Retry:** the ring's next owner from the same Hash key, as for the
+    Client IP, so replicas agree on it too.
+  - **Middleware:** the Pick runs before `OnRequest`, so a header a Middleware
+    sets does not decide the Backend. Kept, and stated in the docs.
+  - **One hot key** puts all its load on one Backend. Bounded-load hashing is
+    not proposed: the docs say so.
+  - **Never logged or exported** (Access log, `/metrics`, `/stats`): the
+    value may be an API key.
+  - **No ADR:** easy to reverse, and ADR 0008's placement is untouched.
 
 <a id="f9"></a>
 ### F9. Helm chart values for real clusters

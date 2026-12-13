@@ -36,12 +36,49 @@ little more than that.
 | `port` | string | required | 0.1.0 | no | Port divisor listens on for clients. A number such as `8000` is fine |
 | `host` | string | `0.0.0.0` | 0.1.0 | no | Address divisor listens on for clients. The default accepts IPv4 traffic from other hosts; the Monitoring server stays on `localhost`. An IPv6 address works too, bare or in brackets (`"::1"` or `"[::1]"`). divisor exits at startup when the port is already in use |
 | `type` | string | `round-robin` | 0.1.0 | no | The Balancer: `round-robin`, `w-round-robin`, `ip-hash`, `random`, `least-connection` or `least-response-time`; any other value is a startup error |
+| `ip_hash.header` | string | - | 1.2.0 | no | Under `type: ip-hash`, the request header whose value picks the Backend in place of the client's address; a request without it, or with it empty, is picked by its address. Must be a header name; under any other `type` it is a startup error. See [ip-hash on a request header](#ip-hash-on-a-request-header) |
 | `health_checker_time` | duration | `5s` | 0.1.0 | yes | Interval between Probe rounds; each round Probes every Backend, Alive and Down, all at the same time, and each Probe opens a new connection. `0` or negative means the default (30s before 1.2.0) |
 | `health_checker_timeout` | duration | `5s` | 1.0.0 | yes | Bound on each Probe as a whole (connect, send, answer); connecting ends after 3 seconds at most, and for a Backend listed by hostname that includes looking the name up. A slower answer is a failed Probe. `0` means the default; negative is a startup error |
 | `resolve_interval` | duration | `5s` | 1.2.0 | yes | Interval between DNS lookups of every `resolve: true` entry (see [Backends from DNS](#backends-from-dns)); each lookup that answers with addresses makes the entry's Backends that set. `0` means the default; negative is a startup error |
 
 The [examples README](../examples/README.md#choosing-the-right-algorithm) has
 a table for choosing a Balancer.
+
+### ip-hash on a request header
+
+By default `ip-hash` sends each client to a Backend by the client's address
+(see [The Client IP behind a trusted proxy](#the-client-ip-behind-a-trusted-proxy)).
+`ip_hash.header` names a request header to use instead, such as a tenant ID or
+an API key, so every request with the same value reaches the same Backend
+whatever address it comes from:
+
+```yaml
+type: ip-hash
+ip_hash:
+  header: X-Tenant-ID
+```
+
+- **The value** is the header's first line as the client sent it, compared
+  exactly: `Acme` and `acme` go to Backends of their own, and a value with
+  commas is one value. Any header name works, `Host` included, which keeps each
+  host name on one Backend.
+- **Without the header**, or with it empty, the request goes by the client's
+  address as before. So an app's own session cookie or session header cannot
+  make sessions sticky: the request that creates the session has no value yet,
+  and the next one, carrying it, may go to another Backend.
+- **Clients choose the value**, so a client can choose its Backend. It spreads
+  requests; it does not keep anyone out.
+- **One busy value** puts all its requests on one Backend: divisor does not
+  move part of them elsewhere when that Backend is loaded. Pick a header with
+  many values.
+- **Middlewares come too late to change it**: divisor picks the Backend before
+  any `OnRequest` runs, so a header a Middleware sets does not move the request.
+- **Retries and replicas**: a request [retried](#retry) after a failed
+  connection goes to the Backend its value maps to once the failed one is
+  Down, and several divisor instances running the same config send a value to
+  the same Backend while the same Backends are Alive on each.
+- Divisor never writes the value to a log, `/metrics` or `/stats`: it may be
+  an API key.
 
 ## Backend settings
 
@@ -582,6 +619,8 @@ except that it does not read the certificate files; a
   entry is named by its index
 - **Backends from DNS**: `resolve: true` needs a hostname in `url`, not an IP
   address; the entry is named by its index
+- **ip-hash on a header**: `ip_hash.header` needs `type: ip-hash`, and must be
+  a header name: letters, digits and ``!#$%&'*+-.^_`|~``, no spaces or colon
 - **Negative durations**: `health_checker_timeout`, `resolve_interval`,
   `server.read_header_timeout`, `server.idle_timeout`,
   `server.graceful_shutdown_timeout`, `server.dns_cache_duration`,
@@ -687,9 +726,11 @@ turns it off, and changing that key needs a restart.
 - **The Balancer still chooses**, among the Alive Backends the request has not
   tried. `round-robin`, `random` and `least-connection` pick as usual;
   `w-round-robin` by the weights of the untried Backends; `ip-hash` sends the
-  client to the Backend its address maps to once the failed Backend is Down,
-  so it lands where it will stay. `least-response-time` skips a Backend it is
-  about to measure again after a failure (the one request it sends there,
+  client to the Backend its address (or its
+  [`ip_hash.header` value](#ip-hash-on-a-request-header)) maps to once the
+  failed Backend is Down, so it lands where it will stay.
+  `least-response-time` skips a Backend it is about to measure again after a
+  failure (the one request it sends there,
   see [Choosing the right algorithm](../examples/README.md#choosing-the-right-algorithm)),
   and answers `502` when only such Backends are left.
 - **Nothing else goes to another Backend.** Once a request was sent on a
