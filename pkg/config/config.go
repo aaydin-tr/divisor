@@ -440,6 +440,9 @@ func (c *Config) checkIPHashOptions() error {
 	return nil
 }
 
+// tokenPunctuation is every tchar of RFC 9110 that is not a letter or a digit.
+const tokenPunctuation = "!#$%&'*+-.^_`|~"
+
 // isHeaderNameToken is RFC 9110's token: one or more tchar.
 func isHeaderNameToken(name string) bool {
 	if name == "" {
@@ -448,7 +451,7 @@ func isHeaderNameToken(name string) bool {
 	for i := 0; i < len(name); i++ {
 		character := name[i]
 		isAlphanumeric := 'a' <= character && character <= 'z' || 'A' <= character && character <= 'Z' || '0' <= character && character <= '9'
-		if !isAlphanumeric && !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(character)) {
+		if !isAlphanumeric && !strings.ContainsRune(tokenPunctuation, rune(character)) {
 			return false
 		}
 	}

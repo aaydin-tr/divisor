@@ -39,9 +39,8 @@ func boundDialByProbeTimeLeft(dialBackend fasthttp.DialFuncWithTimeout) fasthttp
 	}
 }
 
-// DialTimeoutWithin is the dial bound of an Attempt (ADR 0003) and of a Probe: fasthttp's DefaultDialTimeout, or the
-// time left when that is shorter. fasthttp hands a dial zero time left for a request with no timeout or one that
-// waited for a free connection (on its own timer).
+// DialTimeoutWithin is the dial bound of an Attempt (ADR 0003) and a Probe: DefaultDialTimeout, or the time left when
+// shorter. fasthttp hands zero time left when the request has no timeout or waited for a free connection.
 func DialTimeoutWithin(timeLeft time.Duration) (dialTimeout time.Duration, timeLeftBoundsTheDial bool) {
 	if timeLeft > 0 && timeLeft < fasthttp.DefaultDialTimeout {
 		return timeLeft, true

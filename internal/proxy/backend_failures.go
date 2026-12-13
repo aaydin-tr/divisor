@@ -93,8 +93,8 @@ func (e *dialCutShortByRequestTimeLeftError) Error() string { return e.dialErr.E
 
 func (e *dialCutShortByRequestTimeLeftError) Unwrap() error { return e.dialErr }
 
-// boundDialByRequestTimeLeft ends each dial at 3s or the request's time left, whichever is first (the rule a Probe's
-// dial shares, probe.DialTimeoutWithin), and marks why it failed.
+// boundDialByRequestTimeLeft ends each dial by probe.DialTimeoutWithin, the rule a Probe's dial shares, and marks
+// why it failed.
 func boundDialByRequestTimeLeft(dialTCP fasthttp.DialFuncWithTimeout) fasthttp.DialFuncWithTimeout {
 	return func(addr string, requestTimeLeft time.Duration) (net.Conn, error) {
 		dialTimeout, requestTimeLeftBoundsDial := probe.DialTimeoutWithin(requestTimeLeft)

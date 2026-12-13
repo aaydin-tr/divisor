@@ -1367,8 +1367,13 @@ Split from [F8](#f8).
   - **From any client,** not only a Trusted proxy: tenant IDs and API keys
     come from clients, as in HAProxy, nginx and Caddy. The docs say a client
     can choose its key, so it is a spreading rule, not a security boundary.
-  - **Retry:** the ring's next owner from the same Hash key, as for the
-    Client IP, so replicas agree on it too.
+  - **Retry:** the ring's next owner from the Hash key, as for the Client IP.
+    It reads the header again, after divisor and `OnRequest` changed the
+    request, so a rewritten key (`X-Forwarded-For`, `Host` under
+    `host_header: backend`, a header a Middleware strips) moves the Retry.
+    Accepted in the PR #81 review: keeping Pick's key cost an allocation and
+    ~17 ns per request, for a case limited to the seconds before a Probe marks
+    a Backend Down.
   - **Middleware:** the Pick runs before `OnRequest`, so a header a Middleware
     sets does not decide the Backend. Kept, and stated in the docs.
   - **One hot key** puts all its load on one Backend. Bounded-load hashing is

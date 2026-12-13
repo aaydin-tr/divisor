@@ -77,6 +77,13 @@ ip_hash:
   connection goes to the Backend its value maps to once the failed one is
   Down, and several divisor instances running the same config send a value to
   the same Backend while the same Backends are Alive on each.
+- **A Retry reads the header again**, from the request as divisor and your
+  Middlewares changed it. When that changed the value, the Retry goes by the
+  new one (or by the client's address if the header is gone), so it may land on
+  another Backend than the value's: with `X-Forwarded-For`, which divisor
+  appends to; `Host` under `server.host_header: backend`; a header a Middleware
+  rewrites or removes. A Retry happens only in the seconds before a stopped
+  Backend is marked Down, and the request is still answered.
 - Divisor never writes the value to a log, `/metrics` or `/stats`: it may be
   an API key.
 

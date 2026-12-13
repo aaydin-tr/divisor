@@ -77,8 +77,8 @@ func (h *ipHash) PickUntried(ctx *fasthttp.RequestCtx, triedBackends []*pool.Bac
 	return backend
 }
 
-// hashKeyOf reads the request as it arrived: Pick runs before OnRequest. Peek
-// returns the header's first line, already trimmed of whitespace.
+// hashKeyOf reads the request as it stands: as it arrived in Pick, as prepared and OnRequest left it in PickUntried
+// (accepted, PR #81: keeping Pick's key costs an allocation). Peek returns the first line, trimmed.
 func (h *ipHash) hashKeyOf(ctx *fasthttp.RequestCtx) []byte {
 	if h.hashKeyHeader != "" {
 		if headerValue := ctx.Request.Header.Peek(h.hashKeyHeader); len(headerValue) > 0 {

@@ -103,7 +103,7 @@ every `X-Forwarded-*` header but `X-Forwarded-For` (`X-Forwarded-Proto`, `X-Forw
 _Avoid_: proxy headers, X-headers
 
 **Hash key**:
-The value ip-hash places a request by, for its Pick and its Retries alike: the value of the header `ip_hash.header` names, byte for byte from the header's first line as the client (or a Trusted proxy) sent it, when the request carries it non-empty; else the Client IP. A Middleware's `OnRequest` runs after the Pick, so it cannot change it. Never logged or exported: it may be an API key.
+The value ip-hash places a request by: the value of the header `ip_hash.header` names, byte for byte from the header's first line as the client (or a Trusted proxy) sent it, when the request carries it non-empty; else the Client IP. A Middleware's `OnRequest` runs after the Pick, so it cannot change it. A Retry reads it again from the request as divisor prepared it and `OnRequest` left it, so a header either rewrote moves the Retry off the value's Backend. Never logged or exported: it may be an API key.
 _Avoid_: hash value, affinity key, sticky key
 
 **Virtual node**:
